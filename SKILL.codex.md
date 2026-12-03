@@ -1,12 +1,13 @@
 ---
 name: council
-description: "Run the Council of High Intelligence in local Codex for diff reviews and architecture questions using explicitly configured OpenCode/Venice, Google Gemini CLI, and context-only API models. Collect independent answers, fresh anonymous peer rankings, and synthesize in this chat."
+description: "Use when the user requests a model council for a code review or architecture question. Collect independent answers from configured CLI and API models, get anonymous peer rankings, and synthesize in the current Codex chat."
 ---
 
-# Council for local Codex
+# Council for Local Codex
 
 Use the bundled runner for real, explicitly selected models. The current Codex
-chat is the chairman. Do not replace external participants with Codex subagents,
+chat is the chairman. Understand requests and respond in the user's language
+unless they ask for another language. Do not replace external participants with Codex subagents,
 personas, simulated output, model aliases, a different provider, or another
 authentication/billing method. This Codex protocol supersedes the upstream
 persona, automatic routing and fallback instructions in other SKILL files.
@@ -23,9 +24,12 @@ repository agent settings, plugins or persona routing. Configuration is strict
 JSON: participant type, executable argv, exact CLI version, model and auth source
 are explicit. `openai-compatible` participants instead specify an HTTPS base URL
 and an environment-variable credential. Keys must never appear in config or argv.
+Use `identity_aliases` for additional names a participant can use to identify
+itself.
 
-Run `validate-config` first. If a required executable, auth source, version or
-tool policy is unavailable, report that participant's error. Do not install CLIs,
+Run `preflight` first. It checks the selected executable, version, local
+authentication source and tool policy without calling a provider. A ready seat
+can still fail during a live request. Report unavailable seats. Do not install CLIs,
 log in, upgrade versions, add a paid API route or rewrite configuration implicitly.
 If the user has not selected routes yet, point to the examples and ask only for
 the missing selections. Never treat a fixture as a real participant.
@@ -34,21 +38,29 @@ Choose `review` or `architecture`. Use the user's question verbatim, preserving
 constraints. For a diff review, resolve the repository root and the intended base
 revision. `--diff HEAD` includes tracked staged and unstaged working-tree changes;
 it is not a branch PR diff. Use the user-selected base or a resolved merge-base
-for a branch review. Add explicitly requested untracked files with `--include`.
-Do not discard a supplied patch: pass it with `--material`.
+for a branch review. Add explicitly requested untracked files to CLI snapshots
+with `--include`. Pass a supplied patch and files needed by API seats with
+`--material`. Check which source and materials the user has selected to send
+to the configured providers.
 
 ## 2. Prepare one context and run
 
-Create a private run parent outside the reviewed repository. Write the question
+Create a private run directory outside the reviewed repository. Use a new
+subdirectory under `~/.local/share/council/runs/` or another private path
+that Codex can write to. Write the question
 to `question.txt` and any compact requirements or supplied patch to UTF-8 material
 files. Use the same prepared context for every participant. Include source excerpts
 needed by API seats: they cannot explore the repository and receive only the
 initial materials. CLI seats may read/search the frozen tracked-file snapshot.
+The desktop session needs read access to the selected credential source, write
+access to temporary files and run results, and network access to the selected
+provider routes. If the session blocks an operation, report the blocked check
+or request for the affected seat.
 
 Example shell commands (substitute the actual resolved paths):
 
 ```bash
-python3 "$SKILL_DIR/scripts/council.py" validate-config --config "$COUNCIL_CONFIG"
+python3 "$SKILL_DIR/scripts/council.py" preflight --config "$COUNCIL_CONFIG"
 python3 "$SKILL_DIR/scripts/council.py" run \
   --config "$COUNCIL_CONFIG" --mode review \
   --repo "$REPO_ROOT" --diff HEAD \
@@ -70,17 +82,20 @@ The runner performs these stages:
    question and initial materials plus anonymized, shuffled answers. All tools
    are denied and the repository snapshot is absent. Keep the private label map
    out of peer prompts. Accept only complete, valid rankings and full critiques.
+   If the peer prompt exceeds the context limit, retain the independent answers
+   and report the reason. Publish aggregate ranks only with two or more valid
+   ballots.
 3. Hand structured results to this chat. No separate paid chairman is dispatched.
 
 Anti-conformity directive: evaluate evidence, not repeated assertions. Preserve
 plausible minority findings. The runner records exact ranks and disagreements;
 do not turn preference rankings into correctness votes.
 
-Exit codes: `0` complete collection (chairman still pending), `2` partial collection
-or insufficient quorum, `3` all participants failed, `1` configuration/input error.
-For `2`, continue from the actual results and disclose the missing evidence.
-For `3`, report failures without inventing a council answer. Do not rerun a failed
-seat or repair an invalid ranking unless the user explicitly requests a new run.
+The `run` command returns `0` for a complete collection, `2` for a partial
+collection or insufficient quorum, `3` if all participants fail, and `1` for a
+configuration or input error. For `2`, use the saved results and identify the
+missing evidence. For `3`, report the failures. Start a new run only if the user
+requests it.
 
 ## 3. Inspect evidence and synthesize as chairman
 
@@ -99,7 +114,7 @@ Distinguish a defect, a hypothesis and a dismissed claim. Never claim an execute
 test based only on a model's output. Run a test only if it is separately authorized
 and appropriate for the user's review task.
 
-Produce a concise answer in the user's language with:
+Answer in the user's language. Include these items:
 
 - Actual participants/routes and complete, partial, or insufficient-quorum status.
 - Confirmed findings with severity, path/lines and concrete failure conditions,
@@ -111,7 +126,8 @@ Produce a concise answer in the user's language with:
 
 Write the synthesis to `results/final.md`. Write `results/verification.json` as an
 array (empty only when no important candidate findings exist). Each finding must
-have exactly `finding`, `sources` (participant IDs), `status` (`confirmed`,
+have exactly `finding`, `sources` (participant IDs or `chairman` for a finding
+from the current Codex chat), `status` (`confirmed`,
 `dismissed`, `unverified`) and `evidence` (code locations and reasoning or the reason
 verification was impossible). Keep unverified findings visible. Then record stage 3:
 
@@ -122,9 +138,10 @@ python3 "$SKILL_DIR/scripts/council.py" finalize \
   --verification-file "$RUN_PARENT/results/verification.json"
 ```
 
-Return the synthesis in the current chat. A run marked `awaiting_codex` is not yet
-a completed three-stage council. Finalization records the chairman's work; it
-does not mechanically prove that every human-language claim was verified.
+Return the synthesis in the current chat. A run with
+`pipeline_status: awaiting_chairman` still needs stage 3. The `finalize` command
+returns `0` when it saves the synthesis and verification. The collection status
+continues to show the results of stages 1 and 2.
 
 ## Scope of this distribution
 

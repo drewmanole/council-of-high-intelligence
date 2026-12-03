@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import gemini
-from council_runtime.common import RouteError, clean_environment, run_process
+from council_runtime.common import RouteError, clean_environment, redact, run_process
 from council_runtime.protocol import stage1_prompt, review_prompt
 
 
@@ -92,7 +92,9 @@ class GeminiAdapterTests(unittest.TestCase):
             root = Path(tmp)
             credentials = root / "original" / ".gemini" / "oauth_creds.json"
             credentials.parent.mkdir(parents=True)
-            token = {"access_token": "dummy-access-token", "refresh_token": "dummy-refresh-token"}
+            token = {"access_token": "dummy-access-token", "refresh_token": "dummy-refresh-token",
+                     "id_token": "dummy-id-token", "client_secret": "dummy-client-secret",
+                     "token_type": "Bearer", "scope": "sample.scope"}
             credentials.write_text(json.dumps(token))
             p = participant()
             p["auth"] = {"mode": "oauth", "credentials_file": "~/.gemini/oauth_creds.json"}
@@ -107,7 +109,10 @@ class GeminiAdapterTests(unittest.TestCase):
             self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
             self.assertNotIn("GEMINI_API_KEY", prepared.env)
             self.assertEqual(json.loads(credentials.read_text()), token)
-            self.assertIn("dummy-refresh-token", prepared.secrets)
+            self.assertEqual(prepared.secrets, [token[name] for name in
+                             ("access_token", "refresh_token", "id_token", "client_secret")])
+            self.assertEqual(redact("Bearer dummy-access-token uses sample.scope", prepared.secrets),
+                             "Bearer [REDACTED] uses sample.scope")
 
     def test_missing_oauth_never_uses_available_api_key(self):
         with tempfile.TemporaryDirectory() as tmp:

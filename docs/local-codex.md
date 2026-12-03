@@ -14,35 +14,31 @@ automatically upgrade the user's tools. Use separate installations if necessary.
 The maintained Google model in this distribution is **`gemini-3.8-flash`**; see
 [the Google contract](gemini-contract.md) for its strict routing configuration.
 
-Production authentication, provider availability and a macOS host were not tested
-in this development environment. Tests use local fixtures; optional contract
-probes use the real CLIs against localhost fake APIs. See [validation](validation.md).
+Local checks use fixtures on macOS. Production authentication, provider access,
+and skill discovery in Codex Desktop still need a live check. See
+[validation](validation.md) for the earlier contract probes.
 
-## Manual installation
+## Package setup
 
-Extract the downloaded source ZIP, open Terminal in its project directory, then:
+Extract the skill ZIP to a private directory. Its `council` folder contains
+`SKILL.md`, the Python runner, the examples, and the license. Open Terminal
+in that folder. Run this check before you select any models:
 
 ```bash
-./install.sh --codex-only
-mkdir -p "$HOME/.config/council"
-cp configs/council.local.example.json "$HOME/.config/council/config.json"
+python3 scripts/council.py --help
 ```
 
-The installer copies the Codex skill, complete runtime, examples, documentation,
-license and attribution to `~/.agents/skills/council`. It does not log in, install
-provider CLIs, copy credentials, or edit any reviewed project. Refresh the Codex
-skill list and select `council`, or mention `$council` in the local project chat.
-Local skill locations are documented by [OpenAI](https://learn.chatgpt.com/docs/build-skills).
+To make the skill available in Codex, install the checked `council` folder with
+your skill manager. Select `council` in the Codex skill list or enter `$council`
+in a local project chat. [OpenAI skill locations](https://learn.chatgpt.com/docs/build-skills).
 
-For a different supported skill parent, use `--codex-dir /absolute/parent`; the
-destination is `/absolute/parent/skills/council`. Avoid duplicate installations
-with the same skill name. Existing `~/.codex/skills/council` installations are not
-deleted automatically.
-
-Edit `~/.config/council/config.json` before the first run. Each participant must
-select its actual executable, exact version, model and one authentication source.
+Copy one of the examples from `configs/` to `~/.config/council/config.json`.
+Edit the copy before a run. For each participant, select the model and one
+authentication source. For a CLI participant, set the executable and exact version.
 Prefer absolute executable paths if the desktop app has a different PATH from
 your shell. `command -v opencode` and `command -v gemini` show shell locations.
+If a participant uses another name to identify itself, add that name to its
+`identity_aliases` array. For example, use `"identity_aliases": ["Model X"]`.
 
 ### OpenCode and Venice
 
@@ -131,12 +127,24 @@ does not create a second Codex session. The default configuration path is
 `~/.config/council/config.json`; use `COUNCIL_CONFIG` or an explicit request to
 select another path.
 
-For a manual smoke check without provider calls:
+Use `validate-config` to check the configuration format. Use `preflight` to
+also check local readiness. These commands make zero provider requests.
 
 ```bash
-python3 "$HOME/.agents/skills/council/scripts/council.py" validate-config \
+python3 "$HOME/.agents/skills/council/scripts/council.py" preflight \
   --config "$HOME/.config/council/config.json"
 ```
+
+Preflight returns `0` when all participants are ready and `2` when one or
+more participants are unavailable. A configuration error returns `1`.
+Local readiness does not establish access to a provider or a model.
+
+Codex needs permission to read the selected credential source and the review
+materials. It needs permission to write temporary files and the run directory.
+Live requests also need network access to the selected endpoints. Use
+`~/.local/share/council/runs/<run-id>` for private run data if Codex can write
+there. If it cannot, choose a writable private directory outside the reviewed
+repository. Give each run a new directory.
 
 An explicit manual run after your own authorization setup:
 
@@ -149,21 +157,24 @@ python3 "$HOME/.agents/skills/council/scripts/council.py" run \
   --output /absolute/path/to/new-run-directory
 ```
 
-`--diff HEAD` includes tracked staged/unstaged changes, not untracked files or
-an entire branch's changes. For branch review, pass the intended base commit
+`--diff HEAD` includes tracked staged and unstaged changes. For branch review,
+pass the intended base commit
 (usually a separately resolved merge-base). Repeat `--include relative/file`
-to explicitly copy untracked files and `--material file` to supply patches or
-requirements. Architecture mode accepts an optional repository and no diff.
+to copy an untracked file to the CLI snapshots. Use `--material file` to supply
+patches, requirements, or source excerpts to all participants. API seats only
+receive the supplied materials and the prepared context. Architecture mode
+accepts an optional repository and no diff.
 
 ## Evidence, isolation and statuses
 
 Stage 1 uses the exact same question/context bytes for all participants, with
 SHA-256 hashes in the transcript. Preflights run concurrently; after preflight,
 all requests are submitted concurrently. CLI seats each receive their own frozen
-copy of the same tracked working-tree sources. Stage 2 starts fresh sessions in
-empty working directories and reuses the saved context without another repository
-scan. All successful answers, including a reviewer's own, appear in the shuffled
-anonymous ballot, following Karpathy's source implementation.
+copy of the same tracked working-tree sources. A diff prompt lists paths changed
+since the selected base. The full snapshot inventory stays in the run directory.
+Stage 2 starts fresh sessions in empty working directories and uses the saved
+context. All successful answers, including a reviewer's own, appear in the
+shuffled anonymous ballot.
 
 Question, context and anonymous answers use lossless JSON data encoding. The
 at-sign is escaped as `\u0040` for every route because Gemini otherwise expands
@@ -194,7 +205,8 @@ repository is never used as a participant working directory.
 | Input/configuration error | No supported run could start | 1 |
 
 `complete` collection still has `pipeline_status: awaiting_chairman` until Codex
-finishes stage 3. Run outputs include:
+finishes stage 3. Successful `finalize` returns `0` for both complete and
+partial collections. Run outputs include:
 
 - `run.json`: every route, stdout/stderr, timeout/error, exact input hashes,
   successful answers, validated reviews, private label mapping and aggregate ranks.
@@ -203,14 +215,19 @@ finishes stage 3. Run outputs include:
 - `chairman.md`: handoff instructions requiring verification of every important
   finding, including single-seat claims.
 - After Codex finalizes: `final.md` and `verification.json`, with confirmed,
-  dismissed and unverified findings and supporting code locations.
+  dismissed and unverified findings and supporting code locations. A finding
+  from the current Codex chat can use `chairman` in its `sources` array.
 
-Unknown/incomplete/duplicate rankings are invalid, never inferred from prose.
-Only valid ballots enter the denominator. Exact rank ties remain ties. Identifier
-redaction and shuffled labels hide explicit attribution; they cannot prevent a
-model inferring authorship from writing style or semantic clues.
+The runner checks each ballot for unknown or duplicate labels and missing
+positions. It calculates aggregate ranks when it has at least two valid ballots.
+It keeps individual results when a limit or failure prevents aggregate ranking.
+The runner removes explicit self-identification and assigns shuffled labels.
+It keeps technology names that form part of an argument. Models can still use
+text style or details to infer authorship.
 
-Per-seat timeouts terminate the full subprocess group and retain bounded output.
+Per-seat timeouts trigger subprocess cleanup and retain bounded output.
+The runner reports separately if the operating system prevents it from
+confirming cleanup.
 No failed request is replaced by a simulation, another model or a paid API.
 CLIs may retry the same model internally according to their pinned implementation;
 the runner adds no retry. Google overage billing is disabled explicitly.

@@ -32,8 +32,10 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             base_env: dict[str, str], source_env: dict[str, str]) -> PreparedCommand:
     validate(participant)
     key = source_env.get(participant["auth"]["env"], "")
-    if not key:
+    if not isinstance(key, str) or not key.strip():
         raise RouteError(f"Missing API credential environment variable: {participant['auth']['env']}")
+    if any(character in key for character in "\x00\r\n"):
+        raise RouteError("The selected API credential contains a forbidden character")
     env = dict(base_env)
     env["COUNCIL_API_KEY"] = key
     request = {"url": participant["base_url"].rstrip("/") + "/chat/completions",

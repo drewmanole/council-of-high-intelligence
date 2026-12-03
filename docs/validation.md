@@ -1,5 +1,9 @@
 # Implementation and validation report
 
+This report records checks of the original local fork before the macOS beta.
+Its test results apply to that revision. See [the local guide](local-codex.md)
+for current use and validation limits.
+
 ## Source provenance
 
 - Council of High Intelligence base: `0xNyk/council-of-high-intelligence`, commit `fe66500239c88034d9badf53b5c4cff95e3d4329` (upstream version 1.2.0).

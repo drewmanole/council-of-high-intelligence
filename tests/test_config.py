@@ -99,7 +99,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_ids_types_and_models_reject_malformed_values(self):
         cases = {
-            "id": [None, [], "a", "../escape", "Uppercase", "seat/beta", "a" * 65],
+            "id": [None, [], "a", "../escape", "Uppercase", "seat/beta", "chairman", "a" * 65],
             "type": [None, [], {}, 3, "auto", "agy", "simulated"],
             "model": [None, [], {}, "", "auto model", "model\x00bad", "model\nnext", "\ud800", "a" * 201],
         }

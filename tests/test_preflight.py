@@ -1,0 +1,113 @@
+"""Check local preflight with stand-in executables and credentials."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from council_runtime import gemini, opencode
+from council_runtime.preflight import preflight
+
+
+def launcher(path: Path, body: str) -> str:
+    path.write_text(body, encoding="utf-8")
+    path.chmod(0o700)
+    return str(path)
+
+
+def gemini_seat(command: str) -> dict:
+    return {"id": "google", "type": "gemini", "command": [command], "version": gemini.VERSION,
+            "model": gemini.MODEL, "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
+
+
+def api_seat() -> dict:
+    return {"id": "api", "type": "openai-compatible", "model": "test-model",
+            "base_url": "https://example.invalid/v1", "auth": {"mode": "env", "env": "SELECTED_API_KEY"}}
+
+
+class PreflightTests(unittest.TestCase):
+    def test_missing_gemini_does_not_block_other_routes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = launcher(root / "opencode", "#!/bin/sh\n"
+                                  'test "$#" = 1 && test "$1" = --version || exit 8\n'
+                                  'test -z "$VENICE_API_KEY$HTTP_PROXY$OPENAI_API_KEY" || exit 9\n'
+                                  'test -f "$OPENCODE_CONFIG_DIR/opencode.json" || exit 10\n'
+                                  f'printf "{opencode.VERSION}\\n"\n')
+            venice = {"id": "venice", "type": "opencode", "command": [executable],
+                      "version": opencode.VERSION, "model": "venice/test-model",
+                      "auth": {"mode": "env", "env": "SELECTED_VENICE_KEY"}}
+            missing = gemini_seat(str(root / "missing"))
+            with patch.object(opencode, "_reject_managed_config"), patch.dict(os.environ, {"VENICE_API_KEY": "other-key"}):
+                result = preflight({"participants": [missing, venice, api_seat()]},
+                                   {"SELECTED_VENICE_KEY": "fixture-venice", "SELECTED_API_KEY": "fixture-api"})
+
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["provider_calls"], 0)
+        google, venice, api = result["participants"]
+        self.assertEqual(google["status"], "unavailable")
+        self.assertEqual(google["failed_check"], "executable")
+        self.assertEqual(venice["status"], "ready")
+        self.assertEqual(venice["checks"]["cli_version"], opencode.VERSION)
+        self.assertEqual(venice["checks"]["first_opinion_tools"], ["glob", "grep", "read"])
+        self.assertEqual(venice["checks"]["peer_review_tools"], [])
+        self.assertEqual(api["status"], "ready")
+        self.assertEqual(api["checks"]["first_opinion_tools"], [])
+        self.assertEqual(api["provider_authorization"], "not_checked")
+        self.assertNotIn("fixture-venice", json.dumps(result))
+        self.assertNotIn("fixture-api", json.dumps(result))
+
+    def test_gemini_resolves_node_shebang_and_only_runs_version_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cli_bin, node_bin = root / "cli-bin", root / "node-bin"
+            cli_bin.mkdir()
+            node_bin.mkdir()
+            executable = launcher(cli_bin / "gemini", "#!/usr/bin/env node\n")
+            node = node_bin / "node"
+
+            def check(node_version: str, cli_version: str) -> dict:
+                launcher(node, "#!/bin/sh\n"
+                         'test -z "$NODE_OPTIONS$GEMINI_API_KEY$SELECTED_GOOGLE_KEY" || exit 8\n'
+                         f'if [ "$#" = 1 ] && [ "$1" = --version ]; then printf "{node_version}\\n"; exit; fi\n'
+                         f'test "$#" = 2 && test "$1" = "{executable}" && test "$2" = --version || exit 9\n'
+                         'test -f "$GEMINI_CLI_HOME/.gemini/settings.json" || exit 10\n'
+                         f'printf "{cli_version}\\n"\n')
+                with patch.dict(os.environ, {"PATH": str(node_bin), "NODE_OPTIONS": "unselected"}):
+                    return preflight({"participants": [gemini_seat(executable), api_seat()]},
+                                     {"SELECTED_GOOGLE_KEY": "fixture-gemini", "SELECTED_API_KEY": "fixture-api"})
+
+            ready = check("v20.1.2", gemini.VERSION)
+            old_node = check("v19.9.9", gemini.VERSION)
+            wrong_cli = check("v20.1.2", "0.71.0")
+
+        self.assertEqual(ready["status"], "ready")
+        google = ready["participants"][0]
+        self.assertEqual(google["checks"]["node_version"], "v20.1.2")
+        self.assertEqual(google["checks"]["cli_version"], gemini.VERSION)
+        self.assertEqual(google["checks"]["first_opinion_tools"], sorted(gemini.READ_TOOLS))
+        self.assertEqual(google["checks"]["peer_review_tools"], [])
+        self.assertNotIn("fixture-gemini", json.dumps(ready))
+        self.assertEqual(old_node["participants"][0]["failed_check"], "node_version")
+        self.assertIn("version contract mismatch", wrong_cli["participants"][0]["error"])
+
+    def test_api_only_checks_the_selected_local_auth_source(self):
+        config = {"participants": [api_seat(), {**api_seat(), "id": "second", "model": "another-model"}]}
+        with patch("council_runtime.common.subprocess.Popen", side_effect=AssertionError("No subprocess expected")):
+            result = preflight(config, {"OPENAI_API_KEY": "unselected-key"})
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(result["provider_calls"], 0)
+        for route in result["participants"]:
+            self.assertEqual(route["status"], "unavailable")
+            self.assertIn("Missing API credential", route["error"])
+        self.assertNotIn("unselected-key", json.dumps(result))
+
+
+if __name__ == "__main__":
+    unittest.main()

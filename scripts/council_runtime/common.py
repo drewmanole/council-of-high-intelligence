@@ -8,6 +8,7 @@ import selectors
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -41,17 +42,33 @@ class ProcessResult:
     exit_code: int | None
     status: str
     duration_seconds: float
+    cleanup_error: str | None = None
+
+
+@dataclass
+class CapturedProcess:
+    stdout: bytes
+    stderr: bytes
+    exit_code: int | None
+    status: str
+    duration_seconds: float
+    cleanup_error: str | None
 
 
 def write_private(path: Path, text: str) -> None:
+    data = text.encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    path.chmod(0o600)
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
-def resolve_command(command: list[str]) -> list[str]:
+def resolve_command(command: list[str], *, node_launcher: bool = False) -> list[str]:
     if not isinstance(command, list) or not command or not all(
         isinstance(x, str) and x and "\x00" not in x for x in command
     ):
@@ -60,7 +77,18 @@ def resolve_command(command: list[str]) -> list[str]:
     if not found:
         raise RouteError(f"Executable not found: {command[0]}")
     # Preserve symlinks: npm/Bun launchers can rely on their installed basename.
-    return [os.path.abspath(found), *command[1:]]
+    argv = [os.path.abspath(found), *command[1:]]
+    if node_launcher:
+        launcher = Path(argv[0])
+        if launcher.is_file():
+            with launcher.open("rb") as stream:
+                shebang = stream.readline(128).rstrip().split()
+            if shebang in ([b"#!/usr/bin/env", b"node"], [b"#!", b"/usr/bin/env", b"node"]):
+                node = shutil.which("node")
+                if not node:
+                    raise RouteError("Cannot find Node.js for the CLI launcher")
+                argv.insert(0, os.path.abspath(node))
+    return argv
 
 
 def clean_environment(state: Path, command: list[str] | None = None) -> dict[str, str]:
@@ -81,43 +109,86 @@ def clean_environment(state: Path, command: list[str] | None = None) -> dict[str
     return env
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
+def _signal_group(pid: int) -> str | None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except OSError as exc:
+        return f"Cannot signal the process group ({type(exc).__name__})"
+    return None
+
+
+def _reap_leader(proc: subprocess.Popen, timeout: float) -> bool:
+    try:
+        proc.wait(timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+    return True
+
+
+def _cleanup_process(proc: subprocess.Popen) -> str | None:
+    group_error = _signal_group(proc.pid)
+    if group_error:
+        # macOS can report EPERM while an exited group leader is still a zombie.
+        # Reap it, then signal again in case the group still has live children.
+        _reap_leader(proc, 0.1)
+        group_error = _signal_group(proc.pid)
+    reaped = _reap_leader(proc, 0.2)
+    if not reaped:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        reaped = _reap_leader(proc, 0.3)
+    if group_error and reaped:
+        group_error = _signal_group(proc.pid)
+    errors = [error for error in (group_error, None if reaped else "Cannot reap the process leader") if error]
+    return ". ".join(errors) or None
 
 
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
     timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
 ) -> ProcessResult:
-    """Bound wall time/output, close stdin, and reap the whole process group.
+    capture = capture_process(
+        argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
+        timeout=timeout, max_output_bytes=max_output_bytes,
+    )
+    return ProcessResult(
+        capture.stdout.decode("utf-8", "replace"), capture.stderr.decode("utf-8", "replace"),
+        capture.exit_code, capture.status, capture.duration_seconds, capture.cleanup_error,
+    )
 
-    Streaming stdout AND stderr avoids pipe deadlocks. No shell is ever used.
-    Killing the process group also covers a child holding a pipe after its parent
-    exits. A timeout never leads to a new request or to a different provider.
-    """
+
+def capture_process(
+    argv: list[str], *, cwd: Path, env: dict[str, str], input_bytes: bytes | None = None,
+    timeout: float, max_output_bytes: int,
+) -> CapturedProcess:
+    """Collect binary output from both pipes. Limit time and total output."""
     started = time.monotonic()
+    deadline = started + timeout
     proc = subprocess.Popen(
-        argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True, shell=False,
     )
     output = {"stdout": bytearray(), "stderr": bytearray()}
-    pending = memoryview(prompt.encode("utf-8"))
+    pending = memoryview(input_bytes or b"")
+    available = max(0, max_output_bytes)
     status = "ok"
-    with selectors.DefaultSelector() as selector:
-        for stream, name in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
-            os.set_blocking(stream.fileno(), False)
-            selector.register(stream, selectors.EVENT_READ, name)
-        if pending:
-            os.set_blocking(proc.stdin.fileno(), False)
-            selector.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
-        else:
-            proc.stdin.close()
-        try:
+    try:
+        with selectors.DefaultSelector() as selector:
+            for stream, name in ((proc.stdout, "stdout"), (proc.stderr, "stderr")):
+                os.set_blocking(stream.fileno(), False)
+                selector.register(stream, selectors.EVENT_READ, name)
+            if pending:
+                os.set_blocking(proc.stdin.fileno(), False)
+                selector.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+            elif proc.stdin is not None:
+                proc.stdin.close()
             while selector.get_map():
-                remaining = timeout - (time.monotonic() - started)
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     status = "timeout"
                     break
@@ -132,37 +203,38 @@ def run_process(
                             selector.unregister(key.fileobj)
                             key.fileobj.close()
                     else:
-                        chunk = os.read(key.fd, 65536)
+                        chunk = os.read(key.fd, min(65536, available + 1))
                         if not chunk:
                             selector.unregister(key.fileobj)
                             key.fileobj.close()
                             continue
-                        current = sum(len(b) for b in output.values())
-                        available = max(0, max_output_bytes - current)
                         output[key.data].extend(chunk[:available])
                         if len(chunk) > available:
                             status = "output_limit"
                             break
+                        available -= len(chunk)
                 if status != "ok":
                     break
             if status == "ok":
                 try:
-                    proc.wait(timeout=max(0.001, timeout - (time.monotonic() - started)))
+                    proc.wait(timeout=max(0.001, deadline - time.monotonic()))
                 except subprocess.TimeoutExpired:
                     status = "timeout"
+                else:
+                    if proc.returncode:
+                        status = "process_error"
+    finally:
+        try:
+            cleanup_error = _cleanup_process(proc)
         finally:
-            # A CLI must not leave background processes after a request completes.
-            _kill_group(proc)
-            proc.wait()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if not stream.closed:
+                if stream is not None and not stream.closed:
                     stream.close()
-    if status == "ok" and proc.returncode:
-        status = "process_error"
-    return ProcessResult(
-        output["stdout"].decode("utf-8", "replace"),
-        output["stderr"].decode("utf-8", "replace"), proc.returncode, status,
-        round(time.monotonic() - started, 6),
+    if status == "ok" and cleanup_error:
+        status = "cleanup_error"
+    return CapturedProcess(
+        bytes(output["stdout"]), bytes(output["stderr"]), proc.returncode, status,
+        round(time.monotonic() - started, 6), cleanup_error,
     )
 
 

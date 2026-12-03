@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from .common import (
@@ -98,7 +99,7 @@ def _api_key(auth: dict, source_env: dict) -> str:
                 raise ValueError("Credential database does not exist")
             # Do not start OpenCode against the user's database, copy it or load any
             # of its session/config/Console integrations. Only this row is read.
-            with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2) as db:
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
                 db.execute("PRAGMA query_only=ON")
                 rows = db.execute(
                     "SELECT integration_id, value FROM credential WHERE id = ?", (auth["credential_id"],)

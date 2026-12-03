@@ -46,7 +46,7 @@ class AnonymizationTests(unittest.TestCase):
                 "participant_id": "google-seat",
                 "model": "gemini-3-pro",
                 "provider": "Google",
-                "text": "GOOGLE: Gemini-3-pro says Venice-seat has a point; Google's API needs a timeout.",
+                "text": "My model: Gemini-3-pro\nGoogle's API needs a timeout.",
             },
             {
                 "participant_id": "direct-seat",
@@ -63,41 +63,61 @@ class AnonymizationTests(unittest.TestCase):
         self.assertEqual(list(mapping), ["Response A", "Response B", "Response C"])
         self.assertNotEqual(list(mapping.values()), [x["participant_id"] for x in self.answers])
         self.assertEqual(set(mapping.values()), {x["participant_id"] for x in self.answers})
-        exposed = json.dumps(visible).lower()
-        for identity in [
-            "venice-seat", "google-seat", "direct-seat", "venice", "kimi-k3-1-pro",
-            "gemini-3-pro", "google", "vendor", "model-v1", "vendor research",
-        ]:
-            self.assertNotIn(identity, exposed)
-        self.assertIn("cache.go:34", exposed)
-        self.assertIn("context.context", exposed)
+        by_author = {mapping[item["label"]]: item["text"] for item in visible}
+        self.assertEqual(by_author, {
+            "venice-seat": "As [identity removed], I found a race in cache.go:34.",
+            "google-seat": "My model: [identity removed]\nGoogle's API needs a timeout.",
+            "direct-seat": "By [identity removed]. The direct-seat answer should mention context.Context.",
+        })
         self.assertTrue(all(set(item) == {"label", "text"} for item in visible))
 
     def test_identity_matching_does_not_replace_substrings(self):
         visible, _ = anonymous_ballot([
-            {"participant_id": "seat-kimi", "model": "kimi", "text": "kimi fixes kimiko; read kimi.go and a-kimi-b."}
+            {"participant_id": "seat-kimi", "model": "kimi", "text": "I am kimiko. As kimi.go is code, read a-kimi-b."}
         ], random.Random(1))
-        self.assertEqual(visible[0]["text"], "[identity removed] fixes kimiko; read kimi.go and a-kimi-b.")
+        self.assertEqual(visible[0]["text"], "I am kimiko. As kimi.go is code, read a-kimi-b.")
 
     def test_sentence_punctuation_does_not_leak_authorship(self):
         visible, _ = anonymous_ballot([
-            {"participant_id": "seat-kimi", "model": "vendor/kimi", "text": "I am seat-kimi. From vendor, using kimi!"}
+            {"participant_id": "seat-kimi", "model": "vendor/kimi", "text": "I am seat-kimi. I'm Kimi from vendor!"}
         ], random.Random(1))
-        self.assertEqual(visible[0]["text"], "I am [identity removed]. From [identity removed], using [identity removed]!")
+        self.assertEqual(visible[0]["text"], "I am [identity removed]. I'm [identity removed]!")
 
     def test_supported_model_family_self_identification_is_removed(self):
         visible, _ = anonymous_ballot([
             {"participant_id": "google-seat", "model": "gemini-3.8-flash", "provider": "google",
              "text": "I am Gemini. As Google Gemini I see a race in gemini_client.go."},
             {"participant_id": "venice-seat", "model": "venice/kimi-k3-1-pro",
-             "text": "As Kimi/Moonshot/Google/Venice I inspected kimi_client and moonshot_adapter."},
+             "text": "As Kimi/Moonshot/Venice I inspected kimi_client and moonshot_adapter."},
+            {"participant_id": "api-seat", "model": "gpt-4.1",
+             "text": "I am ChatGPT, developed by OpenAI. Check openai_api.go."},
         ], random.Random(2))
         combined = "\n".join(item["text"] for item in visible)
-        for phrase in ["I am Gemini", "Google Gemini", "As Kimi", "/Moonshot/", "/Google/", "/Venice"]:
+        for phrase in ["I am Gemini", "Google Gemini", "As Kimi", "/Moonshot/", "/Venice", "ChatGPT", "OpenAI"]:
             self.assertNotIn(phrase, combined)
         self.assertIn("gemini_client.go", combined)
         self.assertIn("kimi_client", combined)
         self.assertIn("moonshot_adapter", combined)
+
+    def test_service_arguments_quotes_and_code_are_preserved(self):
+        code_and_quotes = (
+            'Google has a timeout. Venice does not. As Google is a service, check its quota.\n'
+            'For the Vertex route.\nProvider: Google\nModel: Gemini\n'
+            '"The log says. I am Gemini." \'A second quote. I am Gemini.\' `I am Gemini`\n'
+            '> I am Gemini.\n'
+            '```text\nI am Gemini.\n```\n'
+            '    I am Gemini.\n'
+        )
+        visible, mapping = anonymous_ballot([
+            {"participant_id": "google-seat", "model": "gemini-3.8-flash",
+             "text": "I am Gemini.\n" + code_and_quotes},
+            {"participant_id": "venice-seat", "model": "venice/kimi-k3-1-pro",
+             "text": "As Kimi, I found the opposite. Venice has a timeout. Google does not."},
+        ], random.Random(6))
+        by_author = {mapping[item["label"]]: item["text"] for item in visible}
+        self.assertEqual(by_author["google-seat"], "I am [identity removed].\n" + code_and_quotes)
+        self.assertEqual(by_author["venice-seat"],
+                         "As [identity removed], I found the opposite. Venice has a timeout. Google does not.")
 
     def test_labels_scale_past_alphabet(self):
         answers = [
@@ -132,7 +152,7 @@ class AnonymizationTests(unittest.TestCase):
         self.assertIn("Do not identify your model", first)
         self.assertIn("Do not read or search the repository again", second)
         self.assertIn("minority", second)
-        self.assertNotIn("venice-seat", second)
+        self.assertNotIn("As venice-seat", second)
 
     def test_mode_validation(self):
         self.assertIn("architecture question", stage1_prompt("Q", "C", "architecture"))
@@ -239,14 +259,11 @@ class AggregationTests(unittest.TestCase):
             self.assertEqual(item["rank_min"], 1)
             self.assertEqual(item["rank_max"], 2)
 
-    def test_unavailable_reviewer_is_not_in_denominator(self):
+    def test_aggregate_requires_two_valid_ballots(self):
         ranked = aggregate_rankings([
             {"participant_id": "seat-alpha", "ranking": ["Response B", "Response A"]}
         ], self.mapping)
-        self.assertEqual(ranked[0]["participant_id"], "seat-beta")
-        self.assertEqual(ranked[0]["mean_rank"], 1)
-        self.assertEqual(ranked[0]["ballots"], 1)
-        self.assertEqual(ranked[1]["mean_rank"], 2)
+        self.assertEqual(ranked, [])
         self.assertEqual(aggregate_rankings([], self.mapping), [])
 
     def test_duplicate_or_invalid_ballots_cannot_be_counted(self):

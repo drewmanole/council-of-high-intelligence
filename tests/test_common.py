@@ -1,8 +1,8 @@
 """Real local subprocess checks, with no provider CLIs or credentials."""
 
+import errno
 import os
 from pathlib import Path
-import shutil
 import signal
 import stat
 import subprocess
@@ -36,31 +36,44 @@ class CommonTests(unittest.TestCase):
     def run_stub(self, code, **kwargs):
         return run_process([sys.executable, "-c", code], cwd=self.root, env=self.env, **kwargs)
 
-    def assert_process_not_running(self, pid):
-        """A killed orphan can briefly remain as a zombie on Linux/macOS."""
-        for _ in range(30):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            proc_stat = Path(f"/proc/{pid}/stat")
-            try:
-                # procfs can disappear between exists/open, or produce an empty
-                # read while the task is exiting. Observe again on that case.
-                if proc_stat.exists() and proc_stat.read_text().rpartition(") ")[2].startswith("Z"):
-                    return
-            except (FileNotFoundError, ProcessLookupError):
-                return
-            if not proc_stat.exists() and shutil.which("ps"):
-                result = subprocess.run(["ps", "-p", str(pid), "-o", "stat="], capture_output=True, text=True)
-                if not result.stdout.strip() or result.stdout.strip().startswith("Z"):
-                    return
-            time.sleep(0.02)
+    def run_with_background_child(self, *, sleep_with_output, timeout):
+        fifo = self.root / "child-lifetime"
+        os.mkfifo(fifo)
+        ready = self.root / "child-ready"
+        child = (
+            "import os,pathlib,time\n"
+            f"fd=os.open({str(fifo)!r},os.O_WRONLY)\n"
+            "os.write(fd,b'R')\n"
+            f"pathlib.Path({str(ready)!r}).touch()\n"
+            "time.sleep(20)\n"
+        )
+        streams = "" if sleep_with_output else (
+            ",stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL"
+        )
+        parent = (
+            "import pathlib,subprocess,sys,time\n"
+            f"p=subprocess.Popen([sys.executable,'-c',{child!r}]{streams})\n"
+            f"while not pathlib.Path({str(ready)!r}).exists(): time.sleep(0.01)\n"
+            "print(p.pid,flush=True)\n"
+        )
+        fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
         try:
-            os.kill(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        self.fail(f"child process {pid} survived completion")
+            result = self.run_stub(parent, timeout=timeout)
+            pid = int(result.stdout.strip())
+            self.assertEqual(os.read(fd, 1), b"R")
+            for _ in range(30):
+                try:
+                    self.assertEqual(os.read(fd, 1), b"")
+                    return result
+                except BlockingIOError:
+                    time.sleep(0.02)
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.fail(f"Child process {pid} survived completion")
+        finally:
+            os.close(fd)
 
     def test_large_stdin_and_both_output_pipes_make_progress(self):
         # The child fills both output pipes before consuming an input larger
@@ -82,27 +95,57 @@ class CommonTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "process-group lifecycle is POSIX-specific")
     def test_timeout_kills_child_holding_pipe_after_parent_exit(self):
-        code = (
-            "import subprocess,sys\n"
-            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(20)'])\n"
-            "print(p.pid,flush=True)\n"
-        )
-        result = self.run_stub(code, timeout=0.3)
+        result = self.run_with_background_child(sleep_with_output=True, timeout=0.5)
         self.assertEqual(result.status, "timeout")
         self.assertLess(result.duration_seconds, 2)
-        self.assert_process_not_running(int(result.stdout.strip()))
 
     @unittest.skipUnless(os.name == "posix", "process-group lifecycle is POSIX-specific")
     def test_success_also_reaps_background_child(self):
-        code = (
-            "import subprocess,sys\n"
-            "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(20)'],"
-            "stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
-            "print(p.pid,flush=True)\n"
-        )
-        result = self.run_stub(code, timeout=2)
+        result = self.run_with_background_child(sleep_with_output=False, timeout=2)
         self.assertEqual(result.status, "ok")
-        self.assert_process_not_running(int(result.stdout.strip()))
+
+    def test_group_signal_again_after_permission_error_kills_background_child(self):
+        kill_group = os.killpg
+        attempts = []
+
+        def signal_group(pid, signum):
+            attempts.append(pid)
+            if len(attempts) == 1:
+                raise PermissionError(errno.EPERM, "Permission denied")
+            kill_group(pid, signum)
+
+        with patch("council_runtime.common.os.killpg", side_effect=signal_group):
+            result = self.run_with_background_child(sleep_with_output=False, timeout=2)
+        self.assertEqual(result.status, "ok")
+        self.assertIsNone(result.cleanup_error)
+        self.assertEqual(len(attempts), 2)
+
+    def test_cleanup_error_keeps_primary_status_and_closes_streams(self):
+        cases = (
+            ("timeout", "import time; print('ready', flush=True); time.sleep(10)", 0.15, 100),
+            ("output_limit", "import os; os.write(1,b'ready'); os.write(2,b'other')", 2, 5),
+        )
+        popen = subprocess.Popen
+        processes = []
+
+        def start(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        with patch("council_runtime.common.subprocess.Popen", side_effect=start), patch(
+            "council_runtime.common.os.killpg", side_effect=PermissionError(errno.EPERM, "Permission denied"),
+        ):
+            for status, code, timeout, limit in cases:
+                with self.subTest(status=status):
+                    result = self.run_stub(code, timeout=timeout, max_output_bytes=limit)
+                    self.assertEqual(result.status, status)
+                    self.assertIn("process group", result.cleanup_error)
+                    self.assertLess(result.duration_seconds, 1.5)
+                    self.assertIsNotNone(result.exit_code)
+                    process = processes[-1]
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        self.assertTrue(stream.closed)
 
     def test_output_limit_is_combined_and_stops_process(self):
         code = "import os\nwhile True:\n os.write(1,b'A'*4096)\n os.write(2,b'B'*4096)\n"
@@ -187,6 +230,26 @@ class CommonTests(unittest.TestCase):
             with self.subTest(command=command), self.assertRaises(RouteError):
                 resolve_command(command)
 
+    def test_node_launcher_uses_the_selected_node_outside_clean_path(self):
+        launcher_dir = self.root / "launchers"
+        launcher_dir.mkdir()
+        launcher = launcher_dir / "gemini"
+        launcher.write_text("#!/usr/bin/env node\nprint('fixture')\n")
+        launcher.chmod(0o700)
+        node_dir = self.root / "node manager" / "bin"
+        node_dir.mkdir(parents=True)
+        node = node_dir / "node"
+        node.symlink_to(sys.executable)
+        other = self.root / "unrelated bin"
+        with patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, (node_dir, launcher_dir, other)))}):
+            command = resolve_command(["gemini"], node_launcher=True)
+            env = clean_environment(self.root / "node-state", command)
+        self.assertEqual(command, [str(node), str(launcher)])
+        self.assertNotIn(str(other), env["PATH"].split(os.pathsep))
+        result = run_process(command, cwd=self.root, env=env, timeout=2)
+        self.assertEqual(result.status, "ok", result)
+        self.assertEqual(result.stdout, "fixture\n")
+
     def test_private_artifacts_and_recursive_secret_redaction(self):
         path = self.root / "private" / "request.json"
         write_private(path, "one")
@@ -199,6 +262,17 @@ class CommonTests(unittest.TestCase):
             "stderr": "provider echoed [REDACTED]", "nested": [{"body": "[REDACTED]"}], "number": 3,
         })
         self.assertEqual(value["nested"][0]["body"], secret)
+
+    def test_private_write_is_atomic_when_encoding_or_replace_fails(self):
+        path = self.root / "request.json"
+        write_private(path, "previous")
+        with self.assertRaises(UnicodeEncodeError):
+            write_private(path, "\ud800")
+        self.assertEqual(path.read_text(), "previous")
+        with patch("council_runtime.common.os.replace", side_effect=OSError), self.assertRaises(OSError):
+            write_private(path, "new")
+        self.assertEqual(path.read_text(), "previous")
+        self.assertEqual(list(self.root.glob(".request.json.*")), [])
 
 
 def json_dump(value):

@@ -11,13 +11,17 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime.common import RouteError
+from council_runtime.common import ProcessResult, RouteError
 from council_runtime.config import load_config
-from council_runtime.runner import finalize, run_council
+from council_runtime.protocol import review_prompt
+from council_runtime.runner import _invoke, finalize, run_council
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
+QUESTION = "Review the change and check important minority findings."
 
 
 class APIFixture(http.server.BaseHTTPRequestHandler):
@@ -36,8 +40,12 @@ class APIFixture(http.server.BaseHTTPRequestHandler):
             labels = [x["label"] for x in ballot]
             text = json.dumps({"critiques": [{"label": x, "assessment": "Plausible; verify."} for x in labels],
                                "ranking": labels, "disagreements": []})
+            if self.server.behavior == "invalid_review_encoding":
+                text = text.replace("Plausible; verify.", r"\ud800")
         else:
             text = "Finding: inspect src/service.py:2. I have only the supplied materials."
+            if self.server.behavior == "invalid_answer_encoding":
+                text = "\ud800"
         response = {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": text}}]}
         if self.server.behavior == "mismatch":
             response["model"] = "different-paid-model"
@@ -106,7 +114,7 @@ class RunnerTests(unittest.TestCase):
         return load_config(path)
 
     def run_council(self, config, name="run"):
-        return run_council(config, question="Review the change and check important minority findings.", mode="review",
+        return run_council(config, question=QUESTION, mode="review",
                            repo=self.repo, materials=[], diff_ref="HEAD", include=[], output=self.root / name, source_env=self.env)
 
     def test_parallel_identical_input_routes_anonymity_fresh_context_and_finalize(self):
@@ -151,11 +159,11 @@ class RunnerTests(unittest.TestCase):
         synthesis = self.root / "synthesis.md"
         synthesis.write_text("Verified minority issue against src/helper.py:1; details retained in verification.")
         verification = self.root / "verification-input.json"
-        verification.write_text(json.dumps([{"finding": "Potential overflow", "sources": ["seat-venice"],
+        verification.write_text(json.dumps([{"finding": "Potential overflow", "sources": ["seat-venice", "chairman"],
                                               "status": "unverified", "evidence": "src/helper.py:1; integer range requirements absent"}]))
         finalized = finalize(self.root / "run", synthesis, verification)
         self.assertEqual(finalized["chairman"]["status"], "complete")
-        self.assertEqual(finalized["chairman"]["verification"][0]["sources"], ["seat-venice"])
+        self.assertEqual(finalized["chairman"]["verification"][0]["sources"], ["seat-venice", "chairman"])
         with self.assertRaises(RouteError):
             finalize(self.root / "run", synthesis, verification)
 
@@ -185,6 +193,78 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(all(x["ballots"] == 2 for x in result["ranking"]))
         self.assertEqual(len(result["stage2"]), 3)  # no correction call
 
+    def test_one_valid_ballot_remains_visible_without_a_ranking(self):
+        with api_fixture("invalid_review_encoding") as server:
+            config = self.config(f"http://127.0.0.1:{server.server_port}/v1", "invalid_review")
+            result = self.run_council(config)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["counts"]["valid_reviews"], 1)
+        self.assertEqual(result["stage2"][2]["status"], "invalid_review")
+        self.assertEqual(result["ranking"], [])
+        self.assertTrue(result["stage2"][1]["review"]["ranking"])
+        self.assertTrue(result["disagreements"])
+        self.assertEqual(json.loads((self.root / "run/run.json").read_text())["ranking"], [])
+
+    def test_invalid_utf8_answer_does_not_stop_healthy_seats(self):
+        with api_fixture("invalid_answer_encoding") as server:
+            result = self.run_council(self.config(f"http://127.0.0.1:{server.server_port}/v1"))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["counts"], {"configured": 3, "answers": 2, "valid_reviews": 2})
+        self.assertEqual(result["stage1"][2]["status"], "route_error")
+        self.assertIn("UTF-8", result["stage1"][2]["error"])
+        self.assertEqual(result["stage2_skipped"], ["seat-http"])
+        self.assertEqual(len(server.requests), 1)
+        completed = json.loads((self.root / "run/run.json").read_text(encoding="utf-8"))
+        self.assertEqual(completed["status"], "partial")
+
+    def test_identity_aliases_in_participant_config(self):
+        self.config("http://127.0.0.1:54321/v1")
+        path = self.root / "config.json"
+        config = json.loads(path.read_text())
+        for aliases in ["Custom", [""], ["  "], ["\ud800"], [False]]:
+            with self.subTest(aliases=aliases), self.assertRaisesRegex(RouteError, "identity_aliases"):
+                config["participants"][0]["identity_aliases"] = aliases
+                path.write_text(json.dumps(config))
+                load_config(path)
+        config["participants"][0]["identity_aliases"] = ["Fixture Research", "β-lab"]
+        path.write_text(json.dumps(config))
+        self.assertEqual(load_config(path)["participants"][0]["identity_aliases"], ["Fixture Research", "β-lab"])
+
+    def test_stage2_limit_uses_generated_utf8_prompt_and_preserves_stage1(self):
+        config = self.config("http://127.0.0.1:54321/v1")
+        config["participants"][0]["identity_aliases"] = ["Fixture Research"]
+        detail = "α@" * 80
+        original_texts = ["I am Fixture Research. " + detail, "Google is an option.", "Check the evidence."]
+        visible_texts = ["I am [identity removed]. " + detail, *original_texts[1:]]
+        ballots = [{"label": f"Response {label}", "text": text} for label, text in zip("ABC", visible_texts)]
+        prompt = review_prompt(QUESTION, "Prepared materials.", ballots)
+        size = len(prompt.encode("utf-8"))
+        self.assertLess(len(prompt), size - 1)
+        answers = [{"participant_id": p["id"], "model": p["model"], "text": text, "status": "ok",
+                    "route": {"type": p["type"]}} for p, text in zip(config["participants"], original_texts)]
+
+        for limit, name in ((size - 1, "over-limit"), (size, "at-limit")):
+            with (self.subTest(limit=limit),
+                  patch("council_runtime.runner.initial_context", return_value="Prepared materials."),
+                  patch("council_runtime.runner.run_stage", side_effect=[answers, []]) as collect):
+                config["limits"]["max_context_bytes"] = limit
+                result = self.run_council(config, name)
+                output = self.root / name
+                self.assertEqual(result["stage1"], answers)
+                if limit < size:
+                    self.assertEqual(collect.call_count, 1)
+                    self.assertFalse((output / "stage2-prompt.txt").exists())
+                    self.assertEqual(result["status"], "partial")
+                    self.assertEqual(result["chairman"]["status"], "awaiting_codex")
+                    self.assertIn(f"{size} bytes", result["stage2_skip_reason"])
+                    self.assertIn(result["stage2_skip_reason"], (output / "report.md").read_text())
+                    self.assertEqual(json.loads((output / "run.json").read_text())["stage1"], answers)
+                else:
+                    self.assertEqual(collect.call_count, 2)
+                    self.assertEqual((output / "stage2-prompt.txt").stat().st_size, size)
+                    self.assertCountEqual([item["text"] for item in result["anonymous_ballot"]], visible_texts)
+                    self.assertIsNone(result["stage2_skip_reason"])
+
     def test_timeout_and_snapshot_write_exclude_seat_and_preserve_source(self):
         for behavior in ("hang", "mutate"):
             with self.subTest(behavior=behavior), api_fixture() as server:
@@ -194,6 +274,19 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result["status"], "partial")
                 self.assertEqual(result["stage1"][0]["status"], "timeout" if behavior == "hang" else "route_error")
                 self.assertEqual((self.repo / "src/service.py").read_text(), "def service():\n    return 2\n")
+
+    def test_snapshot_check_warning_preserves_process_status_and_cleanup_error(self):
+        prepared = SimpleNamespace(argv=[], cwd=self.root, env={}, metadata={}, secrets=[])
+        for status in ("timeout", "output_limit"):
+            process = ProcessResult("", "", None, status, 0.5, "Process cleanup could not be verified")
+            with (self.subTest(status=status),
+                  patch("council_runtime.runner.run_process", return_value=process),
+                  patch("council_runtime.runner._snapshot_unchanged", side_effect=OSError)):
+                record = _invoke({"type": "gemini"}, {"stage": 1}, prepared, "Review the change.",
+                                 {"max_output_bytes": 1024}, {}, None)
+                self.assertEqual(record["status"], status)
+                self.assertEqual(record["cleanup_error"], process.cleanup_error)
+                self.assertIn("Cannot verify", record["warnings"][0])
 
     def test_api_redirect_model_switch_and_tools_fail_without_another_request(self):
         for behavior in ("redirect", "mismatch", "tool_call"):

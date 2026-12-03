@@ -100,7 +100,13 @@ class OpenCodeTests(unittest.TestCase):
                 ])
             before = database.read_bytes()
             auth = {"mode": "opencode_db", "path": str(database), "credential_id": "cred_chosen"}
-            self.assertEqual(opencode._api_key(auth, {"VENICE_API_KEY": "wrong-env-key"}), "chosen-fixture-key")
+            connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)
+            with patch.object(opencode.sqlite3, "connect", return_value=connection) as connect:
+                self.assertEqual(opencode._api_key(auth, {"VENICE_API_KEY": "wrong-env-key"}),
+                                 "chosen-fixture-key")
+            connect.assert_called_once_with(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
             self.assertEqual(database.read_bytes(), before)
             for credential in ["cred_missing", "cred_openai"]:
                 with self.subTest(credential=credential), self.assertRaises(RouteError):

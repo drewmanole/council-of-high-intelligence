@@ -20,6 +20,7 @@ from .common import ParsedResponse, PreparedCommand, RouteError, verify_version,
 VERSION = "0.72.0"
 MODEL = "gemini-3.8-flash"
 READ_TOOLS = ("read_file", "list_directory", "glob", "grep_search")
+OAUTH_SECRET_FIELDS = ("access_token", "refresh_token", "id_token", "client_secret")
 
 # Complete alias inventory from v0.72.0/defaultModelConfigs.ts. Replacement,
 # rather than merging an auxiliary-only list, prevents an inherited model choice.
@@ -189,7 +190,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                 raise ValueError("invalid token document")
         except (OSError, ValueError, UnicodeError):
             raise RouteError("Selected Gemini OAuth credential file is missing or invalid; no auth fallback") from None
-        secrets.extend(v for v in credentials.values() if isinstance(v, str) and v)
+        secrets.extend(credentials[field] for field in OAUTH_SECRET_FIELDS
+                       if isinstance(credentials.get(field), str) and credentials[field])
         write_private(isolated_home / ".gemini" / "oauth_creds.json", json.dumps(credentials))
         if "project_env" in auth:
             value = source_env.get(auth["project_env"])

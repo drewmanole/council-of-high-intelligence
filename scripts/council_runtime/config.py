@@ -12,7 +12,7 @@ from .common import RouteError
 
 
 ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "openai-compatible": "api"}
-COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds"}
+COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases"}
 EXTRA_FIELDS = {
     "opencode": {"command", "version"},
     "gemini": {"command", "version"},
@@ -92,10 +92,15 @@ def load_config(path: Path) -> dict:
         pid = participant.get("id", "")
         if not isinstance(pid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{2,63}", pid) or pid in identifiers:
             raise RouteError("Participant ids must be distinct lowercase names (3-64 characters)")
+        if pid == "chairman":
+            raise RouteError("The current Codex chat uses the reserved id chairman")
         identifiers.add(pid)
         model = participant.get("model", "")
         if not _plain_string(model) or len(model) > 200 or any(x.isspace() for x in model):
             raise RouteError("Each participant needs an explicit model id")
+        aliases = participant.get("identity_aliases", [])
+        if not isinstance(aliases, list) or not all(_plain_string(alias) and alias.strip() for alias in aliases):
+            raise RouteError("identity_aliases must be a list of nonempty UTF-8 strings without control characters")
         route = (kind, _api_route(participant) if kind == "openai-compatible" else "", model)
         if route in routes:
             raise RouteError("Duplicate model route: repeated personas do not create real model diversity")

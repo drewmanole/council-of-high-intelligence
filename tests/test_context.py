@@ -27,8 +27,8 @@ class ContextTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = self.root / "repository"
         self.repo.mkdir()
-        self.git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                            HOME=str(self.root), GIT_TERMINAL_PROMPT="0")
+        self.git_env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        self.git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         self.command("init", "-q")
         self.command("config", "user.name", "Council test")
         self.command("config", "user.email", "test@example.invalid")
@@ -39,8 +39,11 @@ class ContextTests(unittest.TestCase):
         self.temp.cleanup()
 
     def command(self, *args):
-        result = subprocess.run(["git", "-C", str(self.repo), *args], env=self.git_env,
-                                capture_output=True, check=True)
+        result = subprocess.run(
+            ["git", "-C", str(self.repo), "-c", "core.hooksPath=/dev/null",
+             "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", *args],
+            env=self.git_env, capture_output=True, check=True,
+        )
         return result.stdout
 
     def write(self, path, content):
@@ -92,6 +95,19 @@ class ContextTests(unittest.TestCase):
         self.assertNotEqual(copied.stat().st_ino, (self.repo / "source.go").stat().st_ino)
         self.write("source.go", "changed after copy\n")
         self.assertIn("return 1", copied.read_text())
+
+    def test_explicit_include_stays_in_cli_snapshot_until_passed_as_material(self):
+        material = self.write("untracked.go", "package explicit_include\n")
+        manifest = self.snapshot(include=["untracked.go"])
+        self.assertEqual(manifest["cli_only_paths"], ["untracked.go"])
+        self.assertTrue((self.root / "snapshot" / "untracked.go").is_file())
+        for revision in (None, "HEAD"):
+            with self.subTest(revision=revision):
+                plain = initial_context(repo=self.repo, diff_ref=revision, materials=[], manifest=manifest)
+                explicit = initial_context(repo=self.repo, diff_ref=revision, materials=[material], manifest=manifest)
+                self.assertNotIn("untracked.go", plain)
+                self.assertNotIn("explicit_include", plain)
+                self.assertEqual(json.loads(explicit)["materials"][0]["text"], "package explicit_include\n")
 
     def test_symlink_leaf_and_parent_cannot_escape_snapshot(self):
         outside = self.root / "private"
@@ -186,6 +202,22 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(reasons["large.txt"], "deleted_file_size_limit")
         self.assertEqual([x["path"] for x in bundle["diff_only_files"]], ["deleted.go"])
 
+    def test_diff_uses_changed_paths_and_handles_both_ends_of_a_rename(self):
+        self.write("previous.go", "package rename_fixture\n")
+        for number in range(60):
+            self.write(f"unchanged-directory/unchanged-file-{number:02d}.go", "package unchanged\n")
+        self.commit()
+        self.command("config", "diff.renames", "true")
+        self.command("mv", "previous.go", "current.go")
+        manifest = self.snapshot()
+        bundle = self.bundle(manifest, max_bytes=1000)
+        self.assertEqual(len(manifest["files"]), 62)
+        self.assertEqual(bundle["available_files"], ["current.go"])
+        self.assertEqual([item["path"] for item in bundle["diff_only_files"]], ["previous.go"])
+        self.assertIn("-package rename_fixture", bundle["diff"])
+        self.assertIn("+package rename_fixture", bundle["diff"])
+        self.assertNotIn("unchanged-directory", json.dumps(bundle))
+
     def test_literal_git_pathspec_cannot_include_excluded_files(self):
         self.write(":(glob)**", "old\n")
         self.write(".env", "SECRET_OLD\n")
@@ -220,6 +252,25 @@ class ContextTests(unittest.TestCase):
         bundle = self.bundle(manifest)
         self.assertIn("return 2", bundle["diff"])
         self.assertFalse(marker.exists())
+
+    def test_diff_disables_required_clean_and_process_filters(self):
+        self.command("config", "filter.fixture.clean", "/usr/bin/false")
+        self.command("config", "filter.fixture.process", "/usr/bin/false")
+        self.command("config", "filter.fixture.required", "true")
+        self.write(".gitattributes", "*.go filter=fixture\n")
+        self.write("source.go", "package main\nfunc value() int { return 2 }\n")
+        self.assertIn("+func value() int { return 2 }", self.bundle(self.snapshot())["diff"])
+
+    def test_git_preserves_home_and_reports_cleanup_separately(self):
+        from council_runtime.common import CapturedProcess
+
+        result = CapturedProcess(b"", b"", None, "output_limit", 0.01, "Cannot signal the process group")
+        with patch.object(context_module, "capture_process", return_value=result) as capture:
+            with self.assertRaisesRegex(RouteError, "output exceeds.*Cleanup detail: Cannot signal"):
+                git(self.repo, "show", "HEAD:source.go", max_bytes=5)
+        self.assertEqual(capture.call_args.kwargs["env"].get("HOME"), os.environ.get("HOME"))
+        self.assertEqual(capture.call_args.kwargs["env"].get("XDG_CONFIG_HOME"), os.environ.get("XDG_CONFIG_HOME"))
+        self.assertNotIn("GIT_CONFIG_GLOBAL", capture.call_args.kwargs["env"])
 
     def test_material_budget_and_no_repository_mode(self):
         material = self.root / "question-details.txt"

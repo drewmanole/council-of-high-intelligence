@@ -5,14 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import selectors
-import signal
 import stat
-import subprocess
-import time
 from pathlib import Path
 
-from .common import RouteError
+from .common import RouteError, capture_process
 
 
 EXCLUDED_PARTS = {
@@ -32,59 +28,48 @@ def digest(data: bytes | str) -> str:
 
 
 def git(repo: Path, *args: str, max_bytes: int = 4_000_000) -> bytes:
-    """Read local Git data with bounded binary output and no external helpers."""
+    """Read local Git data with bounded binary output."""
+    repo = repo.absolute()
     command = [
-        "git", "-C", str(repo), "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-        "-c", "diff.external=", "-c", "core.pager=cat", "-c", "color.ui=false",
+        "git", "--no-pager", "--no-optional-locks", "-C", str(repo),
+        "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+        "-c", "diff.external=", "-c", "color.ui=false",
         "-c", "diff.relative=false", *args,
     ]
-    env = {"PATH": os.defpath, "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1",
-           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    env = {name: os.environ[name] for name in ("HOME", "XDG_CONFIG_HOME") if name in os.environ}
+    env.update(PATH=os.defpath, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", LC_ALL="C")
     if max_bytes < 1:
         raise RouteError("Git output exceeds the available context limit")
     try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        process = capture_process(command, cwd=repo, env=env, timeout=20, max_output_bytes=max_bytes)
     except OSError as exc:
         raise RouteError(f"Cannot read repository metadata: {type(exc).__name__}") from None
-    output = bytearray()
-    total = 0
-    deadline = time.monotonic() + 20
-    try:
-        with selectors.DefaultSelector() as selector:
-            for stream in (process.stdout, process.stderr):
-                os.set_blocking(stream.fileno(), False)
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RouteError("Git metadata/diff request timed out")
-                for key, _ in selector.select(min(0.1, remaining)):
-                    chunk = os.read(key.fd, min(65536, max_bytes - total + 1))
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        key.fileobj.close()
-                        continue
-                    total += len(chunk)
-                    if total > max_bytes:
-                        raise RouteError("Git metadata/diff output exceeds the configured limit")
-                    if key.fileobj is process.stdout:
-                        output.extend(chunk)
-            try:
-                process.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                raise RouteError("Git metadata/diff request timed out") from None
-    finally:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        process.stdout.close()
-        process.stderr.close()
-    if process.returncode:
-        raise RouteError("Git metadata/diff request failed; check the repository and revision")
-    return bytes(output)
+    if process.status != "ok":
+        message = {
+            "timeout": "Git metadata/diff request timed out",
+            "output_limit": "Git metadata/diff output exceeds the configured limit",
+            "cleanup_error": "Git did not confirm process cleanup",
+        }.get(process.status, "Git metadata/diff request failed. Check the repository and revision")
+        if process.cleanup_error:
+            message += f". Cleanup detail: {process.cleanup_error}"
+        raise RouteError(message)
+    return process.stdout
+
+
+def _git_diff_command(repo: Path) -> list[str]:
+    # A worktree diff can start a clean or process filter while it reads a file.
+    keys = git(repo, "config", "--includes", "--name-only", "-z", "--list").split(b"\x00")
+    settings = []
+    for raw in sorted(set(keys)):
+        key = os.fsdecode(raw)
+        if key.startswith("filter.") and key.endswith((".clean", ".process", ".required")):
+            if "=" in key:
+                raise RouteError("Cannot disable a Git filter with an invalid name")
+            settings.extend(["-c", key + ("=false" if key.endswith(".required") else "=")])
+    return [
+        *settings, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--ignore-submodules=dirty",
+    ]
 
 
 def exclusion_reason(relative: str) -> str | None:
@@ -148,7 +133,9 @@ def freeze_repository(repo: Path | None, destination: Path, *, include: list[str
     raw = git(repo, "ls-files", "--cached", "-z")
     manifest["index_paths_sha256"] = digest(raw)
     paths = set(os.fsdecode(x) for x in raw.split(b"\x00") if x)
-    paths.update(include or [])
+    cli_only_paths = set(include or []) - paths
+    manifest["cli_only_paths"] = sorted(cli_only_paths)
+    paths.update(cli_only_paths)
     total = 0
     for relative in sorted(paths):
         reason = exclusion_reason(relative)
@@ -195,64 +182,80 @@ def _verify_unchanged(repo: Path, manifest: dict) -> None:
             raise RouteError("Repository files changed while preparing context; rerun")
 
 
+def _deleted_file(repo: Path, revision: str, path: str, max_bytes: int) -> tuple[dict | None, str | None]:
+    entry = git(repo, "--literal-pathspecs", "ls-tree", "-z", revision, "--", path)
+    fields = entry.partition(b"\t")[0].split()
+    if len(fields) != 3 or fields[1] != b"blob":
+        return None, "deleted_non_blob"
+    if fields[0] not in {b"100644", b"100755"}:
+        return None, "deleted_not_regular_file"
+    object_id = fields[2].decode("ascii")
+    size = int(git(repo, "cat-file", "-s", object_id, max_bytes=100).strip())
+    if size > min(2_000_000, max_bytes):
+        return None, "deleted_file_size_limit"
+    data = git(repo, "cat-file", "blob", object_id, max_bytes=max(1, size))
+    if b"\x00" in data:
+        return None, "deleted_binary_file"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "deleted_not_utf8"
+    return {"path": path, "bytes": size, "sha256": digest(data)}, None
+
+
 def initial_context(*, repo: Path | None, diff_ref: str | None, materials: list[Path],
                     manifest: dict, max_bytes: int = 1_000_000) -> str:
     """Prepare exactly once; stage 2 uses this string without reading the repo."""
-    bundle = {"materials": [], "repository_scope": manifest["scope"],
-              "available_files": [x["path"] for x in manifest["files"]],
-              "omitted_files": list(manifest["omitted"])}
+    cli_only_paths = set(manifest.get("cli_only_paths", []))
+    available = {item["path"] for item in manifest["files"]} - cli_only_paths
+    omitted = {item["path"]: item["reason"] for item in manifest["omitted"] if item["path"] not in cli_only_paths}
+    scope = "tracked working-tree files" if repo is not None else manifest["scope"]
+    bundle = {"materials": [], "repository_scope": scope}
     if diff_ref is not None:
         if repo is None or diff_ref.startswith("-") or not diff_ref:
             raise RouteError("A diff needs --repo and a non-option revision")
         # Resolve first so a revision cannot add git options; no textconv/external diff.
         revision = git(repo, "rev-parse", "--verify", "--end-of-options", diff_ref + "^{commit}", max_bytes=4096).decode().strip()
         bundle["diff_base"] = revision
-        # Restrict diff paths to snapshot scope, excluding credential/config files.
-        # Pathspecs are literal; a filename starting ':(' cannot inject a pathspec.
-        paths = [x["path"] for x in manifest["files"]]
-        deleted = git(repo, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=D", "-z", revision, "--")
+        diff_command = _git_diff_command(repo)
+        raw = git(repo, *diff_command, "--name-status", "-z", revision, "--")
+        entries = raw.split(b"\x00")[:-1]
+        if (raw and not raw.endswith(b"\x00")) or len(entries) % 2:
+            raise RouteError("Git returned an invalid list of changed paths")
+        changed = {os.fsdecode(path): status for status, path in zip(entries[::2], entries[1::2])}
+        available.intersection_update(changed)
+        omitted = {path: reason for path, reason in omitted.items() if path in changed}
+        paths = set(available)
         bundle["diff_only_files"] = []
-        for raw_path in deleted.split(b"\x00"):
-            if not raw_path:
+        for path, status in sorted(changed.items()):
+            if path in cli_only_paths:
                 continue
-            relative = os.fsdecode(raw_path)
-            reason = exclusion_reason(relative)
+            reason = exclusion_reason(path)
             if reason:
-                # A file already deleted from the index need not appear in the
-                # snapshot manifest. Still explicitly account for its omission.
-                bundle["omitted_files"].append({"path": relative, "reason": reason})
+                omitted[path] = reason
                 continue
-            object_name = revision + ":" + relative
-            kind = git(repo, "cat-file", "-t", object_name, max_bytes=100).strip()
-            if kind != b"blob":
-                reason = "deleted_non_blob"
-            else:
-                size = int(git(repo, "cat-file", "-s", object_name, max_bytes=100).strip())
-                if size > min(2_000_000, max_bytes):
-                    reason = "deleted_file_size_limit"
-                else:
-                    data = git(repo, "cat-file", "blob", object_name, max_bytes=max(1, size))
-                    if b"\x00" in data:
-                        reason = "deleted_binary_file"
-                    else:
-                        try:
-                            data.decode("utf-8")
-                        except UnicodeDecodeError:
-                            reason = "deleted_not_utf8"
+            if status != b"D":
+                continue
+            entry, reason = _deleted_file(repo, revision, path, max_bytes)
             if reason:
-                bundle["omitted_files"].append({"path": relative, "reason": reason})
+                omitted[path] = reason
             else:
-                paths.append(relative)
-                bundle["diff_only_files"].append({"path": relative, "bytes": size, "sha256": digest(data)})
+                paths.add(path)
+                omitted.pop(path, None)
+                bundle["diff_only_files"].append(entry)
         diffs = []
         diff_bytes = 0
-        paths = sorted(set(paths))
+        paths = sorted(paths - omitted.keys())
         for start in range(0, len(paths), 100):
-            output = git(repo, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--unified=5", revision,
-                         "--", *paths[start:start + 100], max_bytes=max_bytes - diff_bytes)
+            output = git(
+                repo, *diff_command, "--unified=5", revision, "--", *paths[start:start + 100],
+                max_bytes=max_bytes - diff_bytes,
+            )
             diff_bytes += len(output)
             diffs.append(output.decode("utf-8", "replace"))
         bundle["diff"] = "".join(diffs)
+    bundle["available_files"] = sorted(available - omitted.keys())
+    bundle["omitted_files"] = [{"path": path, "reason": reason} for path, reason in sorted(omitted.items())]
     for path in materials:
         with path.open("rb") as stream:
             data = stream.read(max_bytes + 1)

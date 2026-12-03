@@ -1,0 +1,97 @@
+"""Check local participant routes without sending provider requests."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import os
+import re
+import shutil
+import tempfile
+from pathlib import Path
+
+from .common import RouteError, clean_environment, resolve_command, run_process
+from .config import adapter_for
+
+
+def _node_version(kind: str, command: list[str], workspace: Path, env: dict[str, str]) -> str | None:
+    executable = Path(command[0])
+    if executable.name in {"node", "nodejs"}:
+        node = str(executable)
+    elif kind == "gemini":
+        node = shutil.which("node", path=env["PATH"])
+        if node is None:
+            raise RouteError("Gemini requires Node.js 20 or later in the isolated environment")
+    else:
+        return None
+
+    result = run_process([node, "--version"], cwd=workspace, env=env, timeout=15, max_output_bytes=16384)
+    version = re.fullmatch(r"v(\d+)\.\d+\.\d+", result.stdout.strip())
+    if result.status != "ok" or version is None:
+        raise RouteError("Cannot verify the Node.js version in the isolated environment")
+    if kind == "gemini" and int(version[1]) < 20:
+        raise RouteError("Gemini requires Node.js 20 or later in the isolated environment")
+    return version[0]
+
+
+def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
+    kind = participant["type"]
+    checks = {}
+    record = {"participant_id": participant["id"], "type": kind, "model": participant["model"],
+              "auth_mode": participant["auth"]["mode"], "provider_authorization": "not_checked",
+              "status": "unavailable", "checks": checks}
+    check = "isolated_workspace"
+    try:
+        workspace, state = root / "workspace", root / "private"
+        workspace.mkdir(parents=True, mode=0o700)
+        state.mkdir(mode=0o700)
+        selected = dict(participant)
+        command = None
+        if kind != "openai-compatible":
+            check = "executable"
+            try:
+                command = resolve_command(participant["command"], node_launcher=True)
+            except RouteError:
+                raise RouteError("Cannot resolve the selected CLI executable or its interpreter") from None
+            selected["command"] = command
+            checks["executable"] = "available"
+
+        check = "isolated_environment"
+        env = clean_environment(state, command)
+        if command is not None:
+            check = "node_version"
+            node_version = _node_version(kind, command, workspace, env)
+            if node_version is not None:
+                checks["node_version"] = node_version
+
+        check = "route_preparation"
+        adapter = adapter_for(participant)
+        # Prepare the same isolated route used for first opinions. This checks the
+        # pinned CLI version and system policy before it reads local credentials.
+        # Never start the model command or the HTTP worker returned by prepare().
+        adapter.prepare(selected, 1, workspace, state, env, source_env)
+        if command is not None:
+            checks["cli_version"] = participant["version"]
+        checks["authorization_source"] = "available_locally"
+        checks["first_opinion_tools"] = sorted(getattr(adapter, "READ_TOOLS", ()))
+        checks["peer_review_tools"] = []
+        record["status"] = "ready"
+    except RouteError as error:
+        record.update(failed_check=check, error=str(error))
+    except Exception:
+        record.update(failed_check=check, error="Cannot complete the local route check")
+    return record
+
+
+def preflight(config: dict, source_env: dict[str, str] | None = None) -> dict:
+    """Return local readiness for each participant in a validated configuration."""
+    environment = dict(os.environ) if source_env is None else source_env
+    participants = config["participants"]
+    with tempfile.TemporaryDirectory(prefix="council-preflight-") as temporary:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(participants)) as executor:
+            root = Path(temporary)
+            checks = [executor.submit(_check, participant, root / participant["id"], environment)
+                      for participant in participants]
+            reports = [check.result() for check in checks]
+    ready = sum(report["status"] == "ready" for report in reports)
+    status = "ready" if ready == len(reports) else "partial" if ready else "unavailable"
+    return {"status": status, "participants": reports, "provider_calls": 0}

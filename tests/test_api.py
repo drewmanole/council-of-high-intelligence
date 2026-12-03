@@ -104,6 +104,10 @@ class ApiTests(unittest.TestCase):
                       "base_url": "https://api.example.invalid/v1", "auth": {"mode": "env", "env": "SELECTED_KEY"}}
             with self.assertRaisesRegex(RouteError, "Missing API credential"):
                 api.prepare(config, 2, root, root, {}, {"OPENAI_API_KEY": "fixture-unselected-key"})
+            invalid_key = "fixture-invalid\nkey"
+            with self.assertRaisesRegex(RouteError, "forbidden character") as error:
+                api.prepare(config, 2, root, root, {}, {"SELECTED_KEY": invalid_key})
+            self.assertNotIn(invalid_key, str(error.exception))
 
 
 if __name__ == "__main__":
