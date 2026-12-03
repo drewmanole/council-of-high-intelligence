@@ -134,13 +134,11 @@ answer. The coordinator captures stdout/stderr, timeout, exit code and route.
 
 ## Separate Antigravity route
 
-Antigravity has its own `antigravity` adapter. It does not use this Gemini
-adapter. The official `agy 1.5.23` binary supports session-only `--settings`,
-explicit `--model` and headless JSON output. The required tool isolation and
-personal-subscription enforcement remain unverified. The route therefore fails
-before any model request. See the [Antigravity contract](antigravity-contract.md)
-for the evidence and exact limits. No failure switches to Gemini or another
-authentication or payment method.
+The `antigravity` adapter runs both rounds with the official `agy 1.5.23`
+binary and a dedicated Google account profile. It limits reads to the snapshot
+in the first round and denies all tool calls in peer review. The adapter keeps
+the selected model and sign-in method. See the
+[Antigravity contract](antigravity-contract.md) for setup and validation.
 
 ## Evidence and test scope
 

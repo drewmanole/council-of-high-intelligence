@@ -48,6 +48,10 @@ def main() -> int:
     login.add_argument("--profile", type=Path, required=True)
     login.add_argument("--command", dest="agy_command", required=True, help="path to the verified agy executable")
     login.add_argument("--list-models", action="store_true", help="list models for this profile without sending a prompt")
+    agy_profile = commands.add_parser("agy-profile", help="maintain a dedicated Antigravity profile")
+    profile_commands = agy_profile.add_subparsers(dest="profile_command", required=True)
+    refresh = profile_commands.add_parser("refresh", help="update managed files and keep the current Google sign-in")
+    refresh.add_argument("--profile", type=Path, required=True)
     finish = commands.add_parser("finalize", help="record the current Codex chat's synthesis and verification")
     finish.add_argument("--run-dir", type=Path, required=True)
     finish.add_argument("--synthesis-file", type=Path, required=True)
@@ -58,6 +62,12 @@ def main() -> int:
             from council_runtime.antigravity_profile import login as agy_login
 
             return agy_login(args.profile, args.agy_command, list_models=args.list_models)
+        if args.command == "agy-profile":
+            from council_runtime.antigravity_profile import refresh_profile
+
+            home = refresh_profile(args.profile)
+            print(json.dumps({"status": "ready", "profile": str(home), "version": 2}))
+            return 0
         if args.command == "_worker":
             return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
         if args.command in ("status", "results", "stop"):

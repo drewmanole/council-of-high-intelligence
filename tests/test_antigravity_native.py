@@ -8,10 +8,13 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import antigravity
+from council_runtime.antigravity_hook import POLICY_ENV
 from council_runtime.antigravity_profile import initialize_profile
+from council_runtime.common import run_process
 from council_runtime.context import digest
 from council_runtime.runner import _invoke, _prepare
 
@@ -19,6 +22,7 @@ from council_runtime.runner import _invoke, _prepare
 NATIVE_COMMAND = os.environ.get("COUNCIL_NATIVE_AGY_COMMAND")
 FIXTURE_MODEL = "gemini-4-carbon-low"
 FIXTURE_REPLY = "Fixture Council answer."
+OTHER_SESSION = "fixture-unrelated-policy-session"
 
 
 @unittest.skipUnless(NATIVE_COMMAND, "Set COUNCIL_NATIVE_AGY_COMMAND to test the pinned Antigravity executable")
@@ -40,7 +44,7 @@ class NativeAntigravityTests(unittest.TestCase):
                 "auth": {"mode": "google_subscription", "profile_home": str(profile)},
             }
             prompt = "Use the synthetic Council test data."
-            for case, stage in (("inside", 1), ("outside", 1), ("task", 2), ("text", 2)):
+            for case, stage in (("inside", 1), ("outside", 1), ("task", 2), ("text", 2), ("mismatch", 2)):
                 with self.subTest(case=case):
                     state = root / case
                     record, prepared = _prepare(seat, stage, state, snapshot, {}, digest(prompt))
@@ -50,7 +54,15 @@ class NativeAntigravityTests(unittest.TestCase):
                         "outside": {"name": "read_file", "args": {"Path": str(outside)}},
                         "task": {"name": "manage_task", "args": {"Action": "list"}},
                     }.get(case)
-                    requests = self.run_fixture(prepared, seat, record, prompt, manifest, tool)
+                    mismatch = case == "mismatch"
+                    requests = self.run_fixture(prepared, seat, record, prompt, manifest, tool, mismatch=mismatch)
+                    if mismatch:
+                        self.assertEqual(len(requests), 1)
+                        self.assertEqual(record["status"], "route_error")
+                        self.assertIn("does not match the Council policy receipt", record["error"])
+                        self.assertFalse(record["text"])
+                        self.assertNotIn(OTHER_SESSION, json.dumps(record))
+                        continue
                     self.assertEqual(record["status"], "ok", record.get("error"))
                     self.assertEqual(record["text"], FIXTURE_REPLY)
                     self.assertEqual(record["stdout"], "")
@@ -67,7 +79,7 @@ class NativeAntigravityTests(unittest.TestCase):
                     elif tool:
                         self.assertIn("denied by pre-tool hook", json.dumps(requests[1]))
 
-    def run_fixture(self, prepared, seat, record, prompt, manifest, tool):
+    def run_fixture(self, prepared, seat, record, prompt, manifest, tool, *, mismatch=False):
         requests = []
 
         class Fixture(BaseHTTPRequestHandler):
@@ -103,8 +115,24 @@ class NativeAntigravityTests(unittest.TestCase):
         settings = json.loads(prepared.argv[index])
         settings["modelProvider"] = "gemini"
         prepared.argv[index] = json.dumps(settings)
+
+        def confirm_native_receipt(*args, **kwargs):
+            result = run_process(*args, **kwargs)
+            if result.status != "ok":
+                return result
+            initial = json.loads(result.stdout.splitlines()[0])
+            self.assertEqual(initial["event"], "init")
+            receipt = Path(prepared.env[POLICY_ENV]).with_name("invocation.json")
+            policy = json.loads(receipt.read_text(encoding="utf-8"))
+            self.assertEqual(policy["conversation_id"], initial["conversation_id"])
+            if mismatch:
+                policy["conversation_id"] = OTHER_SESSION
+                receipt.write_text(json.dumps(policy), encoding="utf-8")
+            return result
+
         try:
-            _invoke(seat, record, prepared, prompt, {"max_output_bytes": 1_000_000}, manifest, None)
+            with patch("council_runtime.runner.run_process", side_effect=confirm_native_receipt):
+                _invoke(seat, record, prepared, prompt, {"max_output_bytes": 1_000_000}, manifest, None)
         finally:
             server.shutdown()
             server.server_close()

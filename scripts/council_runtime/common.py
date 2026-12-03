@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,8 +66,8 @@ class PreparedCommand:
     secrets: list[str] = field(default_factory=list, repr=False)
     stdin_format: str = "text"
     keep_raw_output: bool = True
-    verify_execution: Callable[[], None] | None = None
     parse_response: Callable[[str, str, int], ParsedResponse] | None = None
+    execution_guard: Callable[[], AbstractContextManager[int | None]] | None = None
 
 
 @dataclass
@@ -193,7 +193,7 @@ def _cleanup_process(proc: subprocess.Popen) -> str | None:
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
     timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
-    cancel_event=None, stdin_format: str = "text",
+    cancel_event=None, stdin_format: str = "text", pass_fds: tuple[int, ...] = (),
 ) -> ProcessResult:
     if stdin_format == "antigravity_ndjson":
         prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -201,7 +201,7 @@ def run_process(
         raise RouteError("Unsupported subprocess input format")
     capture = capture_process(
         argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
-        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event,
+        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event, pass_fds=pass_fds,
     )
     return ProcessResult(
         capture.stdout.decode("utf-8", "replace"), capture.stderr.decode("utf-8", "replace"),
@@ -211,7 +211,7 @@ def run_process(
 
 def capture_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], input_bytes: bytes | None = None,
-    timeout: float, max_output_bytes: int, cancel_event=None,
+    timeout: float, max_output_bytes: int, cancel_event=None, pass_fds: tuple[int, ...] = (),
 ) -> CapturedProcess:
     """Collect binary output from both pipes. Limit time and total output."""
     started = time.monotonic()
@@ -221,7 +221,7 @@ def capture_process(
     proc = subprocess.Popen(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, start_new_session=True, shell=False,
+        stderr=subprocess.PIPE, start_new_session=True, shell=False, pass_fds=pass_fds,
     )
     output = {"stdout": bytearray(), "stderr": bytearray()}
     pending = memoryview(input_bytes or b"")

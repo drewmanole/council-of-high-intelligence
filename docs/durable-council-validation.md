@@ -1,10 +1,29 @@
 # Background collection and Antigravity validation
 
-Checked base: `dd34b33587e538d00c9519316b6456bdedde1442`.
-Target: `drewmanole/council-of-high-intelligence`, branch `main`.
-Validation date: 2026-12-03. Host: Linux. Python: 3.12.16.
+This document records validation for PR 2. The base is
+`dd34b33587e538d00c9519316b6456bdedde1442` in
+`drewmanole/council-of-high-intelligence`.
 
-## PR 2 follow-up on macOS arm64
+## Current macOS arm64 validation for `2026.12.4-beta`
+
+On 2026-12-04, 138 selected tests passed. The tests used the verified
+`agy 1.5.23` and OpenCode `2.4.4` executables with local test servers. The
+Antigravity checks covered both rounds, receipt mismatches, and the profile
+lock after forced worker exit.
+
+Council updated a version 1 profile made by commit `81a6b2f`. It preserved
+the test account files and settings byte for byte. A second test stopped
+the refresh before the new version marker was written. Council refused to
+start Antigravity. A second refresh recovered the files and completed the
+update.
+
+The macOS workflow checks the pinned Antigravity archive and executable
+before it runs the native tests. Live Google subscription access and the
+combined Antigravity and OpenCode/Venice run still require account access.
+
+## Historical macOS arm64 validation for `2026.12.2-beta`
+
+Validation date: 2026-12-03. This section describes the probe-only adapter.
 
 The launch receipt confirms only worker startup. The `context_ready_at`
 timestamp and `context_sha256` appear after the worker captures the snapshot
@@ -35,7 +54,9 @@ execution and for execution through a shell. The
 matches the call name. An approved scanner must pass the full package audit
 before user installation. The user skill directory was not changed.
 
-## Initial PR validation on Linux
+## Historical initial PR validation on Linux
+
+Validation date: 2026-12-03. Python: 3.12.16.
 
 ### Implemented behavior
 

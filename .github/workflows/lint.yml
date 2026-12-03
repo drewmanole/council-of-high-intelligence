@@ -61,7 +61,48 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Test subprocess cleanup, background jobs, Git context and finalization
+      - name: Verify the Antigravity CLI archive and executable
+        shell: bash
+        env:
+          AGY_ARCHIVE_URL: https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-arm/cli_mac_arm64.tar.gz
+          AGY_ARCHIVE_SHA512: cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad537c15b4633aa3fb33fbd41f3414f59e14d7d637582a9186e817d901cf0e1ff90
+          AGY_BINARY_SHA256: 11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744
+        run: |
+          agy_dir=$(mktemp -d "$RUNNER_TEMP/council-agy.XXXXXXXX")
+          archive="$agy_dir/cli_mac_arm64.tar.gz"
+          agy="$agy_dir/agy"
+          curl --fail --silent --show-error --location --retry 2 \
+            --proto '=https' --proto-redir '=https' --output "$archive" "$AGY_ARCHIVE_URL"
+          printf '%s  %s\n' "$AGY_ARCHIVE_SHA512" "$archive" | shasum -a 512 -c -
+          python3 - "$archive" "$agy" "$AGY_BINARY_SHA256" <<'PY' >> "$GITHUB_ENV"
+          import hashlib
+          import json
+          import shutil
+          import sys
+          import tarfile
+          from pathlib import Path
+
+          archive_path, binary_path, expected_hash = sys.argv[1:]
+          binary_path = Path(binary_path)
+          with tarfile.open(archive_path, "r:gz") as archive:
+              member = archive.getmember("antigravity")
+              if not member.isfile():
+                  raise SystemExit("The Antigravity archive member must be a regular file.")
+              source = archive.extractfile(member)
+              if source is None:
+                  raise SystemExit("Cannot read the Antigravity executable in the archive.")
+              with source, binary_path.open("xb") as binary:
+                  shutil.copyfileobj(source, binary)
+          with binary_path.open("rb") as binary:
+              if hashlib.file_digest(binary, "sha256").hexdigest() != expected_hash:
+                  raise SystemExit("The Antigravity executable checksum does not match.")
+          binary_path.chmod(0o500)
+          print("COUNCIL_NATIVE_AGY_COMMAND=" + json.dumps([str(binary_path)]))
+          PY
+
+      - name: Test runtime and native Antigravity on macOS
         env:
           PYTHONPATH: tests
-        run: python3 -m unittest -v test_common test_context test_jobs test_runner
+        run: >-
+          python3 -m unittest -v test_common test_context test_jobs test_runner
+          test_antigravity test_antigravity_profile test_antigravity_native

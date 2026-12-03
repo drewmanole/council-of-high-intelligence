@@ -213,10 +213,11 @@ class AntigravityTests(unittest.TestCase):
             workspace = root / "workspace"
             workspace.mkdir()
             state = root / "state"
-            expected_env = {"HOME": str(profile), "PRIVATE_FIXTURE": "ready"}
+            managed_home = root / "managed-account"
+            expected_env = {"HOME": str(managed_home), "PRIVATE_FIXTURE": "ready"}
 
             def validate_receipt():
-                return None
+                return "fixture-session"
 
             build = ("Darwin", "arm64")
             digest = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -246,7 +247,12 @@ class AntigravityTests(unittest.TestCase):
             self.assertEqual(prepared.cwd, workspace)
             self.assertEqual(prepared.stdin_format, "antigravity_ndjson")
             self.assertFalse(prepared.keep_raw_output)
-            self.assertIs(prepared.verify_execution, validate_receipt)
+            reply = prepared.parse_response(stream(2, init={"cwd": str(workspace)}), seat()["model"], 2)
+            self.assertEqual(reply.text, "Candidate answer")
+            with patch.object(antigravity, "profile_run_guard") as guard:
+                with prepared.execution_guard():
+                    pass
+            guard.assert_called_once_with(managed_home)
             setup.assert_called_once_with(profile, {}, stage=2, workspace=workspace, state=state)
 
     def test_pre_cancelled_runtime_stops_collection(self):
@@ -261,7 +267,8 @@ class AntigravityTests(unittest.TestCase):
         args = {"Path": "/workspace/private-file.txt"}
         steps = [tool("read_file", "ACTIVE", parameters={"Path": "private-file.txt"}),
                  tool("read_file", "DONE", parameters=args, output="UNPUBLISHED_TOOL_OUTPUT")]
-        parsed = antigravity.parse(stream(1, steps), seat()["model"], 1, expected_workspace=Path("/workspace"))
+        parsed = antigravity.parse(stream(1, steps), seat()["model"], 1,
+                                   expected_conversation="fixture-session", expected_workspace=Path("/workspace"))
         self.assertEqual(parsed.text, "Candidate answer")
         self.assertEqual(parsed.observed_models, [seat()["model"]])
         self.assertEqual(parsed.tools, [{"name": "read_file", "status": "completed"}])
@@ -271,7 +278,7 @@ class AntigravityTests(unittest.TestCase):
     def test_anonymous_review_records_only_a_managed_tool_denial(self):
         error = {"type": "TOOL_ERROR", "message": antigravity.DENIED_TOOL_MESSAGE}
         stages = [tool("manage_task", "ACTIVE"), tool("manage_task", "ERROR", error=error)]
-        parsed = antigravity.parse(stream(2, stages), seat()["model"], 2)
+        parsed = antigravity.parse(stream(2, stages), seat()["model"], 2, expected_conversation="fixture-session")
         self.assertEqual(parsed.tools, [{"name": "manage_task", "status": "denied"}])
 
     def test_parser_rejects_unapproved_activity_and_unverified_denials(self):
@@ -292,7 +299,7 @@ class AntigravityTests(unittest.TestCase):
         ]
         for stage, steps in cases:
             with self.subTest(stage=stage, steps=steps), self.assertRaises(RouteError):
-                antigravity.parse(stream(stage, steps), seat()["model"], stage)
+                antigravity.parse(stream(stage, steps), seat()["model"], stage, expected_conversation="fixture-session")
 
     def test_parser_requires_one_verified_session_and_result(self):
         success = stream(1)
@@ -304,8 +311,17 @@ class AntigravityTests(unittest.TestCase):
                     stream(1, result={"status": "ERROR", "error": "SECRET_TOKEN"})]
         for output in rejected:
             with self.subTest(output=output), self.assertRaises(RouteError) as raised:
-                antigravity.parse(output, seat()["model"], 1, expected_workspace=Path("/workspace"))
+                antigravity.parse(output, seat()["model"], 1,
+                                  expected_conversation="fixture-session", expected_workspace=Path("/workspace"))
             self.assertNotIn("SECRET_TOKEN", str(raised.exception))
+
+    def test_receipt_must_match_the_stream_in_both_rounds(self):
+        for stage in (1, 2):
+            for receipt in ("other-private-session", "", "  ", None, 123):
+                with self.subTest(stage=stage, receipt=receipt), self.assertRaises(RouteError) as raised:
+                    antigravity.parse(stream(stage), seat()["model"], stage, expected_conversation=receipt)
+                self.assertNotIn("other-private-session", str(raised.exception))
+                self.assertNotIn("fixture-session", str(raised.exception))
 
     def test_failure_diagnostics_are_actionable_without_provider_details(self):
         cases = [("authentication failed or timed out", "agy-login"),

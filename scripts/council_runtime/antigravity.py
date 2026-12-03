@@ -11,7 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile
+from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile, profile_run_guard
 from .common import (
     CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled,
     clean_environment, run_process, verify_version,
@@ -165,7 +165,12 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         check_cancelled(cancel_event)
         raise
     check_cancelled(cancel_event)
-    env, verify_execution = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state)
+    env, read_receipt = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state)
+    managed_home = Path(env["HOME"])
+
+    def parse_managed(stdout: str, model: str, phase: int) -> ParsedResponse:
+        return parse(stdout, model, phase, expected_conversation=read_receipt(), expected_workspace=workspace)
+
     return PreparedCommand(
         argv=[str(binary), "--input-format", "stream-json", "--output-format", "stream-json",
               "--disable-slash-commands", "--agent", AGENT_BY_STAGE[stage], "--model", participant["model"],
@@ -175,8 +180,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                   "model": participant["model"], "model_evidence": "CLI init model",
                   "auth_mode": "google_subscription", "useG1Credits": False,
                   "tool_policy": "snapshot reads only" if stage == 1 else "deny all tool execution"},
-        stdin_format="antigravity_ndjson", keep_raw_output=False, verify_execution=verify_execution,
-        parse_response=lambda stdout, model, phase: parse(stdout, model, phase, expected_workspace=workspace),
+        stdin_format="antigravity_ndjson", keep_raw_output=False,
+        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home),
     )
 
 
@@ -259,9 +264,12 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set)
     return {"name": name, "status": "completed" if state == "DONE" else "failed"}
 
 
-def parse(stdout: str, expected_model: str, stage: int, *, expected_workspace: Path | None = None) -> ParsedResponse:
+def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation: str,
+          expected_workspace: Path | None = None) -> ParsedResponse:
     if stage not in AGENT_BY_STAGE:
         raise RouteError("Antigravity supports the first opinion and peer review stages.")
+    if not isinstance(expected_conversation, str) or not expected_conversation.strip():
+        raise RouteError("Antigravity did not confirm the Council policy for this call.")
     conversation = None
     workspace = None
     result = None
@@ -283,6 +291,8 @@ def parse(stdout: str, expected_model: str, stage: int, *, expected_workspace: P
             if (conversation is not None or not isinstance(event.get("conversation_id"), str)
                     or not event["conversation_id"].strip()):
                 raise RouteError("Antigravity returned an invalid session start.")
+            if event["conversation_id"] != expected_conversation:
+                raise RouteError("The Antigravity response does not match the Council policy receipt.")
             if data.get("agent") != AGENT_BY_STAGE[stage] or data.get("model") != expected_model:
                 raise RouteError("Antigravity did not confirm the selected Council agent and model.")
             workspace = _session_workspace(data.get("cwd"), expected_workspace)

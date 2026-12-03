@@ -116,6 +116,23 @@ python3 scripts/council.py agy-login \
 Set `auth.mode` to `google_subscription` and `auth.profile_home` to this
 profile path. Add `--list-models` to the same command to list model slugs
 for that profile. Use the slug for your selected model in `model`.
+After interactive sign-in, `agy-login` checks the profile and uses `agy usage`
+to check account access. This check sends no prompt. The account can still lack
+access to the selected model.
+
+If the managed policy or its Python interpreter needs an update, run:
+
+```bash
+python3 scripts/council.py agy-profile refresh \
+  --profile "$HOME/.config/council/agy-profile"
+```
+
+Before the first update of a version 1 profile, close all `agy` sessions and
+stop Council runs that use that profile. Later versions use a profile lock.
+If the profile is busy, finish those sessions before you refresh it. Repeat the
+refresh if an interruption left the last update incomplete. The command updates
+Council's managed files and retains the existing account and settings.
+
 The local `preflight` checks the executable and managed profile. It cannot
 confirm account access to a model. The CLI reports account and quota failures
 in collection. Council sets `useG1Credits` to `false` and uses account sign-in.

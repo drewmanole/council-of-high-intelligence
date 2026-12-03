@@ -15,8 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime import antigravity
-from council_runtime.common import ParsedResponse, PreparedCommand, ProcessResult, RouteError, state_lock, write_private
+from council_runtime import antigravity, antigravity_profile
+from council_runtime.common import PreparedCommand, ProcessResult, RouteError, fcntl, state_lock, write_private
 from council_runtime.config import load_config
 from council_runtime.protocol import review_prompt
 from council_runtime.runner import _invoke, finalize, run_council
@@ -289,7 +289,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
 
-    def test_antigravity_and_opencode_finish_both_rounds(self):
+    def _antigravity_and_opencode(self, mismatched_stage=None):
         config = self.config("https://example.invalid/v1")
         agy = {"id": "agy", "type": "antigravity", "command": [sys.executable],
                "model": "fixture-claude-thinking", "version": antigravity.VERSION,
@@ -303,62 +303,158 @@ class RunnerTests(unittest.TestCase):
             def verify():
                 self.assertEqual(receipt.read_text(), "fixture-policy-verified")
                 verified.append(stage)
+                return "other-private-session" if stage == mismatched_stage else f"fixture-antigravity-{stage}"
 
             agent = "council-read" if stage == 1 else "council-text"
             argv = [sys.executable, str(FIXTURE), "antigravity", str(self.log), "ok",
                     "--model", participant["model"], "--agent", agent]
 
             def parse_response(stdout, model, round_number):
-                return antigravity.parse(stdout, model, round_number, expected_workspace=workspace)
+                return antigravity.parse(stdout, model, round_number,
+                                          expected_conversation=verify(), expected_workspace=workspace)
 
             return PreparedCommand(argv, {**env, "COUNCIL_FIXTURE_RECEIPT": str(receipt)}, workspace,
                                    stdin_format="antigravity_ndjson", keep_raw_output=False,
-                                   verify_execution=verify, parse_response=parse_response)
+                                   parse_response=parse_response)
 
+        name = "run" if mismatched_stage is None else f"mismatched-{mismatched_stage}"
         with patch.object(antigravity, "prepare", side_effect=prepare):
-            result = self.run_council(config)
+            result = self.run_council(config, name)
+        return result, verified, self.root / name / "run.json"
 
+    def test_antigravity_and_opencode_finish_both_rounds(self):
+        result, verified, transcript = self._antigravity_and_opencode()
         self.assertEqual(result["status"], "complete", result)
         self.assertEqual(result["counts"], {"configured": 2, "answers": 2, "valid_reviews": 2})
         self.assertEqual(verified, [1, 2])
         self.assertEqual(len(result["ranking"]), 2)
-        self.assertNotIn("private-provider-diagnostic", (self.root / "run/run.json").read_text())
+        self.assertNotIn("private-provider-diagnostic", transcript.read_text())
         for round_number in (1, 2):
             agy_call = json.loads((self.log / f"antigravity-{round_number}.json").read_text())
             opencode_call = json.loads((self.log / f"opencode-{round_number}.json").read_text())
             self.assertEqual(agy_call["prompt"], opencode_call["prompt"])
             if round_number == 2:
                 self.assertEqual(agy_call["files"], [])
-                self.assertNotIn(agy["model"], agy_call["prompt"])
+                self.assertNotIn("fixture-claude-thinking", agy_call["prompt"])
 
-    def test_private_route_checks_execution_before_saving_parsed_answer(self):
+    def test_receipt_mismatch_keeps_other_seats_and_excludes_the_answer_or_ballot(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result, verified, transcript = self._antigravity_and_opencode(stage)
+                self.assertEqual(verified, list(range(1, stage + 1)))
+                failed, healthy = result[f"stage{stage}"]
+                self.assertEqual(failed["status"], "route_error")
+                self.assertIn("does not match the Council policy receipt", failed["error"])
+                self.assertFalse(failed["text"])
+                self.assertEqual(healthy["status"], "ok")
+                self.assertEqual(result["counts"]["answers"], stage)
+                self.assertEqual(result["counts"]["valid_reviews"], stage - 1)
+                self.assertFalse(result["ranking"])
+                self.assertNotIn("other-private-session", transcript.read_text())
+                self.assertNotIn("fixture-antigravity-", transcript.read_text())
+
+    def test_execution_guard_spans_the_subprocess_and_closes_on_error(self):
         calls = []
 
-        def read_response(stdout, expected_model, stage):
-            calls.append("parse")
-            self.assertEqual((stdout, expected_model, stage), ("private stdout", "fixture-model", 2))
-            return ParsedResponse("safe answer", [expected_model], [{"name": "read_file", "status": "denied"}])
+        @contextlib.contextmanager
+        def guard():
+            calls.append("enter")
+            try:
+                yield 11
+            finally:
+                calls.append("exit")
 
-        def reject_receipt():
-            raise RouteError("The local policy receipt is missing.")
+        def process(*args, **kwargs):
+            self.assertEqual(calls, ["enter"])
+            self.assertEqual(kwargs["pass_fds"], (11,))
+            calls.append("process")
+            raise OSError("private process error")
 
-        prepared = PreparedCommand([], {}, self.root, stdin_format="antigravity_ndjson", keep_raw_output=False,
-                                   verify_execution=lambda: calls.append("verify"), parse_response=read_response)
-        participant = {"type": "antigravity", "model": "fixture-model"}
-        process = ProcessResult("private stdout", "private stderr", 0, "ok", 0.1)
-        with patch("council_runtime.runner.run_process", return_value=process) as run:
-            accepted = _invoke(participant, {"stage": 2}, prepared, "Review.", {"max_output_bytes": 1024}, {}, None)
-            self.assertEqual(run.call_args.kwargs["stdin_format"], "antigravity_ndjson")
-            self.assertEqual(calls, ["verify", "parse"])
-            self.assertEqual(accepted["text"], "safe answer")
-            self.assertNotIn("private", json.dumps(accepted))
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False, execution_guard=guard)
+        with patch("council_runtime.runner.run_process", side_effect=process):
+            record = _invoke({"type": "antigravity"}, {"stage": 2}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+        self.assertEqual(calls, ["enter", "process", "exit"])
+        self.assertEqual(record["status"], "route_error")
+        self.assertNotIn("private process error", json.dumps(record))
 
-            prepared.verify_execution = reject_receipt
-            rejected = _invoke(participant, {"stage": 2}, prepared, "Review.", {"max_output_bytes": 1024}, {}, None)
-            self.assertEqual(calls, ["verify", "parse"])
-            self.assertEqual(rejected["status"], "route_error")
-            self.assertEqual(rejected["error"], "The local policy receipt is missing.")
-            self.assertNotIn("private", json.dumps(rejected))
+    def test_execution_guard_refuses_an_unavailable_profile_before_dispatch(self):
+        @contextlib.contextmanager
+        def guard():
+            raise RouteError("Antigravity profile is busy.")
+            yield
+
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False, execution_guard=guard)
+        with patch("council_runtime.runner.run_process") as process:
+            record = _invoke({"type": "antigravity"}, {"stage": 2, "attempts": 0}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+        process.assert_not_called()
+        self.assertEqual(record["attempts"], 0)
+        self.assertEqual(record["status"], "route_error")
+        self.assertEqual(record["error"], "Antigravity profile is busy.")
+
+    @unittest.skipIf(fcntl is None, "Profile locks require POSIX.")
+    def test_profile_lock_survives_worker_termination_until_provider_exits(self):
+        home = antigravity_profile.initialize_profile(self.root / "profile")
+        started = self.root / "provider-started"
+        release = self.root / "provider-release"
+        provider_code = """
+import sys
+import time
+from pathlib import Path
+started, release = map(Path, sys.argv[1:])
+started.touch()
+deadline = time.monotonic() + 15
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+"""
+        worker_code = """
+import os
+import sys
+from pathlib import Path
+from council_runtime.antigravity_profile import profile_run_guard
+from council_runtime.common import run_process
+home, code, started, release = sys.argv[1:]
+with profile_run_guard(Path(home)) as fd:
+    result = run_process([sys.executable, "-c", code, started, release], cwd=Path(home),
+                         env=dict(os.environ), timeout=20, pass_fds=(fd,))
+    sys.exit(result.exit_code or 0)
+"""
+        module_path = str(Path(__file__).resolve().parents[1] / "scripts")
+        worker_env = dict(os.environ, PYTHONPATH=module_path, PYTHONDONTWRITEBYTECODE="1")
+        worker = subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(home), provider_code, str(started), str(release)],
+            env=worker_env,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline and worker.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(started.exists(), "The test provider did not start.")
+            worker.kill()
+            worker.wait(timeout=5)
+
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, exclusive)
+                release.touch()
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        fcntl.flock(fd, exclusive)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline, "The provider did not release the profile lock.")
+                        time.sleep(0.02)
+            finally:
+                os.close(fd)
+        finally:
+            release.touch()
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
 
     def test_private_route_uses_only_the_safe_failure_description(self):
         prepared = PreparedCommand([], {}, self.root, keep_raw_output=False)

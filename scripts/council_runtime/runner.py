@@ -9,6 +9,7 @@ import os
 import shutil
 import tempfile
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from . import REFERENCE_COMMIT, UPSTREAM_COMMIT, VERSION
@@ -113,13 +114,17 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
         record.update(status="interrupted", error="Collection stopped before this request.", finished_at=utc_now())
         return redact(record, prepared.secrets)
     record["started_at"] = utc_now()
-    record["attempts"] = 1
     try:
-        process = run_process(
-            prepared.argv, cwd=prepared.cwd, env=prepared.env, prompt=prompt,
-            timeout=participant.get("timeout_seconds", 240), max_output_bytes=limits["max_output_bytes"],
-            cancel_event=cancel_event, stdin_format=prepared.stdin_format,
-        )
+        guard = prepared.execution_guard or nullcontext
+        with guard() as lock_fd:
+            check_cancelled(cancel_event)
+            record["attempts"] = 1
+            process = run_process(
+                prepared.argv, cwd=prepared.cwd, env=prepared.env, prompt=prompt,
+                timeout=participant.get("timeout_seconds", 240), max_output_bytes=limits["max_output_bytes"],
+                cancel_event=cancel_event, stdin_format=prepared.stdin_format,
+                pass_fds=() if lock_fd is None else (lock_fd,),
+            )
         record.update(exit_code=process.exit_code, status=process.status, duration_seconds=process.duration_seconds)
         if prepared.keep_raw_output:
             record.update(stdout=process.stdout, stderr=process.stderr)
@@ -138,8 +143,6 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
                     raise RouteError(warning)
                 record["warnings"] = [warning]
         if process.status == "ok":
-            if prepared.verify_execution is not None:
-                prepared.verify_execution()
             parse = prepared.parse_response or adapter_for(participant).parse
             parsed = parse(process.stdout, participant["model"], record["stage"])
             fields = {"text": parsed.text, "observed_models": parsed.observed_models,
@@ -160,6 +163,8 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
             record["error"] = adapter_for(participant).describe_failure(process.stdout, process.stderr, process.status)
         else:
             record["error"] = f"Route ended with {process.status}; no retry or fallback was attempted"
+    except CollectionCancelled:
+        record.update(status="interrupted", error="Collection stopped before this request.")
     except RouteError as exc:
         record.update(status="route_error", error=_error_text(exc))
     except (OSError, ValueError, TypeError) as exc:

@@ -17,6 +17,10 @@ or Application Default Credentials. Sign in and select the user account in
 `agy`. Council does not read or copy tokens. A missing login, invalid model or
 unavailable quota leaves the seat unavailable without changing its route.
 The local check does not confirm access to a model.
+The interactive sign-in command checks the resulting profile and uses
+`agy usage` to confirm account access without sending a prompt. The local
+guide documents the managed profile refresh command. Refresh retains the
+account state and updates only Council's managed files.
 
 ## Run a round
 
@@ -34,7 +38,9 @@ checks the managed profile files before it sends data. In the first round the
 `PreToolUse` hook permits only reads inside the snapshot. In the second round
 it denies all tool calls, including `manage_task`. Antigravity 1.5.23 can
 still declare that built-in tool to the model even with an empty tool list.
-The hook blocks execution. See [hooks](https://antigravity.google/docs/hooks/)
+The hook blocks execution. Council checks that the policy receipt and CLI
+events belong to the same conversation before it saves a result.
+See [hooks](https://antigravity.google/docs/hooks/)
 and the [upstream tool report](https://github.com/google-antigravity/antigravity-cli/issues/1015).
 
 ## Distribution evidence

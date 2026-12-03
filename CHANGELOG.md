@@ -12,9 +12,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Run both Council rounds through Antigravity CLI 1.5.23 with a dedicated
   Google profile. Limit file access to the snapshot in the first round and
   deny tool calls in peer review.
+- Refresh Antigravity policy files while retaining the Google account state.
 - **Roster validation drift guard** — `scripts/validate-roster.py`, wired into CI. Runs 166 structural checks that `SKILL.md` prose and `agents/*.md` frontmatter describe the same council: profile sizes and enumerated member lists against `profiles:` tags, polarity pairs resolvable/mutual/mirrored in the Polarity Pairs list, `reasoning_method` uniqueness (DMAD), triad references, and roster-table parity. Panel selection reads the frontmatter while the coordinator reads the prose, so drift silently seats the wrong members with no visible error. Complements `council-simulation-checklist.sh`, which greps for protocol features rather than checking roster consistency.
 
 ### Fixed
+- Match the Antigravity policy receipt to the CLI response. Check profile and
+  account access when interactive sign-in finishes.
 - Report Council preparation failures with the failed input or check. Preserve
   saved answers after interruption and serialize writes to the final result.
 - **`codex_exec` seats failed outside a git repo and could hang on stdin (#84)** — `codex exec` now runs with `--skip-git-repo-check` and `</dev/null` in `SKILL.md` and `SKILL.opencode.md`, so `/council` works from any directory and a seat can no longer wait on an open stdin.

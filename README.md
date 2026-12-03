@@ -22,13 +22,13 @@ chat wake-up still depend on the host; see the [local guide](docs/local-codex.md
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke
 `$council` in your local Codex project. Python 3.11+ is required; the runner has no
-third-party Python dependencies. Audited CLI contracts are OpenCode 2.4.4 and
-Gemini CLI 0.72.0; unsupported versions fail closed.
+third-party Python dependencies. The checked CLI versions are OpenCode 2.4.4,
+Gemini CLI 0.72.0, and Antigravity CLI 1.5.23.
 
-The separate [Antigravity adapter](docs/antigravity-contract.md) checks the
-official `agy 1.5.23` contract. Its required tool and subscription restrictions
-remain unverified, so it reports an unavailable route before any model request.
-It never substitutes Gemini CLI or an API route.
+The [Antigravity adapter](docs/antigravity-contract.md) runs both Council
+rounds with a dedicated Google account profile. In the first round it limits
+file reads to the repository snapshot. In peer review it denies all tool
+calls. Run `agy-login` to check the profile and sign-in before collection.
 See [validation results](docs/durable-council-validation.md) for test coverage
 and the remaining installation and host limitations.
 
