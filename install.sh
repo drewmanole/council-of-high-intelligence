@@ -242,6 +242,7 @@ if [[ "${INSTALL_CODEX}" == true ]]; then
 
   echo "Installing Codex council skill..."
   run_cmd install -m 0644 "${SCRIPT_DIR}/SKILL.codex.md" "${CODEX_SKILL_DEST}"
+  run_cmd install -m 0644 "${SCRIPT_DIR}/metadata.codex.yaml" "${CODEX_SKILL_DEST_DIR}/metadata.yaml"
 
   echo "Installing Codex council agents..."
   codex_agents_installed=0

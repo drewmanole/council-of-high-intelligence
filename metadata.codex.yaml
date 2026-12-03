@@ -1,0 +1,12 @@
+schema_version: 1
+version: "2026.12.1-beta"
+skill-dependencies: []
+sources:
+  - kind: "repository"
+    url: "https://github.com/0xNyk/council-of-high-intelligence"
+    revision: "git:fe66500239c88034d9badf53b5c4cff95e3d4329"
+    used_for: "Provides the Codex skill and the base repository for the local Council runtime."
+  - kind: "repository"
+    url: "https://github.com/karpathy/llm-council"
+    revision: "git:92e1fccb1bdcf1bab7221aa9ed90f9dc72529131"
+    used_for: "Provides the method for independent answers, anonymous ranking, and synthesis."

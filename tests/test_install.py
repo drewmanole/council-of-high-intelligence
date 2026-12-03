@@ -41,6 +41,10 @@ class InstallTests(unittest.TestCase):
             self.run_checked(self.installer_args(root), cwd=unrelated)
             skill = root / "codex" / "skills" / "council"
             self.assertEqual((skill / "SKILL.md").read_bytes(), (PROJECT / "SKILL.codex.md").read_bytes())
+            self.assertEqual(
+                (skill / "metadata.yaml").read_bytes(),
+                (PROJECT / "metadata.codex.yaml").read_bytes(),
+            )
             for relative in ["LICENSE", "NOTICE.md", "scripts/council.py",
                              "configs/council.local.example.json", "configs/council.api.example.json"]:
                 self.assertEqual((skill / relative).read_bytes(), (PROJECT / relative).read_bytes(), relative)
