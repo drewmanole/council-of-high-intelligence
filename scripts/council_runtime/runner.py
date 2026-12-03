@@ -13,7 +13,7 @@ from pathlib import Path
 
 from . import REFERENCE_COMMIT, UPSTREAM_COMMIT, VERSION
 from .common import (
-    CollectionCancelled, RouteError, check_cancelled, clean_environment, redact,
+    CollectionCancelled, PreparedCommand, RouteError, check_cancelled, clean_environment, redact,
     resolve_command, run_process, state_lock, write_private,
 )
 from .config import adapter_for
@@ -45,7 +45,7 @@ def _error_text(exc: Exception) -> str:
 
 
 def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
-             source_env: dict, input_sha256: str, cancel_event=None) -> tuple[dict, object | None]:
+             source_env: dict, input_sha256: str, cancel_event=None) -> tuple[dict, PreparedCommand | None]:
     started = time.monotonic()
     record = {"participant_id": participant["id"], "model": participant["model"],
               "stage": stage, "route": _public_route(participant), "input_sha256": input_sha256,
@@ -105,7 +105,7 @@ def _snapshot_unchanged(workspace: Path, manifest: dict, owned_files: dict | Non
     return actual == expected
 
 
-def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict,
+def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, prompt: str, limits: dict,
             manifest: dict, labels: list[str] | None, cancel_event=None) -> dict:
     if prepared is None:
         return record
@@ -118,10 +118,11 @@ def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict
         process = run_process(
             prepared.argv, cwd=prepared.cwd, env=prepared.env, prompt=prompt,
             timeout=participant.get("timeout_seconds", 240), max_output_bytes=limits["max_output_bytes"],
-            cancel_event=cancel_event,
+            cancel_event=cancel_event, stdin_format=prepared.stdin_format,
         )
-        record.update(stdout=process.stdout, stderr=process.stderr, exit_code=process.exit_code,
-                      status=process.status, duration_seconds=process.duration_seconds)
+        record.update(exit_code=process.exit_code, status=process.status, duration_seconds=process.duration_seconds)
+        if prepared.keep_raw_output:
+            record.update(stdout=process.stdout, stderr=process.stderr)
         if process.cleanup_error:
             record["cleanup_error"] = process.cleanup_error
         if record["stage"] == 1 and participant["type"] != "openai-compatible":
@@ -137,7 +138,10 @@ def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict
                     raise RouteError(warning)
                 record["warnings"] = [warning]
         if process.status == "ok":
-            parsed = adapter_for(participant).parse(process.stdout, participant["model"], record["stage"])
+            if prepared.verify_execution is not None:
+                prepared.verify_execution()
+            parse = prepared.parse_response or adapter_for(participant).parse
+            parsed = parse(process.stdout, participant["model"], record["stage"])
             fields = {"text": parsed.text, "observed_models": parsed.observed_models,
                       "tool_events": parsed.tools, "warnings": parsed.warnings}
             _require_utf8(fields)
@@ -148,13 +152,19 @@ def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict
                     _require_utf8(review)
                     record["review"] = review
                 except ValueError as exc:
-                    record.update(status="invalid_review", error=_error_text(exc))
+                    error = _error_text(exc) if prepared.keep_raw_output else "The anonymous review is not a valid ballot."
+                    record.update(status="invalid_review", error=error)
         elif process.status == "interrupted":
             record["error"] = "Collection stopped during this request."
+        elif not prepared.keep_raw_output:
+            record["error"] = adapter_for(participant).describe_failure(process.stdout, process.stderr, process.status)
         else:
             record["error"] = f"Route ended with {process.status}; no retry or fallback was attempted"
-    except (RouteError, OSError, ValueError, TypeError) as exc:
+    except RouteError as exc:
         record.update(status="route_error", error=_error_text(exc))
+    except (OSError, ValueError, TypeError) as exc:
+        error = _error_text(exc) if prepared.keep_raw_output else f"Adapter response failed: {type(exc).__name__}"
+        record.update(status="route_error", error=error)
     except Exception as exc:
         record.update(status="route_error", error=f"Adapter response failed: {type(exc).__name__}")
     record["finished_at"] = utc_now()

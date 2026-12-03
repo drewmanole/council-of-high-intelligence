@@ -1,6 +1,7 @@
 """Real local subprocess checks, with no provider CLIs or credentials."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import signal
@@ -94,6 +95,15 @@ class CommonTests(unittest.TestCase):
         self.assertIn("INPUT_BYTES=1048576", result.stdout)
         self.assertEqual(result.stdout.count("O"), 262144)
         self.assertEqual(result.stderr, "E" * 262144)
+
+    def test_antigravity_prompt_is_one_utf8_record(self):
+        prompt = "Review the café.\nDo not run commands.\n"
+        result = self.run_stub("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+                               prompt=prompt, stdin_format="antigravity_ndjson", timeout=2)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.count("\n"), 1)
+        self.assertIn("café", result.stdout)
+        self.assertEqual(json.loads(result.stdout), {"event": "user", "message": {"content": prompt}})
 
     @unittest.skipUnless(os.name == "posix", "process-group lifecycle is POSIX-specific")
     def test_timeout_kills_child_holding_pipe_after_parent_exit(self):

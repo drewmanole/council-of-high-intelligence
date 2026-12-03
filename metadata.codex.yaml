@@ -1,5 +1,5 @@
 schema_version: 1
-version: "2026.12.2-beta"
+version: "2026.12.3-beta"
 skill-dependencies: []
 sources:
   - kind: "repository"
@@ -10,3 +10,11 @@ sources:
     url: "https://github.com/karpathy/llm-council"
     revision: "git:92e1fccb1bdcf1bab7221aa9ed90f9dc72529131"
     used_for: "Provides the method for independent answers, anonymous ranking, and synthesis."
+  - kind: "document"
+    url: "https://antigravity.google/docs/cli/headless/"
+    accessed_on: "2026-12-03"
+    used_for: "Defines the stream input and output used by the Antigravity adapter."
+  - kind: "document"
+    url: "https://antigravity.google/docs/hooks/"
+    accessed_on: "2026-12-03"
+    used_for: "Defines the hooks that limit tool use in the two Council rounds."

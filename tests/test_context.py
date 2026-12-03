@@ -71,6 +71,9 @@ class ContextTests(unittest.TestCase):
             ".GEMINI/settings.json": "agent_state_or_dependency",
             ".OpenCode/plugins/hook.js": "agent_state_or_dependency",
             ".AGENTS/skills/thing/SKILL.md": "agent_state_or_dependency",
+            ".AGENT/hooks.json": "agent_state_or_dependency",
+            "subdir/_Agents/mcp_config.json": "agent_state_or_dependency",
+            "_AGENT/plugins/custom/plugin.json": "agent_state_or_dependency",
             ".GIT/config": "agent_state_or_dependency",
             ".ENV": "credential_filename",
             "a/.Env.Local": "credential_filename",
@@ -125,10 +128,12 @@ class ContextTests(unittest.TestCase):
             _read_beneath(self.repo, "linked-dir/payload.txt", 1024)
 
     def test_credentials_and_agent_configs_are_not_copied_or_diffed(self):
-        for name in [".Env.Local", "Gemini.MD", "nested/AUTH.JSON", ".GEMINI/settings.json"]:
+        excluded = [".Env.Local", "Gemini.MD", "nested/AUTH.JSON", ".GEMINI/settings.json",
+                    ".agent/hooks.json", "_agents/mcp_config.json", "_agent/plugins/example/plugin.json"]
+        for name in excluded:
             self.write(name, "PRIVATE_FIXTURE_OLD")
         self.commit()
-        for name in [".Env.Local", "Gemini.MD", "nested/AUTH.JSON", ".GEMINI/settings.json"]:
+        for name in excluded:
             self.write(name, "PRIVATE_FIXTURE_NEW")
         self.write("source.go", "package main\nfunc value() int { return 2 }\n")
         manifest = self.snapshot()

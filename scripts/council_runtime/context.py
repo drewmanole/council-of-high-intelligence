@@ -13,7 +13,7 @@ from .common import CollectionCancelled, RouteError, capture_process, check_canc
 
 EXCLUDED_PARTS = {
     ".git", ".hg", ".svn", ".gemini", ".opencode", ".codex", ".claude",
-    ".agents", "node_modules", ".venv", "venv", "__pycache__",
+    ".agents", ".agent", "_agents", "_agent", "node_modules", ".venv", "venv", "__pycache__",
 }
 EXCLUDED_NAMES = {"AGENTS.md", "GEMINI.md", "CLAUDE.md", "opencode.json", "opencode.jsonc"}
 SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}

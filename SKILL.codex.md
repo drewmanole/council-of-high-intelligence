@@ -59,6 +59,8 @@ are explicit. `openai-compatible` participants instead specify an HTTPS base URL
 and an environment-variable credential. Keys must never appear in config or argv.
 Use `identity_aliases` for additional names a participant can use to identify
 itself.
+If the user requests a subset of configured participants, use a private config
+for that run. Keep the selected routes, existing limits, and at least two seats.
 
 Have the launcher run `preflight` first. It checks the selected executable, version, local
 authentication source and tool policy without calling a provider. A ready seat
@@ -87,8 +89,9 @@ needed by API seats: they cannot explore the repository and receive only the
 initial materials. CLI seats may read/search the frozen tracked-file snapshot.
 The desktop session needs read access to the selected credential source, write
 access to temporary files and run results, and network access to the selected
-provider routes. If the session blocks an operation, report the blocked check
-or request for the affected seat.
+provider routes. Antigravity also needs write access to its dedicated profile.
+If the session blocks an operation, report the blocked check or request for the
+affected seat.
 
 The launcher uses `start`. This command returns after the worker acknowledges
 startup. The worker owns collection, checkpoints and completion. The existing
@@ -157,9 +160,11 @@ configuration or input error. For `2`, use the saved results and identify the
 missing evidence. For `3`, report the failures. Start a new run only if the user
 requests it.
 
-The Antigravity adapter currently reports an unavailable seat. Its checked
-build does not yet establish the required isolation and personal-account
-contract. Keep that failure visible. Do not substitute Gemini or API billing.
+Antigravity uses a dedicated CLI profile. If a user selects this route, use the
+explicit model and profile in the configuration. Report a missing login or a
+quota error with the other seat results. The scope of the first round is the
+prepared snapshot. A managed hook blocks tool execution in peer review. See
+[Antigravity setup](docs/local-codex.md#antigravity-cli).
 
 ## 3. Inspect evidence and synthesize as chairman
 
@@ -172,8 +177,9 @@ before finalizing. If stage 3 is complete, use the saved synthesis.
 
 The parent Codex performs verification and synthesis in the current chat.
 Inspect every saved answer and peer review. Session metadata includes per-stage
-route, stdout, stderr, timeout or failure status, input hash, label mapping,
-valid ballot count and ranking spread.
+route, timeout or failure status, input hash, label mapping, valid ballot count
+and ranking spread. Some adapters retain subprocess output. Antigravity keeps
+only the parsed answer and safe diagnostics.
 Distinguish the configured route, the CLI's request telemetry and a model ID
 reported by the API; none independently attests the provider's internal execution.
 

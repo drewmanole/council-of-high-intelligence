@@ -1,10 +1,4 @@
-"""Recognize the official agy contract and refuse unverified execution.
-
-The current build has session settings and headless JSON output. It does not
-yet provide an audited personal-account and zero-tool contract for Council.
-No prompt, credential, or user configuration reaches this adapter's probes.
-See docs/antigravity-contract.md for evidence and the remaining gates.
-"""
+"""Run one verified Antigravity CLI turn with a managed profile."""
 
 from __future__ import annotations
 
@@ -17,7 +11,11 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .common import RouteError, clean_environment, run_process, verify_version
+from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile
+from .common import (
+    CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled,
+    clean_environment, run_process, verify_version,
+)
 
 
 VERSION = "1.5.23"
@@ -26,15 +24,13 @@ PROBE_SHA256 = {
     ("Linux", "x86_64"): "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9",
     ("Darwin", "arm64"): "11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744",
 }
-REQUIRED_FLAGS = frozenset({"--settings", "--print", "--model", "--agent",
-                            "--output-format", "--disable-slash-commands", "--print-timeout"})
-CONTRACT_STATUS = "blocked_unverified_permissions_and_personal_auth"
+REQUIRED_FLAGS = frozenset({"--settings", "--input-format", "--model", "--agent",
+                            "--output-format", "--disable-slash-commands"})
+CONTRACT_STATUS = "managed_hook_controls_tool_execution"
+READ_TOOLS = {"read_file"}
+DENIED_TOOL_MESSAGE = f"tool call denied by pre-tool hook: {TOOL_DENIED_REASON}"
 PROBE_CANCELLED = "Antigravity probe was cancelled. No prompt or credential was sent."
-BLOCKED_REASON = (
-    "Antigravity 1.5.23 route unavailable: isolated personal Google subscription "
-    "authentication, read-only review, and zero-tool anonymous evaluation are not "
-    "verified. No prompt or credential was sent. See docs/antigravity-contract.md."
-)
+MISSING_PROFILE = "Antigravity route unavailable. Set auth.profile_home to a profile prepared with agy-login."
 
 
 def validate(participant: dict) -> None:
@@ -48,8 +44,14 @@ def validate(participant: dict) -> None:
     if not isinstance(model, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,199}", model) \
             or model in {"auto", "default", "latest"} or "orchestrator" in model:
         raise RouteError("Antigravity requires an explicit single-model slug, not an automatic model or orchestrator")
-    if participant.get("auth") != {"mode": "google_subscription"}:
-        raise RouteError("Antigravity auth must be exactly mode=google_subscription; API keys, ADC, and auth fallback are disabled")
+    auth = participant.get("auth")
+    if not isinstance(auth, dict) or auth.get("mode") != "google_subscription" or set(auth) - {"mode", "profile_home"}:
+        raise RouteError("Antigravity needs google_subscription and a managed profile. Keep API keys and ADC out of this route.")
+    if "profile_home" in auth:
+        path = auth["profile_home"]
+        if not isinstance(path, str) or not path or any(ord(c) < 32 or ord(c) == 127 for c in path) \
+                or not (Path(path).is_absolute() or (path.startswith("~/") and len(path) > 2)):
+            raise RouteError("Antigravity profile_home must be an absolute path or start with ~/.")
 
 
 def _copy_verified_probe(source: Path, target: Path, *, cancel_event=None) -> str:
@@ -86,27 +88,19 @@ def _copy_verified_probe(source: Path, target: Path, *, cancel_event=None) -> st
     return expected
 
 
-def inspect_cli(participant: dict, state: Path, *, cancel_event=None) -> dict:
-    """Run only version/help on the fingerprinted build, with empty state."""
-    validate(participant)
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+def _inspect_verified(binary: Path, digest: str, *, cancel_event=None) -> dict:
+    """Check the executable that the caller will use, in a blank profile."""
     options = {"cancel_event": cancel_event} if cancel_event is not None else {}
-    with tempfile.TemporaryDirectory(prefix="agy-probe-", dir=state) as directory:
-        probe = Path(directory)
-        binary = probe / "agy"
-        digest = _copy_verified_probe(Path(participant["command"][0]), binary, **options)
-        workspace = probe / "workspace"
-        workspace.mkdir(mode=0o700)
-        command = [str(binary)]
-        env = clean_environment(probe / "private", command)
-        try:
-            verify_version(command, VERSION, workspace, env, **options)
-        except RouteError:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RouteError(PROBE_CANCELLED) from None
-            raise
-        result = run_process([*command, "--help"], cwd=workspace, env=env,
-                             timeout=15, max_output_bytes=32768, **options)
+    workspace = binary.parent / "workspace"
+    workspace.mkdir(mode=0o700)
+    command = [str(binary)]
+    env = clean_environment(binary.parent / "private", command)
+    try:
+        verify_version(command, VERSION, workspace, env, **options)
+    except CollectionCancelled:
+        raise RouteError(PROBE_CANCELLED) from None
+    result = run_process([*command, "--help"], cwd=workspace, env=env,
+                         timeout=15, max_output_bytes=32768, **options)
     if result.status == "interrupted":
         raise RouteError(PROBE_CANCELLED)
     if result.status != "ok":
@@ -119,37 +113,199 @@ def inspect_cli(participant: dict, state: Path, *, cancel_event=None) -> dict:
             "provider_calls": 0, "credentials_supplied": False}
 
 
-def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict, source_env: dict, *, cancel_event=None):
+def inspect_cli(participant: dict, state: Path, *, cancel_event=None) -> dict:
+    """Run only version/help on the fingerprinted build, with empty state."""
     validate(participant)
-    if stage not in (1, 2, 3):
-        raise RouteError("Unknown council stage")
-    # Do not consult source_env, the user's profile, keyring, or credentials.
-    # Help/version evidence is useful, but cannot establish the missing gates.
-    inspect_cli(participant, state, cancel_event=cancel_event)
-    raise RouteError(BLOCKED_REASON)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix="agy-probe-", dir=state) as directory:
+        binary = Path(directory) / "agy"
+        digest = _copy_verified_probe(Path(participant["command"][0]), binary, cancel_event=cancel_event)
+        return _inspect_verified(binary, digest, cancel_event=cancel_event)
 
 
-def inspect_headless(stdout: str) -> dict:
-    """Parse only safe diagnostic facts from the documented JSON envelope."""
+def _profile_path(policy: dict, source_env: dict) -> Path:
+    path = policy.get("profile_home")
+    if path is None:
+        raise RouteError(MISSING_PROFILE)
+    if path.startswith("~/"):
+        home = source_env.get("HOME", "")
+        if not home or not Path(home).is_absolute():
+            raise RouteError("Cannot resolve the Antigravity profile. Set an absolute profile_home path.")
+        return Path(home) / path[2:]
+    return Path(path)
+
+
+def _settings(stage: int) -> dict:
+    denied = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]
+    if stage == 2:
+        denied.append("read_file(*)")
+    return {"agentMode": "", "toolPermission": "request-review" if stage == 1 else "strict",
+            "allowNonWorkspaceAccess": False, "useG1Credits": False,
+            "permissions": {"allow": [], "ask": [], "deny": denied}}
+
+
+def prepare(participant: dict, stage: int, workspace: Path, state: Path,
+            base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
+    validate(participant)
+    check_cancelled(cancel_event)
+    if stage not in AGENT_BY_STAGE:
+        raise RouteError("Antigravity supports the first opinion and peer review stages.")
+    profile = _profile_path(participant["auth"], source_env)
+    if any((parent / ".git").exists() for parent in [workspace, *workspace.parents]):
+        raise RouteError("Antigravity needs a private snapshot outside any Git worktree.")
+    if stage == 2 and any(workspace.iterdir()):
+        raise RouteError("Antigravity peer review needs an empty workspace.")
+    execution_dir = state / "agy-runtime"
+    execution_dir.mkdir(parents=True, mode=0o700)
+    binary = execution_dir / "agy"
     try:
-        payload = json.loads(stdout)
-    except (ValueError, TypeError):
-        raise RouteError("Antigravity did not return a valid headless JSON envelope") from None
-    statuses = {"SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"}
-    if not isinstance(payload, dict) or not isinstance(payload.get("status"), str) \
-            or payload["status"] not in statuses or not isinstance(payload.get("response"), str):
-        raise RouteError("Antigravity headless status or response is invalid")
-    # Provider messages and raw stderr can contain auth URLs and tokens.
-    # Return no response, error message, account identifier, or conversation ID.
-    return {"status": payload["status"], "has_response": bool(payload["response"].strip()),
-            "has_error": bool(payload.get("error")), "has_denied_actions": bool(payload.get("denied_actions"))}
+        digest = _copy_verified_probe(Path(participant["command"][0]), binary, cancel_event=cancel_event)
+        _inspect_verified(binary, digest, cancel_event=cancel_event)
+    except RouteError:
+        check_cancelled(cancel_event)
+        raise
+    check_cancelled(cancel_event)
+    env, verify_execution = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state)
+    return PreparedCommand(
+        argv=[str(binary), "--input-format", "stream-json", "--output-format", "stream-json",
+              "--disable-slash-commands", "--agent", AGENT_BY_STAGE[stage], "--model", participant["model"],
+              "--settings", json.dumps(_settings(stage), separators=(",", ":"))],
+        env=env, cwd=workspace,
+        metadata={"adapter": "antigravity", "version": VERSION, "binary_sha256": digest,
+                  "model": participant["model"], "model_evidence": "CLI init model",
+                  "auth_mode": "google_subscription", "useG1Credits": False,
+                  "tool_policy": "snapshot reads only" if stage == 1 else "deny all tool execution"},
+        stdin_format="antigravity_ndjson", keep_raw_output=False, verify_execution=verify_execution,
+        parse_response=lambda stdout, model, phase: parse(stdout, model, phase, expected_workspace=workspace),
+    )
 
 
-def parse(stdout: str, expected_model: str, stage: int):
-    diagnostic = inspect_headless(stdout)
-    if diagnostic["status"] != "SUCCESS" or diagnostic["has_error"] \
-            or diagnostic["has_denied_actions"] or not diagnostic["has_response"]:
-        raise RouteError(f"Antigravity headless result is unusable ({diagnostic['status']}); provider details withheld")
-    # SUCCESS describes turn completion, not enforcement or model attestation.
-    raise RouteError("Antigravity SUCCESS does not verify model, auth, or tool restrictions; result excluded")
+def describe_failure(stdout: str, stderr: str, status: str) -> str:
+    """Map private CLI diagnostics to fixed descriptions."""
+    if status == "timeout":
+        return "Antigravity exceeded the time limit. Council did not retry."
+    if status == "output_limit":
+        return "Antigravity exceeded the output limit. Council did not retry."
+    if status == "cleanup_error":
+        return "Council could not confirm that the Antigravity process stopped."
+    details = [stderr]
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict) and event.get("event") == "result" and isinstance(event.get("result"), dict):
+            error = event["result"].get("error")
+            if isinstance(error, str):
+                details.append(error)
+    diagnostic = "\n".join(details).lower()
+    if any(term in diagnostic for term in ("authentication required", "authentication failed", "please sign in")):
+        return "Antigravity needs a Google sign-in. Run agy-login for this Council profile."
+    if any(term in diagnostic for term in ("quota", "resource_exhausted", "rate limit", "too many requests")) or \
+            re.search(r"\b429\b", diagnostic):
+        return "Antigravity reported a quota or rate limit. Council did not retry or change the route."
+    if any(term in diagnostic for term in ("invalid model", "unknown model", "model is not available", "not recognized as a known model")):
+        return "The selected Antigravity model is unavailable. Check the model ID for this Google account."
+    if "unknown agent" in diagnostic:
+        return "Antigravity could not load the Council agent. Check the managed profile."
+    return "Antigravity did not complete the request. Check the Council profile and the selected model."
+
+
+def _session_workspace(value, expected: Path | None) -> Path | None:
+    if not isinstance(value, str) or "\x00" in value or not Path(value).is_absolute():
+        return None
+    try:
+        workspace = Path(value).resolve()
+        return workspace if expected is None or workspace == expected.resolve() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _tool_path(info: dict, workspace: Path) -> Path | None:
+    params = info.get("parameters")
+    path = params.get("Path") if isinstance(params, dict) else None
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        return (workspace / path).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set) -> dict | None:
+    name, index, state = step.get("tool_name"), step.get("step_index"), step.get("state")
+    info = step.get("tool_info")
+    if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,127}", name)
+            or type(index) is not int or index < 0 or index in completed or not isinstance(info, dict)
+            or info.get("name") != name):
+        raise RouteError("Antigravity reported an invalid tool event.")
+    path = _tool_path(info, workspace) if name in READ_TOOLS else None
+    call = (name, path)
+    if state == "ACTIVE":
+        if pending.setdefault(index, call) != call:
+            raise RouteError("Antigravity changed a pending tool event.")
+        return None
+    if state not in ("DONE", "ERROR") or pending.pop(index, None) != call:
+        raise RouteError("Antigravity reported an incomplete tool event.")
+    completed.add(index)
+    error = info.get("error")
+    if state == "ERROR" and isinstance(error, dict) and error.get("type") == "TOOL_ERROR" and \
+            error.get("message") == DENIED_TOOL_MESSAGE and "output" not in info:
+        return {"name": name, "status": "denied"}
+    if stage != 1 or name not in READ_TOOLS or path is None or not path.is_relative_to(workspace):
+        raise RouteError("Antigravity reported a tool outside the allowed snapshot reads.")
+    if state == "DONE" and error:
+        raise RouteError("Antigravity reported conflicting tool results.")
+    return {"name": name, "status": "completed" if state == "DONE" else "failed"}
+
+
+def parse(stdout: str, expected_model: str, stage: int, *, expected_workspace: Path | None = None) -> ParsedResponse:
+    if stage not in AGENT_BY_STAGE:
+        raise RouteError("Antigravity supports the first opinion and peer review stages.")
+    conversation = None
+    workspace = None
+    result = None
+    pending, completed, tools = {}, set(), []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            raise RouteError("Antigravity output must contain JSON events.") from None
+        if not isinstance(event, dict) or result is not None:
+            raise RouteError("Antigravity returned an invalid event sequence.")
+        kind = event.get("event")
+        if not isinstance(kind, str) or kind not in ("init", "step_update", "result") or not isinstance(event.get(kind), dict):
+            raise RouteError("Antigravity returned an unsupported event.")
+        data = event[kind]
+        if kind == "init":
+            if (conversation is not None or not isinstance(event.get("conversation_id"), str)
+                    or not event["conversation_id"].strip()):
+                raise RouteError("Antigravity returned an invalid session start.")
+            if data.get("agent") != AGENT_BY_STAGE[stage] or data.get("model") != expected_model:
+                raise RouteError("Antigravity did not confirm the selected Council agent and model.")
+            workspace = _session_workspace(data.get("cwd"), expected_workspace)
+            if workspace is None:
+                raise RouteError("Antigravity did not confirm the assigned workspace.")
+            conversation = event["conversation_id"]
+        elif kind == "step_update":
+            if conversation is None or data.get("conversation_id") != conversation:
+                raise RouteError("Antigravity returned a step for another session.")
+            if data.get("subagent_info"):
+                raise RouteError("Antigravity reported subagent activity outside the Council policy.")
+            if data.get("step_type") == "tool":
+                record = _tool_step(data, workspace, stage, pending, completed)
+                if record is not None:
+                    tools.append(record)
+            elif data.get("tool_name") or data.get("tool_info"):
+                raise RouteError("Antigravity reported an invalid tool event.")
+        else:
+            result = data
+    if result is None or result.get("status") != "SUCCESS" or result.get("error") or result.get("denied_actions"):
+        raise RouteError(describe_failure(stdout, "", "process_error"))
+    text, turns = result.get("response"), result.get("num_turns")
+    if (conversation is None or result.get("conversation_id") != conversation or pending
+            or type(turns) is not int or turns != 1 or not isinstance(text, str) or not text.strip()):
+        raise RouteError("Antigravity did not return one complete Council turn.")
+    return ParsedResponse(text.strip(), observed_models=[expected_model], tools=tools)

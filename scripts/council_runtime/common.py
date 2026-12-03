@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import selectors
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +64,10 @@ class PreparedCommand:
     cwd: Path
     metadata: dict = field(default_factory=dict)
     secrets: list[str] = field(default_factory=list, repr=False)
+    stdin_format: str = "text"
+    keep_raw_output: bool = True
+    verify_execution: Callable[[], None] | None = None
+    parse_response: Callable[[str, str, int], ParsedResponse] | None = None
 
 
 @dataclass
@@ -187,8 +193,12 @@ def _cleanup_process(proc: subprocess.Popen) -> str | None:
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
     timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
-    cancel_event=None,
+    cancel_event=None, stdin_format: str = "text",
 ) -> ProcessResult:
+    if stdin_format == "antigravity_ndjson":
+        prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+    elif stdin_format != "text":
+        raise RouteError("Unsupported subprocess input format")
     capture = capture_process(
         argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
         timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event,

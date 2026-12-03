@@ -15,6 +15,10 @@ if "--version" in args:
     print("2.4.4" if kind == "opencode" else "0.72.0")
     sys.exit(0)
 prompt = sys.stdin.read()
+if kind == "antigravity":
+    request = json.loads(prompt)
+    assert prompt.count("\n") == 1 and request["event"] == "user"
+    prompt = request["message"]["content"]
 stage = 2 if prompt.startswith("Council stage 2:") else 1
 model = args[args.index("--model") + 1]
 started = time.time()
@@ -26,7 +30,7 @@ log = {"stage": stage, "model": model, "argv": args, "prompt": prompt,
        "files": sorted(p.relative_to(Path.cwd()).as_posix() for p in Path.cwd().rglob("*") if p.is_file())}
 if kind == "opencode":
     log["config"] = json.loads((Path(os.environ["OPENCODE_CONFIG_DIR"]) / "opencode.json").read_text())
-else:
+elif kind == "gemini":
     log["config"] = json.loads((Path(os.environ["GEMINI_CLI_HOME"]) / ".gemini/settings.json").read_text())
     log["policy"] = Path(args[args.index("--policy") + 1]).read_text()
 time.sleep(0.12)
@@ -63,6 +67,18 @@ if kind == "opencode":
     print(json.dumps({"type": "step_start", "part": {}}))
     print(json.dumps({"type": "text", "part": {"text": text}}))
     print(json.dumps({"type": "step_finish", "part": {"reason": "stop"}}))
+elif kind == "antigravity":
+    conversation = f"fixture-antigravity-{stage}"
+    print(json.dumps({"event": "init", "conversation_id": conversation, "init": {
+        "cwd": os.getcwd(), "model": model, "agent": args[args.index("--agent") + 1],
+        "permission_mode": "strict" if stage == 2 else "request-review",
+        "tools": ["manage_task", "read_file", "run_command"],
+    }}))
+    print(json.dumps({"event": "result", "result": {
+        "conversation_id": conversation, "status": "SUCCESS", "response": text, "num_turns": 1,
+    }}))
+    Path(os.environ["COUNCIL_FIXTURE_RECEIPT"]).write_text("fixture-policy-verified")
+    print("private-provider-diagnostic", file=sys.stderr)
 else:
     print(json.dumps({"response": text, "stats": {
         "models": {model: {"api": {"totalRequests": 1}}},

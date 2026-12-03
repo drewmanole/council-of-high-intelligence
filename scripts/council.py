@@ -44,12 +44,20 @@ def main() -> int:
     validate.add_argument("--config", type=Path, required=True)
     check = commands.add_parser("preflight", help="check local participant readiness without provider calls")
     check.add_argument("--config", type=Path, required=True)
+    login = commands.add_parser("agy-login", help="sign in to a dedicated Antigravity profile")
+    login.add_argument("--profile", type=Path, required=True)
+    login.add_argument("--command", dest="agy_command", required=True, help="path to the verified agy executable")
+    login.add_argument("--list-models", action="store_true", help="list models for this profile without sending a prompt")
     finish = commands.add_parser("finalize", help="record the current Codex chat's synthesis and verification")
     finish.add_argument("--run-dir", type=Path, required=True)
     finish.add_argument("--synthesis-file", type=Path, required=True)
     finish.add_argument("--verification-file", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "agy-login":
+            from council_runtime.antigravity_profile import login as agy_login
+
+            return agy_login(args.profile, args.agy_command, list_models=args.list_models)
         if args.command == "_worker":
             return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
         if args.command in ("status", "results", "stop"):

@@ -9,7 +9,8 @@ chat. This distribution needs no web app or separate paid chairman model.
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
 Background `start` also requires POSIX process sessions and advisory file locks.
-The audited contracts are OpenCode **2.4.4** and Google Gemini CLI **0.72.0**.
+The checked CLI versions are OpenCode **2.4.4**, Google Gemini CLI **0.72.0**,
+and Google Antigravity CLI **1.5.23**.
 Version mismatches are errors, not a reason to relax tool restrictions or
 automatically upgrade the user's tools. Use separate installations if necessary.
 The maintained Google model in this distribution is **`gemini-3.8-flash`**; see
@@ -101,20 +102,28 @@ browser/login or API-key fallback in the runner.
 
 ### Antigravity CLI
 
-The separate `antigravity` adapter targets Google's official `agy` executable.
-Use `configs/council.antigravity.example.json` to declare the model, version and
-personal Google authentication choice explicitly. It does not use Gemini CLI
-or change to API-key billing.
+Use `configs/council.antigravity.example.json` for an Antigravity and OpenCode
+panel. For Antigravity, select the official `agy` 1.5.23 executable and an
+absolute path for a separate Council profile. Run this command from the skill
+directory and select your personal Google account in the CLI.
 
-The adapter checks the official Linux x64 and macOS arm64 Antigravity CLI
-1.5.23 builds by hash. These builds can run isolated `--version` and `--help`
-probes. Other builds fail before execution. The probes confirm flags for
-headless output and session settings. Personal-account enforcement, billing
-controls, snapshot-only reads, and zero-tool review still require a live
-contract check. The adapter reports the route as unavailable before it sends
-a prompt or accesses credentials. Use `auth: {"mode": "google_subscription"}`
-and an explicit model slug for the diagnostic. See
-[the contract and remaining checks](antigravity-contract.md).
+```bash
+python3 scripts/council.py agy-login \
+  --profile "$HOME/.config/council/agy-profile" \
+  --command /absolute/path/to/agy
+```
+
+Set `auth.mode` to `google_subscription` and `auth.profile_home` to this
+profile path. Add `--list-models` to the same command to list model slugs
+for that profile. Use the slug for your selected model in `model`.
+The local `preflight` checks the executable and managed profile. It cannot
+confirm account access to a model. The CLI reports account and quota failures
+in collection. Council sets `useG1Credits` to `false` and uses account sign-in.
+
+In the first round the adapter permits file reads inside the copied snapshot.
+In peer review it uses a fresh session and blocks all tool calls before
+execution. Antigravity can still show built-in tools to the model. See
+[the Antigravity contract](antigravity-contract.md) for the checks and limits.
 
 ### Direct API participant
 

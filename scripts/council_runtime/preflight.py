@@ -73,9 +73,13 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         adapter.prepare(selected, 1, workspace, state, env, source_env)
         if command is not None:
             checks["cli_version"] = participant["version"]
-        checks["authorization_source"] = "available_locally"
         checks["first_opinion_tools"] = sorted(getattr(adapter, "READ_TOOLS", ()))
-        checks["peer_review_tools"] = []
+        if kind == "antigravity":
+            checks["authorization_source"] = "profile_available_locally"
+            checks["peer_review_tool_execution"] = "denied_by_managed_hook"
+        else:
+            checks["authorization_source"] = "available_locally"
+            checks["peer_review_tools"] = []
         record["status"] = "ready"
     except RouteError as error:
         record.update(failed_check=check, error=str(error))

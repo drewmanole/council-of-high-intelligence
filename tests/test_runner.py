@@ -12,11 +12,11 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime.common import ProcessResult, RouteError, state_lock, write_private
+from council_runtime import antigravity
+from council_runtime.common import ParsedResponse, PreparedCommand, ProcessResult, RouteError, state_lock, write_private
 from council_runtime.config import load_config
 from council_runtime.protocol import review_prompt
 from council_runtime.runner import _invoke, finalize, run_council
@@ -277,7 +277,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual((self.repo / "src/service.py").read_text(), "def service():\n    return 2\n")
 
     def test_snapshot_check_warning_preserves_process_status_and_cleanup_error(self):
-        prepared = SimpleNamespace(argv=[], cwd=self.root, env={}, metadata={}, secrets=[])
+        prepared = PreparedCommand([], {}, self.root)
         for status in ("timeout", "output_limit"):
             process = ProcessResult("", "", None, status, 0.5, "Process cleanup could not be verified")
             with (self.subTest(status=status),
@@ -288,6 +288,90 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["status"], status)
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
+
+    def test_antigravity_and_opencode_finish_both_rounds(self):
+        config = self.config("https://example.invalid/v1")
+        agy = {"id": "agy", "type": "antigravity", "command": [sys.executable],
+               "model": "fixture-claude-thinking", "version": antigravity.VERSION,
+               "auth": {"mode": "google_subscription"}}
+        config["participants"] = [agy, config["participants"][0]]
+        verified = []
+
+        def prepare(participant, stage, workspace, state, env, _source_env, **_options):
+            receipt = state / "fixture-receipt"
+
+            def verify():
+                self.assertEqual(receipt.read_text(), "fixture-policy-verified")
+                verified.append(stage)
+
+            agent = "council-read" if stage == 1 else "council-text"
+            argv = [sys.executable, str(FIXTURE), "antigravity", str(self.log), "ok",
+                    "--model", participant["model"], "--agent", agent]
+
+            def parse_response(stdout, model, round_number):
+                return antigravity.parse(stdout, model, round_number, expected_workspace=workspace)
+
+            return PreparedCommand(argv, {**env, "COUNCIL_FIXTURE_RECEIPT": str(receipt)}, workspace,
+                                   stdin_format="antigravity_ndjson", keep_raw_output=False,
+                                   verify_execution=verify, parse_response=parse_response)
+
+        with patch.object(antigravity, "prepare", side_effect=prepare):
+            result = self.run_council(config)
+
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["counts"], {"configured": 2, "answers": 2, "valid_reviews": 2})
+        self.assertEqual(verified, [1, 2])
+        self.assertEqual(len(result["ranking"]), 2)
+        self.assertNotIn("private-provider-diagnostic", (self.root / "run/run.json").read_text())
+        for round_number in (1, 2):
+            agy_call = json.loads((self.log / f"antigravity-{round_number}.json").read_text())
+            opencode_call = json.loads((self.log / f"opencode-{round_number}.json").read_text())
+            self.assertEqual(agy_call["prompt"], opencode_call["prompt"])
+            if round_number == 2:
+                self.assertEqual(agy_call["files"], [])
+                self.assertNotIn(agy["model"], agy_call["prompt"])
+
+    def test_private_route_checks_execution_before_saving_parsed_answer(self):
+        calls = []
+
+        def read_response(stdout, expected_model, stage):
+            calls.append("parse")
+            self.assertEqual((stdout, expected_model, stage), ("private stdout", "fixture-model", 2))
+            return ParsedResponse("safe answer", [expected_model], [{"name": "read_file", "status": "denied"}])
+
+        def reject_receipt():
+            raise RouteError("The local policy receipt is missing.")
+
+        prepared = PreparedCommand([], {}, self.root, stdin_format="antigravity_ndjson", keep_raw_output=False,
+                                   verify_execution=lambda: calls.append("verify"), parse_response=read_response)
+        participant = {"type": "antigravity", "model": "fixture-model"}
+        process = ProcessResult("private stdout", "private stderr", 0, "ok", 0.1)
+        with patch("council_runtime.runner.run_process", return_value=process) as run:
+            accepted = _invoke(participant, {"stage": 2}, prepared, "Review.", {"max_output_bytes": 1024}, {}, None)
+            self.assertEqual(run.call_args.kwargs["stdin_format"], "antigravity_ndjson")
+            self.assertEqual(calls, ["verify", "parse"])
+            self.assertEqual(accepted["text"], "safe answer")
+            self.assertNotIn("private", json.dumps(accepted))
+
+            prepared.verify_execution = reject_receipt
+            rejected = _invoke(participant, {"stage": 2}, prepared, "Review.", {"max_output_bytes": 1024}, {}, None)
+            self.assertEqual(calls, ["verify", "parse"])
+            self.assertEqual(rejected["status"], "route_error")
+            self.assertEqual(rejected["error"], "The local policy receipt is missing.")
+            self.assertNotIn("private", json.dumps(rejected))
+
+    def test_private_route_uses_only_the_safe_failure_description(self):
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False)
+        process = ProcessResult("private stdout", "private stderr", 1, "process_error", 0.1)
+        with (patch("council_runtime.runner.run_process", return_value=process),
+              patch("council_runtime.runner.adapter_for") as adapter):
+            adapter.return_value.describe_failure.return_value = "The login is required."
+            record = _invoke({"type": "antigravity"}, {"stage": 2}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+
+        adapter.return_value.describe_failure.assert_called_once_with("private stdout", "private stderr", "process_error")
+        self.assertEqual(record["error"], "The login is required.")
+        self.assertNotIn("private", json.dumps(record))
 
     def test_preparation_failure_records_safe_context_reason_and_missing_seats(self):
         config = self.config("https://example.invalid/v1")
