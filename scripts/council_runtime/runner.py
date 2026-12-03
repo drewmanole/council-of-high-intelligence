@@ -93,15 +93,19 @@ def _snapshot_unchanged(workspace: Path, manifest: dict, owned_files: dict | Non
 
 
 def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict,
-            manifest: dict, labels: list[str] | None) -> dict:
+            manifest: dict, labels: list[str] | None, cancel_event=None) -> dict:
     if prepared is None:
         return record
+    if cancel_event is not None and cancel_event.is_set():
+        record.update(status="interrupted", error="Collection stopped before this request.", finished_at=utc_now())
+        return redact(record, prepared.secrets)
     record["started_at"] = utc_now()
     record["attempts"] = 1
     try:
         process = run_process(
             prepared.argv, cwd=prepared.cwd, env=prepared.env, prompt=prompt,
             timeout=participant.get("timeout_seconds", 240), max_output_bytes=limits["max_output_bytes"],
+            cancel_event=cancel_event,
         )
         record.update(stdout=process.stdout, stderr=process.stderr, exit_code=process.exit_code,
                       status=process.status, duration_seconds=process.duration_seconds)
@@ -144,15 +148,20 @@ def _invoke(participant: dict, record: dict, prepared, prompt: str, limits: dict
 
 def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path,
               snapshot: Path, source_env: dict, limits: dict, manifest: dict,
-              labels: list[str] | None = None) -> list[dict]:
+              labels: list[str] | None = None, *, checkpoint=None, cancel_event=None) -> list[dict]:
     """Finish all preflights before submitting all paid calls concurrently."""
     input_sha256 = digest(prompt)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(participants)) as pool:
         futures = [pool.submit(_prepare, p, stage, temporary, snapshot, source_env, input_sha256) for p in participants]
         prepared = [future.result() for future in futures]
-        futures = [pool.submit(_invoke, p, record, command, prompt, limits, manifest, labels)
-                   for p, (record, command) in zip(participants, prepared)]
-        return [future.result() for future in futures]
+        futures = {pool.submit(_invoke, p, record, command, prompt, limits, manifest, labels, cancel_event): index
+                   for index, (p, (record, command)) in enumerate(zip(participants, prepared))}
+        records = [None] * len(participants)
+        for future in concurrent.futures.as_completed(futures):
+            records[futures[future]] = future.result()
+            if checkpoint is not None:
+                checkpoint([record for record in records if record is not None])
+        return records
 
 
 def _report(result: dict) -> str:
@@ -164,7 +173,8 @@ def _report(result: dict) -> str:
         pid = answer["participant_id"]
         lines.append(f"| {pid} | {answer['route']['type']}: {answer['model']} | {answer['status']} | {reviews_by_id.get(pid, {}).get('status', 'skipped')} |")
     if result.get("stage2_skip_reason"):
-        lines.extend(["", f"Stage 2 skipped. {result['stage2_skip_reason']}"])
+        label = "incomplete" if result["stage2"] else "skipped"
+        lines.extend(["", f"Stage 2 {label}. {result['stage2_skip_reason']}"])
     lines.extend(["", "## Ranking", "", f"Valid ballots: {result['counts']['valid_reviews']}.", ""])
     if result["ranking"]:
         lines.extend(["| Participant | Mean rank (lower is better) | Ballots | Range |", "| --- | ---: | ---: | --- |"])
@@ -231,79 +241,140 @@ def write_results(output: Path, result: dict) -> None:
     write_private(output / "run.json", data)
 
 
+def _refresh_counts(result: dict) -> None:
+    result["counts"]["answers"] = sum(record["status"] == "ok" for record in result["stage1"])
+    valid = [record for record in result["stage2"] if record["status"] == "ok"]
+    result["counts"]["valid_reviews"] = len(valid)
+    result["ranking"] = aggregate_rankings(
+        [{"participant_id": record["participant_id"], "ranking": record["review"]["ranking"]}
+         for record in valid], result["label_map"])
+    result["disagreements"] = [{"reviewer": record["participant_id"], **item}
+                               for record in valid for item in record["review"]["disagreements"]]
+
+
+def interrupt_result(output: Path, result: dict, reason: str) -> dict:
+    """Keep completed evidence. Never infer completion or retry a lost request."""
+    _refresh_counts(result)
+    result.update(status="interrupted", collection_status="interrupted", collection_error=reason,
+                  finished_at=utc_now())
+    good = result["counts"]["answers"] > 0
+    result["chairman"]["status"] = "awaiting_codex" if good else "unavailable"
+    result["pipeline_status"] = "awaiting_chairman" if good else "interrupted"
+    result["stage2_skip_reason"] = result.get("stage2_skip_reason") or reason
+    configured = result.get("configured_participants", [])
+    result["stage1_missing"] = [pid for pid in configured
+                                if pid not in {record["participant_id"] for record in result["stage1"]}]
+    result["stage2_skipped"] = [pid for pid in configured
+                                if pid not in {record["participant_id"] for record in result["stage2"]}]
+    write_results(output, result)
+    return result
+
+
 def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                 materials: list[Path], diff_ref: str | None, include: list[str],
-                output: Path, source_env: dict | None = None) -> dict:
+                output: Path, source_env: dict | None = None, cancel_event=None,
+                reserved_output: bool = False) -> dict:
     if not question.strip():
         raise RouteError("The question must not be empty")
     if mode == "review" and repo is None:
         raise RouteError("Review mode requires --repo so CLI seats can inspect related code")
-    output.mkdir(parents=True, exist_ok=False, mode=0o700)
+    if reserved_output:
+        if not output.is_dir() or (output / "run.json").exists():
+            raise RouteError("The worker requires a new reserved run directory")
+    else:
+        output.mkdir(parents=True, exist_ok=False, mode=0o700)
     source_env = dict(os.environ if source_env is None else source_env)
     result = {"schema_version": 1, "runtime_version": VERSION, "protocol": "karpathy", "mode": mode,
               "source": {"upstream_commit": UPSTREAM_COMMIT, "reference_commit": REFERENCE_COMMIT},
               "started_at": utc_now(), "question": question, "status": "running",
+              "collection_status": "running", "pipeline_status": "collecting", "phase": "preparing_context",
+              "configured_participants": [participant["id"] for participant in config["participants"]],
               "stage1": [], "stage2": [], "label_map": {}, "ranking": [], "disagreements": [],
               "stage2_skip_reason": None,
               "chairman": {"type": "codex-chat", "status": "pending", "code_verification": "pending"},
               "fallbacks": [], "counts": {"configured": len(config["participants"]), "answers": 0, "valid_reviews": 0}}
-    # Temp directories hold copied credentials and snapshots. They are never
-    # placed under the output directory or included in distributed artifacts.
-    with tempfile.TemporaryDirectory(prefix="council-") as temp_name:
-        temporary = Path(temp_name)
-        snapshot = temporary / "snapshot"
-        limits = config["limits"]
-        manifest = freeze_repository(repo, snapshot, include=include, max_file_bytes=limits["max_file_bytes"],
-                                     max_total_bytes=limits["max_snapshot_bytes"])
-        context = initial_context(repo=repo, diff_ref=diff_ref, materials=materials, manifest=manifest,
-                                  max_bytes=limits["max_context_bytes"])
-        result["context_sha256"] = digest(context)
-        result["snapshot"] = manifest
-        write_private(output / "initial-context.txt", context)
-        write_private(output / "chairman.md", CHAIRMAN_INSTRUCTIONS)
-        prompt = stage1_prompt(question, context, mode)
-        write_private(output / "stage1-prompt.txt", prompt)
-        result["stage1"] = run_stage(config["participants"], 1, prompt, temporary, snapshot, source_env, limits, manifest)
-        good = [r for r in result["stage1"] if r["status"] == "ok"]
-        result["counts"]["answers"] = len(good)
-        write_results(output, result)  # checkpoint before stage 2
-        if len(good) < 2:
-            result["status"] = "insufficient_quorum" if good else "failed"
-            result["stage2_skip_reason"] = "Stage 2 requires at least two independent answers."
-        else:
-            participants = {p["id"]: p for p in config["participants"]}
-            reviewers = [participants[r["participant_id"]] for r in good]
-            answers = [{"participant_id": r["participant_id"], "model": r["model"], "text": r["text"],
-                        "identity_aliases": participant.get("identity_aliases", [])}
-                       for r, participant in zip(good, reviewers)]
-            ballot, label_map = anonymous_ballot(answers)
-            prompt = review_prompt(question, context, ballot)
-            size = len(prompt.encode("utf-8"))
-            limit = limits["max_context_bytes"]
-            result["status"] = "partial"
-            if size > limit:
-                result["stage2_skip_reason"] = f"The Stage 2 prompt is {size} bytes. The limit is {limit} bytes."
-            else:
-                write_private(output / "stage2-prompt.txt", prompt)
-                result.update(anonymous_ballot=ballot, label_map=label_map)
-                labels = [entry["label"] for entry in ballot]
-                result["stage2"] = run_stage(reviewers, 2, prompt, temporary, snapshot, source_env, limits, manifest, labels)
-                valid = [r for r in result["stage2"] if r["status"] == "ok"]
-                result["counts"]["valid_reviews"] = len(valid)
-                result["ranking"] = aggregate_rankings(
-                    [{"participant_id": r["participant_id"], "ranking": r["review"]["ranking"]} for r in valid], label_map)
-                result["disagreements"] = [{"reviewer": r["participant_id"], **item} for r in valid
-                                           for item in r["review"]["disagreements"]]
-                if len(valid) == len(config["participants"]):
-                    result["status"] = "complete"
-        reviewed = {r["participant_id"] for r in result["stage2"]}
-        result["stage2_skipped"] = [p["id"] for p in config["participants"] if p["id"] not in reviewed]
-    result["finished_at"] = utc_now()
-    result["collection_status"] = result["status"]
-    result["chairman"]["status"] = "awaiting_codex" if good else "unavailable"
-    result["pipeline_status"] = "awaiting_chairman" if good else "failed"
     write_results(output, result)
-    return result
+
+    def checkpoint(stage: int, records: list[dict]) -> None:
+        result[f"stage{stage}"] = records
+        result["updated_at"] = utc_now()
+        _refresh_counts(result)
+        write_results(output, result)
+
+    def interrupted() -> bool:
+        return cancel_event is not None and cancel_event.is_set()
+
+    try:
+        # Copied credentials and snapshots stay outside the durable artifacts.
+        with tempfile.TemporaryDirectory(prefix="council-") as temp_name:
+            temporary = Path(temp_name)
+            snapshot = temporary / "snapshot"
+            limits = config["limits"]
+            manifest = freeze_repository(repo, snapshot, include=include, max_file_bytes=limits["max_file_bytes"],
+                                         max_total_bytes=limits["max_snapshot_bytes"])
+            context = initial_context(repo=repo, diff_ref=diff_ref, materials=materials, manifest=manifest,
+                                      max_bytes=limits["max_context_bytes"])
+            result["context_sha256"] = digest(context)
+            result["snapshot"] = manifest
+            write_private(output / "initial-context.txt", context)
+            write_private(output / "chairman.md", CHAIRMAN_INSTRUCTIONS)
+            prompt = stage1_prompt(question, context, mode)
+            write_private(output / "stage1-prompt.txt", prompt)
+            result["phase"] = "stage1"
+            write_results(output, result)
+            if interrupted():
+                return interrupt_result(output, result, "Collection was interrupted before provider calls.")
+            records = run_stage(config["participants"], 1, prompt, temporary, snapshot, source_env, limits, manifest,
+                                checkpoint=lambda rows: checkpoint(1, rows), cancel_event=cancel_event)
+            checkpoint(1, records)
+            if interrupted():
+                return interrupt_result(output, result, "Collection was interrupted during independent answers.")
+            good = [record for record in result["stage1"] if record["status"] == "ok"]
+            if len(good) < 2:
+                result["status"] = "insufficient_quorum" if good else "failed"
+                result["stage2_skip_reason"] = "Stage 2 requires at least two independent answers."
+            else:
+                participants = {participant["id"]: participant for participant in config["participants"]}
+                reviewers = [participants[record["participant_id"]] for record in good]
+                answers = [{"participant_id": record["participant_id"], "model": record["model"], "text": record["text"],
+                            "identity_aliases": participant.get("identity_aliases", [])}
+                           for record, participant in zip(good, reviewers)]
+                ballot, label_map = anonymous_ballot(answers)
+                prompt = review_prompt(question, context, ballot)
+                size = len(prompt.encode("utf-8"))
+                limit = limits["max_context_bytes"]
+                result["status"] = "partial"
+                if size > limit:
+                    result["stage2_skip_reason"] = f"The Stage 2 prompt is {size} bytes. The limit is {limit} bytes."
+                else:
+                    write_private(output / "stage2-prompt.txt", prompt)
+                    result.update(anonymous_ballot=ballot, label_map=label_map, phase="stage2")
+                    # Save the private map before any ballot can arrive.
+                    write_results(output, result)
+                    if interrupted():
+                        return interrupt_result(output, result, "Collection was interrupted before peer review.")
+                    labels = [entry["label"] for entry in ballot]
+                    records = run_stage(reviewers, 2, prompt, temporary, snapshot, source_env, limits, manifest, labels,
+                                        checkpoint=lambda rows: checkpoint(2, rows), cancel_event=cancel_event)
+                    checkpoint(2, records)
+                    if interrupted():
+                        return interrupt_result(output, result, "Collection was interrupted during peer review.")
+                    if result["counts"]["valid_reviews"] == len(config["participants"]):
+                        result["status"] = "complete"
+            reviewed = {record["participant_id"] for record in result["stage2"]}
+            result["stage2_skipped"] = [participant["id"] for participant in config["participants"]
+                                         if participant["id"] not in reviewed]
+        result["finished_at"] = utc_now()
+        result["collection_status"] = result["status"]
+        result["phase"] = "collected"
+        result["chairman"]["status"] = "awaiting_codex" if good else "unavailable"
+        result["pipeline_status"] = "awaiting_chairman" if good else "failed"
+        write_results(output, result)
+        return result
+    except BaseException as exc:
+        # Do not record exception values. They can contain provider credentials.
+        interrupt_result(output, result, f"Collection stopped before completion ({type(exc).__name__}).")
+        raise
 
 
 def finalize(output: Path, synthesis: Path, verification: Path) -> dict:

@@ -2,21 +2,23 @@
 
 ## Scope and requirements
 
-Use one `council` skill in the local Codex desktop app on macOS to review a diff
-or ask an architecture question. This distribution adds a small Python runner
-inside the upstream project; it does not require a web app, server, package
-manager for Python, or a separate paid chairman model.
+Use one `council` skill in the local Codex desktop app to review a diff or ask an
+architecture question. One native subagent launches the Python collection
+worker. The parent Codex keeps working and later verifies results in the same
+chat. This distribution needs no web app or separate paid chairman model.
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
+Background `start` also requires POSIX process sessions and advisory file locks.
 The audited contracts are OpenCode **2.4.4** and Google Gemini CLI **0.72.0**.
 Version mismatches are errors, not a reason to relax tool restrictions or
 automatically upgrade the user's tools. Use separate installations if necessary.
 The maintained Google model in this distribution is **`gemini-3.8-flash`**; see
 [the Google contract](gemini-contract.md) for its strict routing configuration.
 
-Local checks use fixtures on macOS. Production authentication, provider access,
-and skill discovery in Codex Desktop still need a live check. See
-[validation](validation.md) for the earlier contract probes.
+The original contract checks used fixtures on macOS. New background-worker
+checks use fixtures on Linux. Neither establishes Codex Desktop integration or
+live provider access. See [validation](validation.md) for the earlier probes and
+the validation limits below.
 
 ## Package setup
 
@@ -31,6 +33,14 @@ python3 scripts/council.py --help
 To make the skill available in Codex, install the checked `council` folder with
 your skill manager. Select `council` in the Codex skill list or enter `$council`
 in a local project chat. [OpenAI skill locations](https://learn.chatgpt.com/docs/build-skills).
+
+### Known Skillshare installation block
+
+Skillshare 0.37.0 reports `subprocess.Popen` in
+`scripts/council_runtime/common.py:171` at the checked base as `HIGH`, even with
+`shell=False`. This change does not resolve that scanner finding. Line numbers
+can change as the runtime evolves. Keep the scanner enabled. Do not suppress the
+finding, disguise subprocess calls, or bypass a rejected installation.
 
 Copy one of the examples from `configs/` to `~/.config/council/config.json`.
 Edit the copy before a run. For each participant, select the model and one
@@ -90,9 +100,21 @@ OAuth refreshes in the temporary home are not written back to the source file;
 if existing credentials cease working, reauthenticate separately. There is no
 browser/login or API-key fallback in the runner.
 
-The current `agy` CLI was researched, but this minimal distribution does not
-claim an audited per-run isolation/routing contract for it. Choosing `type: agy`
-is an explicit unsupported-route error; no automatic switch to `gemini` occurs.
+### Antigravity CLI
+
+The separate `antigravity` adapter targets Google's official `agy` executable.
+Use `configs/council.antigravity.example.json` to declare the model, version and
+personal Google authentication choice explicitly. It does not use Gemini CLI
+or change to API-key billing.
+
+Only the fingerprinted official Linux x64 Antigravity CLI 1.5.23 build can run
+isolated `--version` and `--help` probes. Other builds fail before execution.
+The real probes confirm headless output and session settings. They do not
+establish personal-account enforcement, snapshot-only reads or the behavior of
+an empty tool allowlist. The adapter therefore reports the route unavailable
+before sending a prompt or accessing credentials. It cannot yet collect live
+Antigravity answers or reviews. Use `auth: {"mode": "google_subscription"}` and
+an explicit model slug. See [the contract and remaining checks](antigravity-contract.md).
 
 ### Direct API participant
 
@@ -115,15 +137,26 @@ Examples of one-skill requests:
 
 > $council Review my working-tree diff against HEAD. Verify important findings
 > against callers, including findings raised by only one participant.
-
+>
 > $council Review this branch against its merge-base with main.
-
+>
 > $council Should the payment retry worker share the ledger transaction?
 > Use the attached requirements and this repository as context.
 
-Codex writes the common question/materials once, runs the script, reads the
-results, verifies findings and synthesizes in the same chat. The Python runner
-does not create a second Codex session. The default configuration path is
+For every `$council` invocation, the parent delegates its runner operation to
+exactly one native Codex subagent. For a new collection, that subagent prepares
+the common question/materials, checks routes and calls `start`. For an existing
+run, it reads saved status/results. External models remain CLI or API seats in
+the Python runner. They are not replaced by Codex subagents.
+
+The parent immediately continues useful work. It records the selected run path
+in the chat before delegation. The launcher sends a receipt as soon as the
+worker acknowledges startup. It can monitor status and notify the parent while
+active. The parent reads saved evidence when ready, verifies findings and writes
+the synthesis in this chat. Do not wait for the entire collection in the parent.
+If the host exposes no native delegation, report the limitation.
+
+The default configuration path is
 `~/.config/council/config.json`; use `COUNCIL_CONFIG` or an explicit request to
 select another path.
 
@@ -146,10 +179,10 @@ Live requests also need network access to the selected endpoints. Use
 there. If it cannot, choose a writable private directory outside the reviewed
 repository. Give each run a new directory.
 
-An explicit manual run after your own authorization setup:
+A delegated background launch after your authorization setup:
 
 ```bash
-python3 "$HOME/.agents/skills/council/scripts/council.py" run \
+python3 "$HOME/.agents/skills/council/scripts/council.py" start \
   --config "$HOME/.config/council/config.json" \
   --mode review --repo /absolute/path/to/repository --diff HEAD \
   --question-file /absolute/path/to/question.txt \
@@ -164,6 +197,95 @@ to copy an untracked file to the CLI snapshots. Use `--material file` to supply
 patches, requirements, or source excerpts to all participants. API seats only
 receive the supplied materials and the prepared context. Architecture mode
 accepts an optional repository and no diff.
+
+`start` returns `0` when the worker acknowledges startup. It returns `2` if
+startup is unconfirmed and `1` on validation or spawn failure. An unconfirmed
+launch may still be running. Do not repeat `start` automatically. Inspect the
+same run path. The output directory must be new, so a second launch cannot
+overwrite an earlier run.
+
+### Read status and collect results
+
+The launch receipt contains the run path and current state. Keep it with the
+chat. The worker stores lifecycle state in `job.json` and a launch record in
+`launch.json`. It uses `worker.lock` to identify an active owner. It checkpoints
+collection data in the existing `run.json` and report artifacts.
+`config.json` stores the selected routes and credential source references.
+Credential values stay in process memory or private temporary CLI state.
+
+`job_status` is `starting`, `running`, `finished`, `interrupted` or `failed`.
+Older foreground run directories report `untracked` and `worker_alive: null`.
+The receipt also reports `launch_acknowledged`, `run_id`, `run_dir`, phase,
+collection status, answer/review counts, exit code and artifact paths. A
+`finished` worker still needs the parent to perform chairman verification.
+
+```bash
+python3 "$HOME/.agents/skills/council/scripts/council.py" status \
+  --run-dir /absolute/path/to/run-directory
+python3 "$HOME/.agents/skills/council/scripts/council.py" results \
+  --run-dir /absolute/path/to/run-directory
+```
+
+These commands contact no providers. They return `0` when their saved data is
+readable. Inspect JSON lifecycle state, collection status and counts to assess
+progress. `results` prints the saved `run.json`. A process that disappeared is
+not a completed collection. Keep its saved answers and ballots, and report the
+interruption. Do not silently rerun a provider.
+
+If an active job has lost its worker lock, the reader marks an unfinished saved
+collection as `interrupted`. It preserves completed collections and existing
+answers and ballots. It never resumes model requests. Status reads can perform
+this local recovery; they are not provider calls.
+
+At natural work checkpoints, read status or act on a launcher completion notice.
+Before the parent ends its turn, confirm the receipt or explicitly report that
+launch is unconfirmed. If collection remains pending, return its path and state.
+On the next request, read that same run first. Do not create a new collection
+just because the launcher has ended or the previous parent turn is complete.
+
+When `pipeline_status` is `awaiting_chairman`, read the separate answers,
+reviews, failures and ranking evidence. Verify important claims against the
+selected repository and tests. Save `final.md` and `verification.json`, then
+call the existing `finalize` command. The current chat remains the chairman.
+If an interrupted run has saved answers, an explicitly requested synthesis can
+use them while keeping the interruption and missing evidence visible.
+
+For explicit manual foreground use, replace `start` with `run`. Its existing
+arguments, artifacts and collection exit codes remain supported.
+
+### Host lifetime and notification limits
+
+The collection worker runs independently of the launcher process. The launcher
+subagent can finish without owning the remaining model calls. This protects
+collection from an ordinary launcher exit on the tested POSIX host. It does not
+guarantee survival after Codex Desktop closes, its sandbox is destroyed, the
+machine restarts, or the operating system stops processes.
+
+`SIGTERM` and `SIGINT` request graceful cancellation and process-group cleanup.
+A hard kill such as `SIGKILL` or host teardown cannot guarantee cancellation of
+provider calls already in flight. It can also leave private temporary credential
+copies behind. Saved completed answers and ballots remain recoverable. Reading
+status never retries an interrupted request.
+
+Do not assume that a subagent continues after the parent's final answer. Do not
+promise that a completed worker will automatically wake an idle chat. A skill
+cannot establish either contract merely by instructing an agent to continue.
+Keep the durable run path and check status on the next request. Do not change
+host feature flags or permission settings to make a run work.
+
+OpenAI documents [native subagent orchestration](https://learn.chatgpt.com/docs/agent-configuration/subagents).
+Current upstream source sends completion messages without requesting a new
+turn in the [completion watcher](https://github.com/openai/codex/blob/ea5f6b303c720e47f390f2fefa28277904957fef/codex-rs/core/src/agent/control.rs).
+The separate `wake_on_agent_messages` feature can wake idle root sessions when
+enabled. Its [default is false](https://github.com/openai/codex/blob/454aa73d3a2778a849a2cbb19d82b49cb87d3768/codex-rs/features/src/lib.rs),
+and [wake admission](https://github.com/openai/codex/blob/454aa73d3a2778a849a2cbb19d82b49cb87d3768/codex-rs/core/src/session/turn_input.rs)
+also depends on interruption state and session mode. These source observations
+do not verify a particular Desktop build or its settings.
+
+The local probe found `codex-cli 0.172.0-alpha.2` on Linux, with
+`wake_on_agent_messages` reported as under development and disabled. Only CLI
+version, help and feature output were checked. No real Codex Desktop launch,
+post-final subagent lifetime, idle-chat wake, or client-close behavior was tested.
 
 ## Evidence, isolation and statuses
 

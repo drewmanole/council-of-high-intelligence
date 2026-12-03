@@ -65,6 +65,8 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
 
         check = "route_preparation"
         adapter = adapter_for(participant)
+        if getattr(adapter, "CONTRACT_STATUS", None):
+            checks["policy_contract"] = adapter.CONTRACT_STATUS
         # Prepare the same isolated route used for first opinions. This checks the
         # pinned CLI version and system policy before it reads local credentials.
         # Never start the model command or the HTTP worker returned by prepare().

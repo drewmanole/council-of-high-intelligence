@@ -46,7 +46,8 @@ class InstallTests(unittest.TestCase):
                 (PROJECT / "metadata.codex.yaml").read_bytes(),
             )
             for relative in ["LICENSE", "NOTICE.md", "scripts/council.py",
-                             "configs/council.local.example.json", "configs/council.api.example.json"]:
+                             "configs/council.local.example.json", "configs/council.api.example.json",
+                             "configs/council.antigravity.example.json"]:
                 self.assertEqual((skill / relative).read_bytes(), (PROJECT / relative).read_bytes(), relative)
             for source in sorted((PROJECT / "scripts" / "council_runtime").glob("*.py")):
                 self.assertEqual((skill / "scripts" / "council_runtime" / source.name).read_bytes(), source.read_bytes())
@@ -61,7 +62,7 @@ class InstallTests(unittest.TestCase):
             fake_bin = root / "fake-bin"
             fake_bin.mkdir()
             marker = root / "unexpected-provider-invocation"
-            for name in ["opencode", "gemini"]:
+            for name in ["opencode", "gemini", "agy"]:
                 fake = fake_bin / name
                 fake.write_text("#!/bin/sh\nprintf 'unexpected' > '" + str(marker) + "'\nexit 99\n")
                 fake.chmod(0o755)
@@ -70,12 +71,15 @@ class InstallTests(unittest.TestCase):
             help_output = self.run_checked([*command, "--help"], cwd=unrelated, env=env).stdout
             self.assertIn("validate-config", help_output)
             self.assertIn("finalize", help_output)
+            for name in ["start", "status", "results"]:
+                self.assertIn(name, help_output)
             run_help = self.run_checked([*command, "run", "--help"], cwd=unrelated, env=env).stdout
             self.assertIn("review", run_help)
             self.assertIn("architecture", run_help)
             self.assertIn("--diff", run_help)
             self.assertIn("--material", run_help)
-            for filename, count in [("council.local.example.json", 2), ("council.api.example.json", 3)]:
+            for filename, count in [("council.local.example.json", 2), ("council.api.example.json", 3),
+                                    ("council.antigravity.example.json", 2)]:
                 output = self.run_checked(
                     [*command, "validate-config", "--config", str(skill / "configs" / filename)],
                     cwd=unrelated, env=env,

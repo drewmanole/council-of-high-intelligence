@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "chairman": {"type": "codex-chat"},
+  "participants": [
+    {
+      "id": "seat-google-antigravity",
+      "type": "antigravity",
+      "command": ["agy"],
+      "version": "1.5.23",
+      "model": "gemini-4-hydrogen-medium",
+      "auth": {"mode": "google_subscription"},
+      "timeout_seconds": 240
+    },
+    {
+      "id": "seat-venice-kimi",
+      "type": "opencode",
+      "command": ["opencode"],
+      "version": "2.4.4",
+      "model": "venice/kimi-k3-1-pro",
+      "auth": {"mode": "opencode_auth_json", "path": "~/.local/share/opencode/auth.json"},
+      "timeout_seconds": 240
+    }
+  ]
+}

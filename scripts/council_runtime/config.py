@@ -11,11 +11,12 @@ from urllib.parse import urlsplit
 from .common import RouteError
 
 
-ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "openai-compatible": "api"}
+ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity", "openai-compatible": "api"}
 COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases"}
 EXTRA_FIELDS = {
     "opencode": {"command", "version"},
     "gemini": {"command", "version"},
+    "antigravity": {"command", "version"},
     "openai-compatible": {"base_url", "allow_http_loopback", "max_tokens"},
 }
 
@@ -86,7 +87,7 @@ def load_config(path: Path) -> dict:
             raise RouteError("Each participant must be an object")
         kind = participant.get("type")
         if not isinstance(kind, str) or kind not in ADAPTERS:
-            raise RouteError("Unsupported participant type; use opencode, gemini or openai-compatible")
+            raise RouteError("Unsupported participant type; use opencode, gemini, antigravity or openai-compatible")
         if set(participant) - COMMON_FIELDS - EXTRA_FIELDS[kind]:
             raise RouteError(f"Unknown participant fields for {kind}")
         pid = participant.get("id", "")

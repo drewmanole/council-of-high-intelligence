@@ -61,7 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Test subprocess cleanup and Git context
+      - name: Test subprocess cleanup, background jobs and Git context
         env:
           PYTHONPATH: tests
-        run: python3 -m unittest -v test_common test_context
+        run: python3 -m unittest -v test_common test_context test_jobs

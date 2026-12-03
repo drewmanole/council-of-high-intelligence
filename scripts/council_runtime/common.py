@@ -150,10 +150,11 @@ def _cleanup_process(proc: subprocess.Popen) -> str | None:
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
     timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
+    cancel_event=None,
 ) -> ProcessResult:
     capture = capture_process(
         argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
-        timeout=timeout, max_output_bytes=max_output_bytes,
+        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event,
     )
     return ProcessResult(
         capture.stdout.decode("utf-8", "replace"), capture.stderr.decode("utf-8", "replace"),
@@ -163,11 +164,13 @@ def run_process(
 
 def capture_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], input_bytes: bytes | None = None,
-    timeout: float, max_output_bytes: int,
+    timeout: float, max_output_bytes: int, cancel_event=None,
 ) -> CapturedProcess:
     """Collect binary output from both pipes. Limit time and total output."""
     started = time.monotonic()
     deadline = started + timeout
+    if cancel_event is not None and cancel_event.is_set():
+        return CapturedProcess(b"", b"", None, "interrupted", 0.0, None)
     proc = subprocess.Popen(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -188,6 +191,9 @@ def capture_process(
             elif proc.stdin is not None:
                 proc.stdin.close()
             while selector.get_map():
+                if cancel_event is not None and cancel_event.is_set():
+                    status = "interrupted"
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     status = "timeout"
@@ -216,13 +222,20 @@ def capture_process(
                 if status != "ok":
                     break
             if status == "ok":
-                try:
-                    proc.wait(timeout=max(0.001, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    status = "timeout"
-                else:
-                    if proc.returncode:
-                        status = "process_error"
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        status = "interrupted"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        status = "timeout"
+                        break
+                    try:
+                        proc.wait(timeout=min(0.1, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+                if status == "ok" and proc.returncode:
+                    status = "process_error"
     finally:
         try:
             cleanup_error = _cleanup_process(proc)

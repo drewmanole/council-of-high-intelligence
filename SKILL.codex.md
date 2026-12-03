@@ -3,7 +3,7 @@ name: council
 description: "Use when the user requests a model council for a code review or architecture question. Collect independent answers from configured CLI and API models, get anonymous peer rankings, and synthesize in the current Codex chat."
 ---
 
-# Council for Local Codex
+# Council for local Codex
 
 Use the bundled runner for real, explicitly selected models. The current Codex
 chat is the chairman. Understand requests and respond in the user's language
@@ -12,11 +12,39 @@ personas, simulated output, model aliases, a different provider, or another
 authentication/billing method. This Codex protocol supersedes the upstream
 persona, automatic routing and fallback instructions in other SKILL files.
 
+## Orchestration contract
+
+For every `$council` invocation, delegate its runner operation to exactly one
+native Codex subagent. Use that subagent to launch a new collection or inspect
+an existing run. The runner calls the configured external models. The subagent
+is not a participant or chairman. Do not create one subagent per model.
+
+Give the subagent the resolved skill path, configuration, task, materials and
+private run path. Delegate preparation and preflight too when needed. Immediately
+continue useful work in the parent chat. Do not wait for model answers or run the
+foreground collection in the parent. If native delegation is unavailable, report
+that limitation. Do not silently replace this workflow with a blocking run.
+If no independent work remains, report pending state after the launch check.
+
+Save the run path in the chat before delegation. Ask the subagent to send the
+launch receipt as soon as `start` acknowledges its independent worker. It may
+monitor saved status and send a completion notice while it remains active. Keep
+the receipt and run path available for later requests. Never make the subagent's
+lifetime the only owner of a collection.
+
+Read status at natural checkpoints or on a completion notice. Before ending the
+parent turn, confirm a launch receipt or report that launch is unconfirmed. Do
+not wait for the whole collection merely to end the turn. A pending collection
+is not a completed Council answer. Do not promise an automatic chat reply after
+the parent turn ends. On the next request, inspect the same saved run first.
+Do not repeat provider calls to recover status or results.
+
 ## 1. Resolve the task and routes
 
 Resolve `scripts/council.py` relative to this installed skill directory, normally
 `~/.agents/skills/council`. Read `docs/local-codex.md` for configuration details
-and `docs/opencode-contract.md` / `docs/gemini-contract.md` for exact CLI contracts.
+and `docs/opencode-contract.md`, `docs/gemini-contract.md` or
+`docs/antigravity-contract.md` for the selected CLI contract.
 
 Use an explicitly supplied configuration path, then `COUNCIL_CONFIG` if set,
 otherwise `~/.config/council/config.json`. Do not execute or inherit `.council.yaml`,
@@ -27,7 +55,7 @@ and an environment-variable credential. Keys must never appear in config or argv
 Use `identity_aliases` for additional names a participant can use to identify
 itself.
 
-Run `preflight` first. It checks the selected executable, version, local
+Have the launcher run `preflight` first. It checks the selected executable, version, local
 authentication source and tool policy without calling a provider. A ready seat
 can still fail during a live request. Report unavailable seats. Do not install CLIs,
 log in, upgrade versions, add a paid API route or rewrite configuration implicitly.
@@ -43,7 +71,7 @@ with `--include`. Pass a supplied patch and files needed by API seats with
 `--material`. Check which source and materials the user has selected to send
 to the configured providers.
 
-## 2. Prepare one context and run
+## 2. Prepare one context and launch
 
 Create a private run directory outside the reviewed repository. Use a new
 subdirectory under `~/.local/share/council/runs/` or another private path
@@ -57,11 +85,15 @@ access to temporary files and run results, and network access to the selected
 provider routes. If the session blocks an operation, report the blocked check
 or request for the affected seat.
 
-Example shell commands (substitute the actual resolved paths):
+The launcher uses `start`. This command returns after the worker acknowledges
+startup. The worker owns collection, checkpoints and completion. The existing
+`run` command remains available for explicit manual foreground use.
+
+Example launcher commands (substitute the actual resolved paths):
 
 ```bash
 python3 "$SKILL_DIR/scripts/council.py" preflight --config "$COUNCIL_CONFIG"
-python3 "$SKILL_DIR/scripts/council.py" run \
+python3 "$SKILL_DIR/scripts/council.py" start \
   --config "$COUNCIL_CONFIG" --mode review \
   --repo "$REPO_ROOT" --diff HEAD \
   --question-file "$RUN_PARENT/question.txt" \
@@ -72,6 +104,24 @@ python3 "$SKILL_DIR/scripts/council.py" run \
 For architecture use `--mode architecture`, omit `--diff`, and provide requirements
 with `--material`. `--repo` is optional for architecture. Omit nonexistent optional
 material arguments. The output directory must be new; never overwrite a prior run.
+
+Inspect a saved run without contacting providers:
+
+```bash
+python3 "$SKILL_DIR/scripts/council.py" status --run-dir "$RUN_PARENT/results"
+python3 "$SKILL_DIR/scripts/council.py" results --run-dir "$RUN_PARENT/results"
+```
+
+Use saved state to distinguish running, completed and interrupted work. Preserve
+independent answers and partial reviews after failures. An unavailable worker is
+not proof of completion. Do not restart it or switch routes without a new request.
+See the [local guide](docs/local-codex.md) for host limits and status semantics.
+
+`start` returns `0` after acknowledgement, `2` when startup is unconfirmed, and
+`1` for a validation or spawn error. A `2` can still have a live worker. Inspect
+the same path; do not launch a duplicate. `status` and `results` return `0` when
+their saved data is readable. Inspect the JSON state, not that exit code, to
+decide whether collection succeeded.
 
 The runner performs these stages:
 
@@ -91,15 +141,21 @@ Anti-conformity directive: evaluate evidence, not repeated assertions. Preserve
 plausible minority findings. The runner records exact ranks and disagreements;
 do not turn preference rankings into correctness votes.
 
-The `run` command returns `0` for a complete collection, `2` for a partial
+The foreground `run` command returns `0` for a complete collection, `2` for a partial
 collection or insufficient quorum, `3` if all participants fail, and `1` for a
 configuration or input error. For `2`, use the saved results and identify the
 missing evidence. For `3`, report the failures. Start a new run only if the user
 requests it.
 
+The Antigravity adapter currently reports an unavailable seat. Its checked
+build does not yet establish the required isolation and personal-account
+contract. Keep that failure visible. Do not substitute Gemini or API billing.
+
 ## 3. Inspect evidence and synthesize as chairman
 
-Read `results/run.json`, `report.md`, `initial-context.txt` and `chairman.md`.
+When collection has finished, read `results/run.json`, `report.md`,
+`initial-context.txt` and `chairman.md`. The parent Codex performs this stage in
+the current chat. A launcher notice does not replace inspection of saved evidence.
 Inspect every independent answer and peer review, not only the highest-ranked
 answer. Session metadata includes per-stage route, stdout, stderr, timeout or
 failure status, input hash, label mapping, valid ballot count and ranking spread.

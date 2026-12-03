@@ -13,11 +13,24 @@ rankings; the current Codex chat verifies code findings and writes the synthesis
 Failures remain visible and are excluded from rankings. There is no simulation,
 automatic provider/model switch or authentication/billing fallback.
 
+Each `$council` invocation delegates launch to one Codex subagent. The parent
+keeps working. The `start` command launches an independent collection worker.
+Use `status` and `results` to inspect saved work across requests. Completed
+answers and ballots are checkpointed as they arrive. Host shutdown and automatic
+chat wake-up still depend on the host; see the [local guide](docs/local-codex.md).
+
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke
 `$council` in your local Codex project. Python 3.11+ is required; the runner has no
 third-party Python dependencies. Audited CLI contracts are OpenCode 2.4.4 and
 Gemini CLI 0.72.0; unsupported versions fail closed.
+
+The separate [Antigravity adapter](docs/antigravity-contract.md) checks the
+official `agy 1.5.23` contract. Its required tool and subscription restrictions
+remain unverified, so it reports an unavailable route before any model request.
+It never substitutes Gemini CLI or an API route.
+See [validation results](docs/durable-council-validation.md) for test coverage
+and the remaining installation and host limitations.
 
 The material below documents the preserved upstream persona workflows for other
 hosts. Its automatic routing, simulation and legacy mode flags do **not** apply

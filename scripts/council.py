@@ -10,6 +10,7 @@ from pathlib import Path
 from council_runtime.common import RouteError
 from council_runtime.config import load_config
 from council_runtime.preflight import preflight
+from council_runtime.jobs import collection_exit_code, read_results, read_status, run_worker, start_job
 from council_runtime.runner import finalize, run_council
 
 
@@ -19,15 +20,24 @@ def main() -> int:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="collect parallel answers/reviews and hand stage 3 to Codex")
-    run.add_argument("--config", type=Path, required=True)
-    run.add_argument("--mode", choices=("review", "architecture"), required=True)
-    run.add_argument("--question-file", type=Path, required=True)
-    run.add_argument("--repo", type=Path)
-    run.add_argument("--diff", metavar="BASE", help="review tracked working-tree differences from this commit")
-    run.add_argument("--material", type=Path, action="append", default=[], help="UTF-8 context file; repeatable")
-    run.add_argument("--include", action="append", default=[], help="add an untracked file to CLI snapshots; repeatable")
-    run.add_argument("--output", type=Path, required=True, help="new private run directory; must not already exist")
+    for name, help_text in (("run", "collect answers and reviews in this process"),
+                            ("start", "start a detached collection worker and return its receipt")):
+        run = commands.add_parser(name, help=help_text)
+        run.add_argument("--config", type=Path, required=True)
+        run.add_argument("--mode", choices=("review", "architecture"), required=True)
+        run.add_argument("--question-file", type=Path, required=True)
+        run.add_argument("--repo", type=Path)
+        run.add_argument("--diff", metavar="BASE", help="review tracked working-tree differences from this commit")
+        run.add_argument("--material", type=Path, action="append", default=[], help="UTF-8 context file; repeatable")
+        run.add_argument("--include", action="append", default=[], help="add an untracked file to CLI snapshots; repeatable")
+        run.add_argument("--output", type=Path, required=True, help="new private run directory; must not already exist")
+    for name in ("status", "results"):
+        saved = commands.add_parser(name, help=f"read saved {name} without provider calls")
+        saved.add_argument("--run-dir", type=Path, required=True)
+    worker = commands.add_parser("_worker", help="internal detached worker; use start")
+    worker.add_argument("--run-dir", type=Path, required=True)
+    worker.add_argument("--lock-fd", type=int, required=True)
+    worker.add_argument("--launch-sha256", required=True)
     validate = commands.add_parser("validate-config", help="check schema and audited contract, without invoking providers")
     validate.add_argument("--config", type=Path, required=True)
     check = commands.add_parser("preflight", help="check local participant readiness without provider calls")
@@ -38,6 +48,12 @@ def main() -> int:
     finish.add_argument("--verification-file", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "_worker":
+            return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
+        if args.command in ("status", "results"):
+            reader = read_status if args.command == "status" else read_results
+            print(json.dumps(reader(args.run_dir.resolve())))
+            return 0
         if args.command == "validate-config":
             config = load_config(args.config)
             print(json.dumps({"status": "valid", "participants": len(config["participants"]), "provider_calls": 0}))
@@ -50,16 +66,20 @@ def main() -> int:
             result = finalize(args.run_dir.resolve(), args.synthesis_file.resolve(), args.verification_file.resolve())
         else:
             config = load_config(args.config)
-            result = run_council(
+            collect = start_job if args.command == "start" else run_council
+            result = collect(
                 config, question=args.question_file.read_text(encoding="utf-8"), mode=args.mode,
                 repo=args.repo.resolve() if args.repo else None, materials=[p.resolve() for p in args.material],
                 diff_ref=args.diff, include=args.include, output=args.output.resolve(),
             )
+        if args.command == "start":
+            print(json.dumps(result))
+            return result["start_exit_code"]
         print(json.dumps({"status": result["status"], "pipeline_status": result["pipeline_status"],
                           "chairman": result["chairman"]["status"], "counts": result["counts"]}))
         if args.command == "finalize":
             return 0
-        return 0 if result["status"] == "complete" else (3 if result["status"] == "failed" else 2)
+        return collection_exit_code(result)
     except (RouteError, OSError, ValueError, TypeError) as exc:
         print(f"Council error: {exc}", file=sys.stderr)
         return 1
