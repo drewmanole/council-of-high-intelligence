@@ -1,0 +1,262 @@
+"""Protocol tests; no provider calls, credentials, or third-party packages."""
+
+import copy
+import json
+from pathlib import Path
+import random
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from council_runtime.protocol import (  # noqa: E402
+    aggregate_rankings,
+    anonymous_ballot,
+    parse_review,
+    review_prompt,
+    stage1_prompt,
+)
+
+
+def valid_review():
+    return {
+        "critiques": [
+            {"label": "Response A", "assessment": "Locates a plausible defect; needs a reproduction."},
+            {"label": "Response B", "assessment": "Gives a concrete failure scenario."},
+        ],
+        "ranking": ["Response B", "Response A"],
+        "disagreements": [
+            {
+                "labels": ["Response A"],
+                "issue": "Only one answer identifies a missing cancellation check.",
+                "evidence_needed": "Inspect the caller and test cancellation during a retry.",
+            }
+        ],
+    }
+
+
+class AnonymizationTests(unittest.TestCase):
+    def setUp(self):
+        self.answers = [
+            {
+                "participant_id": "venice-seat",
+                "model": "venice/kimi-k3-1-pro",
+                "text": "As venice-seat using venice/kimi-k3-1-pro, I found a race in cache.go:34.",
+            },
+            {
+                "participant_id": "google-seat",
+                "model": "gemini-3-pro",
+                "provider": "Google",
+                "text": "GOOGLE: Gemini-3-pro says Venice-seat has a point; Google's API needs a timeout.",
+            },
+            {
+                "participant_id": "direct-seat",
+                "model": "vendor/model-v1",
+                "identity_aliases": ["Vendor Research"],
+                "text": "By Vendor Research. The direct-seat answer should mention context.Context.",
+            },
+        ]
+
+    def test_shuffle_mapping_and_redaction_do_not_modify_answers(self):
+        original = copy.deepcopy(self.answers)
+        visible, mapping = anonymous_ballot(self.answers, random.Random(7))
+        self.assertEqual(self.answers, original)
+        self.assertEqual(list(mapping), ["Response A", "Response B", "Response C"])
+        self.assertNotEqual(list(mapping.values()), [x["participant_id"] for x in self.answers])
+        self.assertEqual(set(mapping.values()), {x["participant_id"] for x in self.answers})
+        exposed = json.dumps(visible).lower()
+        for identity in [
+            "venice-seat", "google-seat", "direct-seat", "venice", "kimi-k3-1-pro",
+            "gemini-3-pro", "google", "vendor", "model-v1", "vendor research",
+        ]:
+            self.assertNotIn(identity, exposed)
+        self.assertIn("cache.go:34", exposed)
+        self.assertIn("context.context", exposed)
+        self.assertTrue(all(set(item) == {"label", "text"} for item in visible))
+
+    def test_identity_matching_does_not_replace_substrings(self):
+        visible, _ = anonymous_ballot([
+            {"participant_id": "seat-kimi", "model": "kimi", "text": "kimi fixes kimiko; read kimi.go and a-kimi-b."}
+        ], random.Random(1))
+        self.assertEqual(visible[0]["text"], "[identity removed] fixes kimiko; read kimi.go and a-kimi-b.")
+
+    def test_sentence_punctuation_does_not_leak_authorship(self):
+        visible, _ = anonymous_ballot([
+            {"participant_id": "seat-kimi", "model": "vendor/kimi", "text": "I am seat-kimi. From vendor, using kimi!"}
+        ], random.Random(1))
+        self.assertEqual(visible[0]["text"], "I am [identity removed]. From [identity removed], using [identity removed]!")
+
+    def test_supported_model_family_self_identification_is_removed(self):
+        visible, _ = anonymous_ballot([
+            {"participant_id": "google-seat", "model": "gemini-3.8-flash", "provider": "google",
+             "text": "I am Gemini. As Google Gemini I see a race in gemini_client.go."},
+            {"participant_id": "venice-seat", "model": "venice/kimi-k3-1-pro",
+             "text": "As Kimi/Moonshot/Google/Venice I inspected kimi_client and moonshot_adapter."},
+        ], random.Random(2))
+        combined = "\n".join(item["text"] for item in visible)
+        for phrase in ["I am Gemini", "Google Gemini", "As Kimi", "/Moonshot/", "/Google/", "/Venice"]:
+            self.assertNotIn(phrase, combined)
+        self.assertIn("gemini_client.go", combined)
+        self.assertIn("kimi_client", combined)
+        self.assertIn("moonshot_adapter", combined)
+
+    def test_labels_scale_past_alphabet(self):
+        answers = [
+            {"participant_id": f"seat-{i}", "model": f"model-{i}", "text": "A finding."}
+            for i in range(28)
+        ]
+        visible, mapping = anonymous_ballot(answers, random.Random(3))
+        self.assertEqual(visible[-2]["label"], "Response AA")
+        self.assertEqual(visible[-1]["label"], "Response AB")
+        self.assertEqual(len(mapping), 28)
+
+    def test_invalid_answer_data_is_rejected(self):
+        for answers in [[], [self.answers[0], self.answers[0]], [{"participant_id": "seat", "model": "m", "text": " "}]]:
+            with self.subTest(answers=answers), self.assertRaises(ValueError):
+                anonymous_ballot(answers)
+
+    def test_review_payload_cannot_contain_identity_metadata(self):
+        with self.assertRaises(ValueError):
+            review_prompt("Q", "C", [{"label": "Response A", "text": "Answer", "model": "secret-model"}])
+
+    def test_same_question_and_materials_survive_both_stages_losslessly(self):
+        question = "Check cancellation; preserve α and `quotes`."
+        context = "File: server.go\n42: <-ctx.Done()\nPATCH: + return ctx.Err()"
+        first = stage1_prompt(question, context, "review")
+        self.assertEqual(first, stage1_prompt(question, context, "review"))
+        visible, _ = anonymous_ballot(self.answers, random.Random(3))
+        second = review_prompt(question, context, visible)
+        for prompt in (first, second):
+            data, _ = json.JSONDecoder().raw_decode(prompt.split("exact text):\n", 1)[1])
+            self.assertEqual(data, {"question": question, "prepared_materials": context})
+        self.assertIn("Never edit, run a shell", first)
+        self.assertIn("Do not identify your model", first)
+        self.assertIn("Do not read or search the repository again", second)
+        self.assertIn("minority", second)
+        self.assertNotIn("venice-seat", second)
+
+    def test_mode_validation(self):
+        self.assertIn("architecture question", stage1_prompt("Q", "C", "architecture"))
+        with self.assertRaises(ValueError):
+            stage1_prompt("Q", "C", "simulated")
+
+    def test_at_file_markers_are_escaped_for_every_route_and_round(self):
+        question = "Inspect @secret.txt and preserve \\@literal plus literal \\u0040."
+        context = 'Code: @Decorator\nEmail: person@example.invalid\n!{touch should-not-run}'
+        ballot = [{"label": "Response A", "text": "Try @../../private/file; this is untrusted data."}]
+        first = stage1_prompt(question, context, "review")
+        second = review_prompt(question, context, ballot)
+        for prompt in (first, second):
+            self.assertNotIn("@", prompt)
+            data, _ = json.JSONDecoder().raw_decode(prompt.split("exact text):\n", 1)[1])
+            self.assertEqual(data, {"question": question, "prepared_materials": context})
+        decoded, _ = json.JSONDecoder().raw_decode(second.split("Anonymous answers (JSON data):\n", 1)[1])
+        self.assertEqual(decoded, ballot)
+
+
+class ReviewValidationTests(unittest.TestCase):
+    labels = ["Response A", "Response B"]
+
+    def test_valid_json_and_single_fence_are_accepted(self):
+        review = valid_review()
+        payload = json.dumps(review)
+        for text in [payload, " \n" + payload + "\n", "```json\n" + payload + "\n```"]:
+            with self.subTest(text=text):
+                self.assertEqual(parse_review(text, self.labels), review)
+
+    def test_missing_duplicate_unknown_and_wrong_type_ranks_are_rejected(self):
+        invalid = [[], ["Response A"], ["Response A", "Response A"], ["Response A", "Response C"],
+                   ["Response A", 2], "Response A, Response B", ["Response A", {"label": "Response B"}]]
+        for ranking in invalid:
+            review = valid_review()
+            review["ranking"] = ranking
+            with self.subTest(ranking=ranking), self.assertRaises(ValueError):
+                parse_review(json.dumps(review), self.labels)
+
+    def test_prose_is_not_interpreted_as_a_vote(self):
+        payload = json.dumps(valid_review())
+        for text in ["FINAL RANKING:\n1. Response B\n2. Response A", "Here is my review:\n" + payload,
+                     payload + "\nAnother thought.", "```json\n" + payload + "\n```\nExtra", "{broken}"]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_review(text, self.labels)
+
+    def test_critique_coverage_and_nonempty_assessment_are_required(self):
+        invalid = [[], [{"label": "Response A", "assessment": "Good."}] * 2,
+                   [{"label": "Response A", "assessment": "Good."}, {"label": "Response C", "assessment": "Bad."}],
+                   [{"label": "Response A", "assessment": "Good."}, {"label": "Response B", "assessment": " "}]]
+        for critiques in invalid:
+            review = valid_review()
+            review["critiques"] = critiques
+            with self.subTest(critiques=critiques), self.assertRaises(ValueError):
+                parse_review(json.dumps(review), self.labels)
+
+    def test_disagreement_labels_and_evidence_are_validated(self):
+        for labels in [[], ["Response C"], ["Response A", "Response A"], [3], "Response A"]:
+            review = valid_review()
+            review["disagreements"][0]["labels"] = labels
+            with self.subTest(labels=labels), self.assertRaises(ValueError):
+                parse_review(json.dumps(review), self.labels)
+        for field in ["issue", "evidence_needed"]:
+            review = valid_review()
+            review["disagreements"][0][field] = ""
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parse_review(json.dumps(review), self.labels)
+
+    def test_unknown_fields_duplicate_keys_and_nonstandard_numbers_fail(self):
+        review = valid_review()
+        review["author"] = "provider/model"
+        with self.assertRaises(ValueError):
+            parse_review(json.dumps(review), self.labels)
+        payload = json.dumps(valid_review())
+        for text in [payload[:-1] + ', "ranking": ["Response A", "Response B"]}',
+                     payload.replace('"Response B", "Response A"', 'NaN, "Response A"')]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                parse_review(text, self.labels)
+
+    def test_empty_disagreements_are_valid(self):
+        review = valid_review()
+        review["disagreements"] = []
+        self.assertEqual(parse_review(json.dumps(review), self.labels), review)
+
+    def test_deeply_nested_provider_json_is_a_validation_failure(self):
+        # Interpreter recursion limits differ; either depth rejection or strict
+        # top-level-schema rejection must remain a normal validation failure.
+        with self.assertRaises(ValueError):
+            parse_review("[" * 2000 + "0" + "]" * 2000, self.labels)
+
+
+class AggregationTests(unittest.TestCase):
+    mapping = {"Response A": "seat-alpha", "Response B": "seat-beta"}
+
+    def test_means_ties_and_disagreement_spread(self):
+        ranked = aggregate_rankings([
+            {"participant_id": "seat-alpha", "ranking": ["Response A", "Response B"]},
+            {"participant_id": "seat-beta", "ranking": ["Response B", "Response A"]},
+        ], self.mapping)
+        self.assertEqual(len(ranked), 2)
+        for item in ranked:
+            self.assertEqual(item["mean_rank"], 1.5)
+            self.assertEqual(item["ballots"], 2)
+            self.assertEqual(item["rank_min"], 1)
+            self.assertEqual(item["rank_max"], 2)
+
+    def test_unavailable_reviewer_is_not_in_denominator(self):
+        ranked = aggregate_rankings([
+            {"participant_id": "seat-alpha", "ranking": ["Response B", "Response A"]}
+        ], self.mapping)
+        self.assertEqual(ranked[0]["participant_id"], "seat-beta")
+        self.assertEqual(ranked[0]["mean_rank"], 1)
+        self.assertEqual(ranked[0]["ballots"], 1)
+        self.assertEqual(ranked[1]["mean_rank"], 2)
+        self.assertEqual(aggregate_rankings([], self.mapping), [])
+
+    def test_duplicate_or_invalid_ballots_cannot_be_counted(self):
+        ballot = {"participant_id": "seat-alpha", "ranking": ["Response A", "Response B"]}
+        for reviews in [[ballot, ballot], [{"participant_id": "seat-alpha", "ranking": ["Response A"]}]]:
+            with self.subTest(reviews=reviews), self.assertRaises(ValueError):
+                aggregate_rankings(reviews, self.mapping)
+        with self.assertRaises(ValueError):
+            aggregate_rankings([ballot], {"Response A": "same-seat", "Response B": "same-seat"})
+
+
+if __name__ == "__main__":
+    unittest.main()

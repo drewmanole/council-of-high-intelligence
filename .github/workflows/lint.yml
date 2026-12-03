@@ -52,3 +52,6 @@ jobs:
 
       - name: Council simulation checklist (drift guard)
         run: ./scripts/council-simulation-checklist.sh
+
+      - name: Local Codex runtime tests (offline)
+        run: python3 -m unittest discover -s tests -v

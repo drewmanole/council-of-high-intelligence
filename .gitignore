@@ -58,3 +58,8 @@ temp/
 scratch/
 output/
 reports/
+
+# Local executable council configuration and private run transcripts
+configs/council.local.json
+.council-runs/
+council-runs/

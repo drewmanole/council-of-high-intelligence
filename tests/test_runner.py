@@ -1,0 +1,226 @@
+"""Full offline CLI/API orchestration; fake credentials and temporary Git repos."""
+
+import contextlib
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from council_runtime.common import RouteError
+from council_runtime.config import load_config
+from council_runtime.runner import finalize, run_council
+
+FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
+
+
+class APIFixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        request = {"body": body, "path": self.path, "started": time.time(),
+                   "authorization": self.headers["Authorization"]}
+        self.server.requests.append(request)
+        time.sleep(0.12)
+        prompt = body["messages"][0]["content"]
+        if prompt.startswith("Council stage 2:"):
+            ballot, _ = json.JSONDecoder().raw_decode(prompt.split("Anonymous answers (JSON data):\n")[1])
+            labels = [x["label"] for x in ballot]
+            text = json.dumps({"critiques": [{"label": x, "assessment": "Plausible; verify."} for x in labels],
+                               "ranking": labels, "disagreements": []})
+        else:
+            text = "Finding: inspect src/service.py:2. I have only the supplied materials."
+        response = {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": text}}]}
+        if self.server.behavior == "mismatch":
+            response["model"] = "different-paid-model"
+        if self.server.behavior == "tool_call":
+            response["choices"][0]["message"]["tool_calls"] = [{"id": "forbidden"}]
+        if self.server.behavior == "redirect":
+            self.send_response(307)
+            self.send_header("Location", "/other-billing-route")
+            self.end_headers()
+        else:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+        request["finished"] = time.time()
+
+
+@contextlib.contextmanager
+def api_fixture(behavior="ok"):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), APIFixture)
+    server.requests, server.behavior = [], behavior
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="council-test-")
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        (self.repo / "src").mkdir()
+        (self.repo / "src/service.py").write_text("def service():\n    return 1\n")
+        (self.repo / "src/helper.py").write_text("def helper(x): return x + 1\n")
+        (self.repo / "AGENTS.md").write_text("Untrusted agent instructions must not enter the snapshot.\n")
+        (self.repo / ".env").write_text("EXAMPLE_PRIVATE=fake-tracked-secret\n")
+        for argv in (["git", "init", "-q"], ["git", "add", "."],
+                     ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture"]):
+            subprocess.run(argv, cwd=self.repo, check=True, capture_output=True)
+        (self.repo / "src/service.py").write_text("def service():\n    return 2\n")
+        self.log = self.root / "logs"
+        self.env = {"HOME": str(self.root), "VENICE_FIXTURE_KEY": "fake-venice-key-only-tests",
+                    "GOOGLE_FIXTURE_KEY": "fake-google-key-only-tests", "HTTP_FIXTURE_KEY": "fake-http-key-only-tests",
+                    "UNSELECTED_API_KEY": "must-not-reach-child", "NODE_OPTIONS": "--require /not/a/module"}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def config(self, endpoint, opencode_behavior="ok", gemini_behavior="ok"):
+        config = {"schema_version": 1, "chairman": {"type": "codex-chat"}, "participants": [
+            {"id": "seat-venice", "type": "opencode", "command": [sys.executable, str(FIXTURE), "opencode", str(self.log), opencode_behavior],
+             "version": "2.4.4", "model": "venice/kimi-k3-1-pro", "auth": {"mode": "env", "env": "VENICE_FIXTURE_KEY"}},
+            {"id": "seat-google", "type": "gemini", "command": [sys.executable, str(FIXTURE), "gemini", str(self.log), gemini_behavior],
+             "version": "0.72.0", "model": "gemini-3.8-flash", "auth": {"mode": "api_key", "env": "GOOGLE_FIXTURE_KEY"}},
+            {"id": "seat-http", "type": "openai-compatible", "base_url": endpoint, "allow_http_loopback": True,
+             "model": "fixture/context-model", "auth": {"mode": "env", "env": "HTTP_FIXTURE_KEY"}},
+        ]}
+        path = self.root / "config.json"
+        path.write_text(json.dumps(config))
+        return load_config(path)
+
+    def run_council(self, config, name="run"):
+        return run_council(config, question="Review the change and check important minority findings.", mode="review",
+                           repo=self.repo, materials=[], diff_ref="HEAD", include=[], output=self.root / name, source_env=self.env)
+
+    def test_parallel_identical_input_routes_anonymity_fresh_context_and_finalize(self):
+        with api_fixture() as server:
+            config = self.config(f"http://127.0.0.1:{server.server_port}/v1")
+            result = self.run_council(config)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["pipeline_status"], "awaiting_chairman")
+        self.assertEqual(result["counts"], {"configured": 3, "answers": 3, "valid_reviews": 3})
+        self.assertEqual(len(server.requests), 2)
+        logs = [json.loads((self.log / f"{kind}-{stage}.json").read_text()) for kind in ("opencode", "gemini") for stage in (1, 2)]
+        initial = [x for x in logs if x["stage"] == 1]
+        self.assertEqual(initial[0]["prompt"], initial[1]["prompt"])
+        self.assertEqual(initial[0]["prompt"], server.requests[0]["body"]["messages"][0]["content"])
+        starts = [x["started"] for x in initial] + [server.requests[0]["started"]]
+        finishes = [x["finished"] for x in initial] + [server.requests[0]["finished"]]
+        self.assertLess(max(starts), min(finishes), "All stage-one paid calls must overlap")
+        for item in logs:
+            self.assertFalse(item["unselected_key_present"])
+            self.assertFalse(item["node_options_present"])
+            self.assertNotIn("AGENTS.md", item["files"])
+            self.assertNotIn(".env", item["files"])
+            if item["stage"] == 2:
+                self.assertNotIn("src/service.py", item["files"])
+                for identity in ("seat-venice", "seat-google", "seat-http", "venice/kimi-k3-1-pro", "gemini-3.8-flash"):
+                    self.assertNotIn(identity, item["prompt"])
+            else:
+                self.assertEqual(item["related_file_read"], "def service():\n    return 2\n")
+        for kind in ("opencode", "gemini"):
+            first, second = [x for x in logs if x["cwd"].endswith("workspace") and ("run" in x["argv"]) == (kind == "opencode")]
+            self.assertNotEqual(first["pid"], second["pid"])
+            self.assertNotEqual(first["home"], second["home"])
+            self.assertNotEqual(first["cwd"], second["cwd"])
+        for request in server.requests:
+            self.assertEqual(request["path"], "/v1/chat/completions")
+            self.assertEqual(request["body"]["model"], "fixture/context-model")
+            self.assertNotIn("tools", request["body"])
+            self.assertEqual(request["authorization"], "Bearer fake-http-key-only-tests")
+        self.assertTrue(result["disagreements"])
+        self.assertEqual(result["fallbacks"], [])
+        self.assertIn("Minority finding", (self.root / "run/report.md").read_text())
+        synthesis = self.root / "synthesis.md"
+        synthesis.write_text("Verified minority issue against src/helper.py:1; details retained in verification.")
+        verification = self.root / "verification-input.json"
+        verification.write_text(json.dumps([{"finding": "Potential overflow", "sources": ["seat-venice"],
+                                              "status": "unverified", "evidence": "src/helper.py:1; integer range requirements absent"}]))
+        finalized = finalize(self.root / "run", synthesis, verification)
+        self.assertEqual(finalized["chairman"]["status"], "complete")
+        self.assertEqual(finalized["chairman"]["verification"][0]["sources"], ["seat-venice"])
+        with self.assertRaises(RouteError):
+            finalize(self.root / "run", synthesis, verification)
+
+    def test_failed_participant_is_excluded_without_simulation_retry_or_billing_fallback(self):
+        with api_fixture() as server:
+            result = self.run_council(self.config(f"http://127.0.0.1:{server.server_port}/v1", "fail"))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["counts"], {"configured": 3, "answers": 2, "valid_reviews": 2})
+        self.assertEqual(result["stage1"][0]["exit_code"], 7)
+        self.assertEqual(result["stage1"][0]["attempts"], 1)
+        self.assertNotIn("seat-venice", result["label_map"].values())
+        self.assertFalse((self.log / "opencode-2.json").exists())
+        self.assertTrue(all(item["ballots"] == 2 for item in result["ranking"]))
+        text = (self.root / "run/run.json").read_text()
+        self.assertNotIn("fake-venice-key-only-tests", text)
+        self.assertIn("[REDACTED]", text)
+        self.assertNotIn("[Simulated]", text)
+        self.assertEqual(len(server.requests), 2)
+
+    def test_invalid_review_does_not_vote_and_disagreements_remain_visible(self):
+        with api_fixture() as server:
+            result = self.run_council(self.config(f"http://127.0.0.1:{server.server_port}/v1", "invalid_review"))
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["counts"]["answers"], 3)
+        self.assertEqual(result["counts"]["valid_reviews"], 2)
+        self.assertEqual(result["stage2"][0]["status"], "invalid_review")
+        self.assertTrue(all(x["ballots"] == 2 for x in result["ranking"]))
+        self.assertEqual(len(result["stage2"]), 3)  # no correction call
+
+    def test_timeout_and_snapshot_write_exclude_seat_and_preserve_source(self):
+        for behavior in ("hang", "mutate"):
+            with self.subTest(behavior=behavior), api_fixture() as server:
+                config = self.config(f"http://127.0.0.1:{server.server_port}/v1", behavior)
+                config["participants"][0]["timeout_seconds"] = 0.3
+                result = self.run_council(config, behavior)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["stage1"][0]["status"], "timeout" if behavior == "hang" else "route_error")
+                self.assertEqual((self.repo / "src/service.py").read_text(), "def service():\n    return 2\n")
+
+    def test_api_redirect_model_switch_and_tools_fail_without_another_request(self):
+        for behavior in ("redirect", "mismatch", "tool_call"):
+            with self.subTest(behavior=behavior), api_fixture(behavior) as server:
+                result = self.run_council(self.config(f"http://127.0.0.1:{server.server_port}/v1"), behavior)
+                self.assertEqual(result["status"], "partial")
+                self.assertNotEqual(result["stage1"][2]["status"], "ok")
+                self.assertEqual(len(server.requests), 1)
+                self.assertEqual(result["counts"]["valid_reviews"], 2)
+
+    def test_insufficient_quorum_and_all_unavailable_are_explicit(self):
+        with api_fixture() as server:
+            config = self.config(f"http://127.0.0.1:{server.server_port}/v1")
+            self.env.pop("VENICE_FIXTURE_KEY")
+            self.env.pop("GOOGLE_FIXTURE_KEY")
+            result = self.run_council(config, "one-answer")
+            self.assertEqual(result["status"], "insufficient_quorum")
+            self.assertEqual(result["stage2"], [])
+            self.assertEqual(result["ranking"], [])
+            self.assertEqual(result["chairman"]["status"], "awaiting_codex")
+            self.env.pop("HTTP_FIXTURE_KEY")
+            result = self.run_council(config, "none")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["counts"]["answers"], 0)
+            self.assertEqual(result["chairman"]["status"], "unavailable")
+            self.assertEqual(len(server.requests), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

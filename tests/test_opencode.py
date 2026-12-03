@@ -1,0 +1,156 @@
+"""OpenCode adapter contract tests. No live model requests or credentials."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from council_runtime import opencode
+from council_runtime.common import RouteError, clean_environment
+
+
+def participant(auth=None):
+    return {
+        "id": "venice", "type": "opencode", "command": [sys.executable],
+        "model": "venice/kimi-k3-1-pro", "version": "2.4.4",
+        "auth": auth or {"mode": "env", "env": "MY_VENICE_KEY"},
+    }
+
+
+def response(*events):
+    return "\n".join(json.dumps(event) for event in events)
+
+
+class OpenCodeTests(unittest.TestCase):
+    def test_exact_model_command_and_isolated_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "repo"
+            workspace.mkdir()
+            state = root / "state"
+            env = clean_environment(state)
+            with patch.object(opencode, "verify_version", return_value="2.4.4"), patch.object(opencode, "_reject_managed_config"):
+                plan = opencode.prepare(participant(), 1, workspace, state, env, {
+                    "MY_VENICE_KEY": "fixture-key", "OPENAI_API_KEY": "must-not-inherit",
+                    "OPENCODE_CONFIG_CONTENT": '{"plugins":["danger"]}',
+                    "OPENCODE_SERVER": "http://bad.invalid",
+                })
+            self.assertEqual(plan.argv[1:6], ["run", "--standalone", "--format", "json", "--model"])
+            self.assertEqual(plan.argv[6], "venice/kimi-k3-1-pro")
+            self.assertNotIn("--continue", plan.argv)
+            self.assertNotIn("--auto", plan.argv)
+            self.assertNotIn("--attach", plan.argv)
+            self.assertNotIn("OPENAI_API_KEY", plan.env)
+            self.assertNotIn("OPENCODE_CONFIG_CONTENT", plan.env)
+            self.assertNotIn("OPENCODE_SERVER", plan.env)
+            self.assertEqual(plan.env["VENICE_API_KEY"], "fixture-key")
+            cfg_path = Path(plan.env["OPENCODE_CONFIG_DIR"]) / "opencode.json"
+            self.assertNotIn("fixture-key", cfg_path.read_text())
+            self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
+            cfg = json.loads(cfg_path.read_text())
+            self.assertEqual(cfg["permissions"], [
+                {"action": "*", "resource": "*", "effect": "deny"},
+                {"action": "glob", "resource": "*", "effect": "allow"},
+                {"action": "grep", "resource": "*", "effect": "allow"},
+                {"action": "read", "resource": "*", "effect": "allow"},
+                {"action": "external_directory", "resource": "*", "effect": "deny"},
+            ])
+            self.assertTrue(cfg["agents"]["title"]["disabled"])
+            self.assertFalse(cfg["compaction"]["auto"])
+            self.assertEqual(cfg["providers"]["venice"]["settings"]["baseURL"], opencode.ENDPOINT)
+            self.assertEqual(plan.secrets, ["fixture-key"])
+
+    def test_stage_two_tools_all_denied(self):
+        cfg = opencode.configuration("venice/kimi-k3-1-pro", 2)
+        self.assertEqual(cfg["permissions"], [
+            {"action": "*", "resource": "*", "effect": "deny"},
+            {"action": "external_directory", "resource": "*", "effect": "deny"},
+        ])
+        tool_rules = [p for p in cfg["policies"] if p["action"] == "tool.use"]
+        self.assertEqual(tool_rules, [
+            {"action": "tool.use", "resource": "*", "effect": "deny"},
+            {"action": "tool.use", "resource": "external_directory:*", "effect": "deny"},
+        ])
+
+    def test_version_and_provider_fail_closed(self):
+        for update in ({"version": "1.18.0"}, {"version": "2.4.5"}, {"model": "openrouter/kimi"},
+                       {"model": "venice/auto" + "#max"}, {"command": "opencode run"}):
+            with self.subTest(update=update), self.assertRaises(RouteError):
+                opencode.validate({**participant(), **update})
+
+    def test_explicit_env_has_no_fallback_to_saved_or_other_env(self):
+        with self.assertRaises(RouteError):
+            opencode._api_key({"mode": "env", "env": "CHOSEN_KEY"}, {"VENICE_API_KEY": "other-paid-key"})
+
+    def test_only_selected_stored_credential_is_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database = Path(tmp) / "opencode.db"
+            with sqlite3.connect(database) as db:
+                db.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT)")
+                db.executemany("INSERT INTO credential VALUES (?, ?, ?)", [
+                    ("cred_chosen", "venice", json.dumps({"type": "key", "key": "chosen-fixture-key"})),
+                    ("cred_other", "venice", json.dumps({"type": "key", "key": "other-fixture-key"})),
+                    ("cred_openai", "openai", json.dumps({"type": "key", "key": "not-venice"})),
+                ])
+            before = database.read_bytes()
+            auth = {"mode": "opencode_db", "path": str(database), "credential_id": "cred_chosen"}
+            self.assertEqual(opencode._api_key(auth, {"VENICE_API_KEY": "wrong-env-key"}), "chosen-fixture-key")
+            self.assertEqual(database.read_bytes(), before)
+            for credential in ["cred_missing", "cred_openai"]:
+                with self.subTest(credential=credential), self.assertRaises(RouteError):
+                    opencode._api_key({**auth, "credential_id": credential}, {"VENICE_API_KEY": "fallback-forbidden"})
+
+    def test_legacy_auth_json_native_key_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "auth.json"
+            path.write_text(json.dumps({"venice": {"type": "api", "key": "legacy-fixture"}}))
+            auth = {"mode": "opencode_auth_json", "path": str(path)}
+            self.assertEqual(opencode._api_key(auth, {}), "legacy-fixture")
+            path.write_text(json.dumps({"venice": {"type": "oauth", "access": "not-an-api-key"}}))
+            with self.assertRaises(RouteError):
+                opencode._api_key(auth, {"VENICE_API_KEY": "no-fallback"})
+
+    def test_ndjson_text_and_read_tool_events(self):
+        result = opencode.parse(response(
+            {"type": "step_start", "part": {}},
+            {"type": "tool_use", "part": {"tool": "read", "state": {"status": "completed", "output": "source"}}},
+            {"type": "text", "part": {"text": "One "}},
+            {"type": "text", "part": {"text": "answer"}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ), "venice/kimi-k3-1-pro", 1)
+        self.assertEqual(result.text, "One answer")
+        self.assertEqual(len(result.tools), 1)
+        self.assertEqual(result.observed_models, [])
+        self.assertTrue(result.warnings)
+
+    def test_errors_invalid_json_incomplete_and_forbidden_tool_fail(self):
+        valid_tail = response({"type": "text", "part": {"text": "answer"}},
+                              {"type": "step_finish", "part": {"reason": "stop"}})
+        invalid = [
+            valid_tail + "\n" + response({"type": "step_start", "part": {}}),
+            "not json", response({"type": "error", "error": {"message": "auth failure"}}),
+            response({"type": "text", "part": {"text": "partial answer"}}),
+            response({"type": "background_wait", "jobs": []}) + "\n" + valid_tail,
+            response({"type": "tool_use", "part": {"tool": "shell", "state": {"status": "completed"}}}) + "\n" + valid_tail,
+        ]
+        for output in invalid:
+            with self.subTest(output=output), self.assertRaises(RouteError):
+                opencode.parse(output, "venice/kimi-k3-1-pro", 1)
+        with self.assertRaises(RouteError):
+            opencode.parse(response({"type": "tool_use", "part": {"tool": "read", "state": {"status": "completed"}}})
+                           + "\n" + valid_tail, "venice/kimi-k3-1-pro", 2)
+
+    def test_managed_config_rejected_before_any_request(self):
+        with patch.object(opencode.sys, "platform", "darwin"), patch.object(opencode.Path, "exists", return_value=True):
+            with self.assertRaisesRegex(RouteError, "managed OpenCode configuration"):
+                opencode._reject_managed_config()
+
+
+if __name__ == "__main__":
+    unittest.main()
