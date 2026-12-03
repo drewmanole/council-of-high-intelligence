@@ -127,7 +127,7 @@ def _settings(stage: int, auth_type: str) -> dict:
 
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict, source_env: dict) -> PreparedCommand:
+            base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
     validate(participant)
     if stage not in (1, 2, 3):
         raise RouteError("Unknown council stage")
@@ -162,7 +162,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     write_private(workspace / ".gemini" / ".env", "")
 
     # Verify the executable before putting credentials into its environment/state.
-    verify_version(participant["command"], VERSION, workspace, env)
+    verify_version(participant["command"], VERSION, workspace, env, cancel_event=cancel_event)
     if auth["mode"] == "api_key":
         value = source_env.get(auth["env"])
         if not value or not isinstance(value, str):

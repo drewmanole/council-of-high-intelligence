@@ -7,15 +7,52 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 class RouteError(Exception):
     """An explicit route cannot be used safely; never select a replacement."""
+
+
+class CollectionCancelled(Exception):
+    """The user stopped collection before the next operation."""
+
+
+def check_cancelled(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CollectionCancelled
+
+
+@contextmanager
+def state_lock(output: Path, *, blocking: bool = True):
+    """Serialize changes to saved results without changing worker ownership."""
+    if fcntl is None:
+        raise RouteError("Council state updates require POSIX advisory locks")
+    fd = os.open(output / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RouteError("Council state.lock must be a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
 
 
 @dataclass
@@ -251,10 +288,13 @@ def capture_process(
     )
 
 
-def verify_version(command: list[str], expected: str, cwd: Path, env: dict[str, str]) -> str:
+def verify_version(command: list[str], expected: str, cwd: Path, env: dict[str, str], *, cancel_event=None) -> str:
     if not re.fullmatch(r"\d+\.\d+\.\d+", expected):
         raise RouteError("An exact audited CLI version is required")
-    result = run_process([*command, "--version"], cwd=cwd, env=env, timeout=15, max_output_bytes=16384)
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    result = run_process([*command, "--version"], cwd=cwd, env=env, timeout=15, max_output_bytes=16384, **options)
+    if result.status == "interrupted":
+        raise CollectionCancelled
     versions = re.findall(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![\w.+-])", result.stdout.strip())
     if result.status != "ok" or versions != [expected]:
         raise RouteError(f"CLI version contract mismatch; required {expected}; no provider call made")

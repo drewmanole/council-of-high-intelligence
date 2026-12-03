@@ -10,12 +10,13 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime.common import ProcessResult, RouteError
+from council_runtime.common import ProcessResult, RouteError, state_lock, write_private
 from council_runtime.config import load_config
 from council_runtime.protocol import review_prompt
 from council_runtime.runner import _invoke, finalize, run_council
@@ -288,6 +289,41 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
 
+    def test_preparation_failure_records_safe_context_reason_and_missing_seats(self):
+        config = self.config("https://example.invalid/v1")
+        output = self.root / "failed-context"
+        material = self.root / "missing-material.md"
+        with (patch("council_runtime.runner.run_stage", side_effect=AssertionError("No model call expected")),
+              self.assertRaisesRegex(RouteError, "Cannot read material .*missing-material.md")):
+            run_council(config, question=QUESTION, mode="architecture", repo=None,
+                        materials=[material], diff_ref=None, include=[], output=output)
+        result = json.loads((output / "run.json").read_text())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["phase"], "preparing_context")
+        self.assertEqual(result["chairman"]["status"], "unavailable")
+        self.assertNotIn("context_ready_at", result)
+        self.assertNotIn("context_sha256", result)
+        self.assertIn("missing-material.md", result["collection_error"])
+        self.assertNotIn(str(self.root), result["collection_error"])
+        report = (output / "report.md").read_text()
+        self.assertIn("missing-material.md", report)
+        for participant in config["participants"]:
+            self.assertIn(f"| {participant['id']} | No saved route | not started", report)
+
+    def test_cancel_during_context_preparation_preserves_interrupted_status(self):
+        config = self.config("https://example.invalid/v1")
+        output = self.root / "cancelled-context"
+        event = threading.Event()
+        event.set()
+        with patch("council_runtime.runner.run_stage", side_effect=AssertionError("No model call expected")):
+            result = run_council(config, question=QUESTION, mode="architecture", repo=None,
+                                 materials=[], diff_ref=None, include=[], output=output,
+                                 cancel_event=event)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["phase"], "preparing_context")
+        self.assertNotIn("context_ready_at", result)
+        self.assertNotIn("context_sha256", result)
+
     def test_api_redirect_model_switch_and_tools_fail_without_another_request(self):
         for behavior in ("redirect", "mismatch", "tool_call"):
             with self.subTest(behavior=behavior), api_fixture(behavior) as server:
@@ -313,6 +349,86 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result["counts"]["answers"], 0)
             self.assertEqual(result["chairman"]["status"], "unavailable")
             self.assertEqual(len(server.requests), 1)
+
+
+class FinalizationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="council-finalize-")
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+        result = {"status": "complete", "collection_status": "complete", "mode": "architecture",
+                  "pipeline_status": "awaiting_chairman", "chairman": {"status": "awaiting_codex"},
+                  "stage1": [], "stage2": [], "counts": {"answers": 0, "valid_reviews": 0},
+                  "ranking": [], "label_map": {}, "disagreements": []}
+        (self.output / "run.json").write_text(json.dumps(result))
+
+    def inputs(self, label):
+        synthesis = self.output / f"input-{label}.md"
+        verification = self.output / f"input-{label}.json"
+        synthesis.write_text(f"Review result {label}\n")
+        verification.write_text(json.dumps([{"finding": f"Finding {label}", "sources": ["chairman"],
+                                             "status": "confirmed", "evidence": "Fixture evidence"}]))
+        return synthesis, verification
+
+    def assert_final(self, label):
+        result = json.loads((self.output / "run.json").read_text())
+        verification = json.loads((self.output / "verification.json").read_text())
+        self.assertEqual(result["chairman"]["text"], f"Review result {label}")
+        self.assertEqual(result["updated_at"], result["chairman"]["completed_at"])
+        self.assertEqual((self.output / "final.md").read_text().strip(), result["chairman"]["text"])
+        self.assertEqual(verification, result["chairman"]["verification"])
+        self.assertEqual(verification[0]["finding"], f"Finding {label}")
+        self.assertIn(f"Review result {label}", (self.output / "report.md").read_text())
+
+    def test_competing_finalizations_publish_one_consistent_result(self):
+        first = self.inputs("A")
+        second = self.inputs("B")
+        first_saved = threading.Event()
+        second_waiting = threading.Event()
+        publish_first = threading.Event()
+
+        def observed_lock(path):
+            if first_saved.is_set():
+                second_waiting.set()
+            return state_lock(path)
+
+        def delayed_write(path, value):
+            write_private(path, value)
+            if path.name == "final.md" and value == "Review result A\n":
+                first_saved.set()
+                if not publish_first.wait(5):
+                    raise AssertionError("First result was not released")
+
+        with (patch("council_runtime.runner.state_lock", side_effect=observed_lock),
+              patch("council_runtime.runner.write_private", side_effect=delayed_write),
+              ThreadPoolExecutor(2) as pool):
+            first_future = pool.submit(finalize, self.output, *first)
+            try:
+                self.assertTrue(first_saved.wait(5))
+                second_future = pool.submit(finalize, self.output, *second)
+                self.assertTrue(second_waiting.wait(5))
+            finally:
+                publish_first.set()
+            self.assertEqual(first_future.result()["chairman"]["status"], "complete")
+            with self.assertRaisesRegex(RouteError, "already saved"):
+                second_future.result()
+        self.assert_final("A")
+
+    def test_retry_can_finish_after_artifacts_were_written_without_a_commit(self):
+        inputs = self.inputs("retry")
+
+        def io_error_on_commit(path, value):
+            if path.name == "run.json":
+                raise OSError("Disk write failed")
+            write_private(path, value)
+
+        with (patch("council_runtime.runner.write_private", side_effect=io_error_on_commit),
+              self.assertRaises(OSError)):
+            finalize(self.output, *inputs)
+        result = json.loads((self.output / "run.json").read_text())
+        self.assertEqual(result["chairman"]["status"], "awaiting_codex")
+        finalize(self.output, *inputs)
+        self.assert_final("retry")
 
 
 if __name__ == "__main__":

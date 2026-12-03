@@ -7,9 +7,15 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Delegate Council collection to one Codex subagent. Read saved progress between
+  turns and request cancellation with `stop`.
+- Recognize the verified macOS arm64 Antigravity CLI 1.5.23 build for version
+  and help probes. Model requests remain disabled.
 - **Roster validation drift guard** — `scripts/validate-roster.py`, wired into CI. Runs 166 structural checks that `SKILL.md` prose and `agents/*.md` frontmatter describe the same council: profile sizes and enumerated member lists against `profiles:` tags, polarity pairs resolvable/mutual/mirrored in the Polarity Pairs list, `reasoning_method` uniqueness (DMAD), triad references, and roster-table parity. Panel selection reads the frontmatter while the coordinator reads the prose, so drift silently seats the wrong members with no visible error. Complements `council-simulation-checklist.sh`, which greps for protocol features rather than checking roster consistency.
 
 ### Fixed
+- Report Council preparation failures with the failed input or check. Preserve
+  saved answers after interruption and serialize writes to the final result.
 - **`codex_exec` seats failed outside a git repo and could hang on stdin (#84)** — `codex exec` now runs with `--skip-git-repo-check` and `</dev/null` in `SKILL.md` and `SKILL.opencode.md`, so `/council` works from any directory and a seat can no longer wait on an open stdin.
 - **`openai_compatible_api` seats returned empty or truncated answers from reasoning models (#82)** — `max_tokens` raised from 1200 to 4000 and the per-seat timeout from 90 s to 240 s in all four `SKILL*.md` variants, so reasoning models can finish thinking and still produce a visible answer instead of silently falling back to Anthropic.
 - **Socrates/Watts polarity pair was missing from the Polarity Pairs list** — mutual in frontmatter and present in the duo table, but absent from the list the coordinator reads. Added to `SKILL.md` and `SKILL.opencode.md`.

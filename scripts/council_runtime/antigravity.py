@@ -10,20 +10,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import platform
 import re
 import stat
+import tempfile
 from pathlib import Path
 
 from .common import RouteError, clean_environment, run_process, verify_version
 
 
 VERSION = "1.5.23"
-# Official linux_amd64 distribution, checked against its updater SHA512 manifest.
-# A different executable is not started, even if it reports this version.
-PROBE_SHA256 = "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9"
+# Use the executable hashes from the verified Google updater archives.
+PROBE_SHA256 = {
+    ("Linux", "x86_64"): "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9",
+    ("Darwin", "arm64"): "11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744",
+}
 REQUIRED_FLAGS = frozenset({"--settings", "--print", "--model", "--agent",
                             "--output-format", "--disable-slash-commands", "--print-timeout"})
 CONTRACT_STATUS = "blocked_unverified_permissions_and_personal_auth"
+PROBE_CANCELLED = "Antigravity probe was cancelled. No prompt or credential was sent."
 BLOCKED_REASON = (
     "Antigravity 1.5.23 route unavailable: isolated personal Google subscription "
     "authentication, read-only review, and zero-tool anonymous evaluation are not "
@@ -46,51 +52,81 @@ def validate(participant: dict) -> None:
         raise RouteError("Antigravity auth must be exactly mode=google_subscription; API keys, ADC, and auth fallback are disabled")
 
 
-def _verify_probe_binary(command: list[str]) -> None:
+def _copy_verified_probe(source: Path, target: Path, *, cancel_event=None) -> str:
+    system = platform.system(), platform.machine()
+    expected = PROBE_SHA256.get(system)
+    if expected is None:
+        raise RouteError(f"No inspected Antigravity CLI build for {system[0]} {system[1]}. No executable was started")
+    if cancel_event is not None and cancel_event.is_set():
+        raise RouteError(PROBE_CANCELLED)
+
+    # Run the verified copy so an update cannot replace the probed executable.
     try:
-        path = Path(command[0])
-        info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 512 * 1024 * 1024:
-            raise ValueError("Not a bounded regular executable")
         digest = hashlib.sha256()
-        with path.open("rb") as stream:
+        size_limit = 512 * 1024 * 1024
+        fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream, target.open("xb") as copy:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > size_limit:
+                raise ValueError("The executable must be a regular file within the size limit")
+            copied = 0
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RouteError(PROBE_CANCELLED)
+                copied += len(chunk)
+                if copied > size_limit:
+                    raise ValueError("The executable exceeds the size limit")
                 digest.update(chunk)
+                copy.write(chunk)
+            if digest.hexdigest() != expected:
+                raise RouteError(f"Unrecognized Antigravity CLI build for {system[0]} {system[1]} {VERSION}. No executable was started")
+            os.fchmod(copy.fileno(), 0o500)
     except (OSError, ValueError):
         raise RouteError("Cannot verify the selected Antigravity executable; no executable was started") from None
-    if digest.hexdigest() != PROBE_SHA256:
-        raise RouteError("Unrecognized Antigravity CLI build. Only the inspected Linux x64 1.5.23 build can be probed. No executable was started")
+    return expected
 
 
-def inspect_cli(participant: dict, state: Path) -> dict:
+def inspect_cli(participant: dict, state: Path, *, cancel_event=None) -> dict:
     """Run only version/help on the fingerprinted build, with empty state."""
     validate(participant)
-    _verify_probe_binary(participant["command"])
-    probe = state / "agy-probe"
-    workspace = probe / "workspace"
-    workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
-    env = clean_environment(probe / "private", participant["command"])
-    verify_version(participant["command"], VERSION, workspace, env)
-    result = run_process([*participant["command"], "--help"], cwd=workspace, env=env,
-                         timeout=15, max_output_bytes=32768)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    with tempfile.TemporaryDirectory(prefix="agy-probe-", dir=state) as directory:
+        probe = Path(directory)
+        binary = probe / "agy"
+        digest = _copy_verified_probe(Path(participant["command"][0]), binary, **options)
+        workspace = probe / "workspace"
+        workspace.mkdir(mode=0o700)
+        command = [str(binary)]
+        env = clean_environment(probe / "private", command)
+        try:
+            verify_version(command, VERSION, workspace, env, **options)
+        except RouteError:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RouteError(PROBE_CANCELLED) from None
+            raise
+        result = run_process([*command, "--help"], cwd=workspace, env=env,
+                             timeout=15, max_output_bytes=32768, **options)
+    if result.status == "interrupted":
+        raise RouteError(PROBE_CANCELLED)
     if result.status != "ok":
         raise RouteError("Antigravity help contract check failed; no prompt or credential was sent")
     flags = set(re.findall(r"^\s+(--[a-z-]+)(?=\s|$)", result.stdout + "\n" + result.stderr, re.MULTILINE))
     if not REQUIRED_FLAGS <= flags:
         raise RouteError("Antigravity headless flag contract mismatch; no prompt or credential was sent")
-    return {"version": VERSION, "binary_sha256": PROBE_SHA256,
+    return {"version": VERSION, "binary_sha256": digest,
             "headless_flags": sorted(REQUIRED_FLAGS), "policy_contract": CONTRACT_STATUS,
             "provider_calls": 0, "credentials_supplied": False}
 
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict, source_env: dict):
+            base_env: dict, source_env: dict, *, cancel_event=None):
     validate(participant)
     if stage not in (1, 2, 3):
         raise RouteError("Unknown council stage")
     # Do not consult source_env, the user's profile, keyring, or credentials.
     # Help/version evidence is useful, but cannot establish the missing gates.
-    inspect_cli(participant, state)
+    inspect_cli(participant, state, cancel_event=cancel_event)
     raise RouteError(BLOCKED_REASON)
 
 

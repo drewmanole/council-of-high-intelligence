@@ -198,7 +198,7 @@ def configuration(model: str, stage: int) -> dict:
 
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict, source_env: dict) -> PreparedCommand:
+            base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
     validate(participant)
     if stage not in (1, 2, 3):
         raise RouteError("Unknown OpenCode council stage")
@@ -223,7 +223,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         "OPENCODE_DISABLE_FILEWATCHER": "1",
     })
     # --version is called with clean configuration and without any credentials.
-    verify_version(command, VERSION, workspace, env)
+    verify_version(command, VERSION, workspace, env, cancel_event=cancel_event)
     key = _api_key(participant["auth"], source_env)
     env["VENICE_API_KEY"] = key
     return PreparedCommand(

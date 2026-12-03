@@ -4,9 +4,8 @@
 It does not claim usable Google subscription inference. It does not fall back
 to Gemini CLI, an API key, ADC, another model, or another payment method.
 
-The current official CLI was inspected on 2026-12-03. Its version was **1.5.23**.
-The documentation landing page still listed 1.5.16 at that time. The official
-updater manifest and the actual binary identified 1.5.23.
+The official Linux x64 and macOS Apple Silicon binaries were inspected on
+2026-12-03. The updater manifests and the binaries identified version **1.5.23**.
 
 ## Explicit route
 
@@ -75,31 +74,43 @@ describes ignored restriction keys and a global `init.tools` catalog. That
 report motivates checking the actual model declarations. It does not prove
 that the current version has the same defects.
 
-These gaps block both first opinions and anonymous evaluation. No model
-command is constructed. No placeholder success path or user override can
-turn this adapter on. Enabling it requires a new audit of personal auth,
-startup customizations, billing, tool declarations, and permission enforcement.
+The macOS binary lists a quota command, `agy usage`. Its help describes output
+formats. It does not describe a check that binds a later headless invocation
+to a specific account and billing mode. The `agy agents` command produced
+empty output in both a temporary empty workspace and a temporary Git repository
+with an agent configured with `tools: []`. These probes used a fresh home
+directory and no account credentials. They did not establish that a headless
+session selects that agent or limits its tools.
+
+These gaps block both first opinions and anonymous evaluation. The adapter
+does not construct a model command. To enable the route, verify personal
+authentication, billing, startup customizations, tool declarations, and
+permission enforcement for an authenticated headless session.
 
 ## Distribution evidence
 
-The installer was downloaded and read. It was not executed. It points to the
-[official Linux x64 manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json).
-The selected archive was downloaded separately and verified with its SHA512.
-Only the `antigravity` regular file was extracted into temporary storage.
-There was no global installation or shell-profile change.
+The [official installer](https://antigravity.google/cli/install.sh) identifies
+the platform manifests. The archives were downloaded separately and checked
+against the SHA512 values in those manifests. Only the regular
+`antigravity` files were extracted. The installer was not run.
 
-* [Official installer](https://antigravity.google/cli/install.sh)
-* [Official 1.5.23 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.23)
-* [Inspected archive](https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz)
-* Archive SHA512: `cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397`
-* Executable SHA256: `df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9`
+Both archives are from the
+[official 1.5.23 release](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.23).
 
-The adapter checks the executable hash before starting any probe. Only this
-Linux x64 build is recognized for probes. Other builds and platforms fail
-without execution. It then checks `--version` and the required `--help` flags
-in an empty directory with a fresh environment. Probe output is bounded.
-Original profiles, auth variables, proxy variables, and the session bus are
-not passed. The probe cannot authorize a model request.
+* Linux x64 [manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json) and [archive](https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz).
+  Archive SHA512 `cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397`.
+  Executable SHA256 `df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9`.
+* macOS arm64 [manifest](https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json) and [archive](https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-arm/cli_mac_arm64.tar.gz).
+  Archive SHA512 `cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad537c15b4633aa3fb33fbd41f3414f59e14d7d637582a9186e817d901cf0e1ff90`.
+  Executable SHA256 `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`.
+
+The adapter copies the selected executable to a private temporary directory
+and checks the copy against the SHA256 for the current platform. It starts
+only that copy. An update to the original executable cannot change the copy
+used by the probe. It checks `--version` and the required `--help` flags in
+an empty workspace with a fresh environment and a size limit on the output.
+The environment excludes the original home, auth variables, proxies, and
+the session bus. The probe cannot authorize a model request.
 
 ## Test scope
 
@@ -110,15 +121,14 @@ stay unchanged. Shell and file-write markers do not run. There is no billing
 fallback. Two healthy fixture providers can still complete anonymous voting
 and produce a ranking when the Antigravity seat fails.
 
-Real binary tests cover only version/help and the refusal to execute. They
-were run with the downloaded Linux x64 1.5.23 build. No personal Google login,
-live model response, quota failure, or actual tool-enforcement run was tested.
-Fixture results do not establish those properties. Codex Desktop behavior is
-tracked separately in [local Codex setup](local-codex.md).
-System-call tracing was unavailable in the test container. `ptrace` was denied.
-The probe tests do not claim a traced audit of the binary's internals.
+Real binary checks cover version, help, and the refusal to execute. The Linux
+check used the official x64 1.5.23 binary. The macOS check used the official
+arm64 1.5.23 binary. No personal Google login, live model response, quota
+failure, or actual tool enforcement was tested. Running the probes does not
+trace the binary's system calls. See [local Codex setup](local-codex.md) for
+Codex Desktop behavior.
 
-To repeat the real probe with that exact executable:
+To repeat the probe, select the verified executable for the current platform.
 
 ```bash
 COUNCIL_NATIVE_AGY_COMMAND='["/absolute/path/to/agy"]' \

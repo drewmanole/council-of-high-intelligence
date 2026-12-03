@@ -10,7 +10,7 @@ from pathlib import Path
 from council_runtime.common import RouteError
 from council_runtime.config import load_config
 from council_runtime.preflight import preflight
-from council_runtime.jobs import collection_exit_code, read_results, read_status, run_worker, start_job
+from council_runtime.jobs import collection_exit_code, read_results, read_status, request_stop, run_worker, start_job
 from council_runtime.runner import finalize, run_council
 
 
@@ -31,8 +31,10 @@ def main() -> int:
         run.add_argument("--material", type=Path, action="append", default=[], help="UTF-8 context file; repeatable")
         run.add_argument("--include", action="append", default=[], help="add an untracked file to CLI snapshots; repeatable")
         run.add_argument("--output", type=Path, required=True, help="new private run directory; must not already exist")
-    for name in ("status", "results"):
-        saved = commands.add_parser(name, help=f"read saved {name} without provider calls")
+    for name, help_text in (("status", "read saved status without provider calls"),
+                            ("results", "read saved results without provider calls"),
+                            ("stop", "request cancellation of a detached collection")):
+        saved = commands.add_parser(name, help=help_text)
         saved.add_argument("--run-dir", type=Path, required=True)
     worker = commands.add_parser("_worker", help="internal detached worker; use start")
     worker.add_argument("--run-dir", type=Path, required=True)
@@ -50,9 +52,9 @@ def main() -> int:
     try:
         if args.command == "_worker":
             return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
-        if args.command in ("status", "results"):
-            reader = read_status if args.command == "status" else read_results
-            print(json.dumps(reader(args.run_dir.resolve())))
+        if args.command in ("status", "results", "stop"):
+            operation = {"status": read_status, "results": read_results, "stop": request_stop}[args.command]
+            print(json.dumps(operation(args.run_dir.resolve())))
             return 0
         if args.command == "validate-config":
             config = load_config(args.config)
@@ -63,7 +65,12 @@ def main() -> int:
             print(json.dumps(result))
             return 0 if result["status"] == "ready" else 2
         if args.command == "finalize":
-            result = finalize(args.run_dir.resolve(), args.synthesis_file.resolve(), args.verification_file.resolve())
+            run_dir = args.run_dir.resolve()
+            if (run_dir / "job.json").exists():
+                status = read_status(run_dir)
+                if status["worker_alive"] is not False or status["job_status"] in ("starting", "running"):
+                    raise RouteError("The detached collection is still active or its completion is unconfirmed.")
+            result = finalize(run_dir, args.synthesis_file.resolve(), args.verification_file.resolve())
         else:
             config = load_config(args.config)
             collect = start_job if args.command == "start" else run_council

@@ -4,7 +4,40 @@ Checked base: `dd34b33587e538d00c9519316b6456bdedde1442`.
 Target: `drewmanole/council-of-high-intelligence`, branch `main`.
 Validation date: 2026-12-03. Host: Linux. Python: 3.12.16.
 
-## Implemented behavior
+## PR 2 follow-up on macOS arm64
+
+The launch receipt confirms only worker startup. The `context_ready_at`
+timestamp and `context_sha256` appear after the worker captures the snapshot
+and saves the initial context. A context failure records the failed check and
+the seats that did not start. `stop` records a request for the selected run.
+It preserves saved answers and reviews. A state lock serializes recovery and
+finalization. `run.json` records the final result after the worker stops and
+the chairman output files are saved.
+
+The staging check used a private temporary installation. Both skill
+validators accepted the package with version `2026.12.2-beta`. The behavior
+review traced launch, continued work, resume, stop, and finalization through
+the skill and CLI. The review did not run a live Codex Desktop session.
+
+The real macOS arm64 `agy 1.5.23` passed the isolated version and help tests.
+The executable matched the hash in the Antigravity contract. The adapter
+still rejects model requests. Google account identity, use of credits after
+plan quota, workspace isolation, and zero-tool peer review remain unverified.
+See [the Antigravity contract](antigravity-contract.md).
+
+Skillshare 0.37.0 scanned the staged package with the `strict` profile and
+the `HIGH` threshold. The command returned exit code 1. It skipped no files
+and reported two `shell-execution-0` findings on `subprocess.Popen` in
+`common.py` and `jobs.py`. Both calls use `shell=False` and pass argument
+lists. Separate scanner fixtures returned the same finding for direct
+execution and for execution through a shell. The
+[published rule](https://github.com/runkids/skillshare/blob/cc7896c0b2f04eb1d1a2f9a2ee41f40616039a0e/internal/audit/rules.yaml#L226-L230)
+matches the call name. An approved scanner must pass the full package audit
+before user installation. The user skill directory was not changed.
+
+## Initial PR validation on Linux
+
+### Implemented behavior
 
 The Codex skill delegates each runner operation to one native subagent. The
 parent continues work. A new `start` command launches an independent POSIX
@@ -21,7 +54,7 @@ The separate `antigravity` adapter recognizes the official CLI contract but
 refuses inference. The required personal-subscription and tool restrictions
 remain unverified. See [the Antigravity contract](antigravity-contract.md).
 
-## Automated checks
+### Automated checks
 
 The final suite included the inspected real `agy` binary for version/help only:
 
@@ -62,7 +95,7 @@ Shellcheck was not installed locally. The checklist reports that check as
 skipped. CI retains its Shellcheck step. The macOS CI job now includes the
 background lifecycle tests; this local report does not claim a macOS run.
 
-## Verification limits
+### Verification limits
 
 **Antigravity:** The official Linux x64 1.5.23 archive checksum was verified.
 The actual binary passed version/help probes and the refusal test. No personal

@@ -36,11 +36,10 @@ in a local project chat. [OpenAI skill locations](https://learn.chatgpt.com/docs
 
 ### Known Skillshare installation block
 
-Skillshare 0.37.0 reports `subprocess.Popen` in
-`scripts/council_runtime/common.py:171` at the checked base as `HIGH`, even with
-`shell=False`. This change does not resolve that scanner finding. Line numbers
-can change as the runtime evolves. Keep the scanner enabled. Do not suppress the
-finding, disguise subprocess calls, or bypass a rejected installation.
+Skillshare 0.37.0 reports `subprocess.Popen` at `HIGH` in the shared process
+runner and the background worker launcher. Both calls pass an argument list
+with `shell=False`. Keep the strict audit at `HIGH`. Install only after
+`skillshare-checked` scans all files and accepts the package.
 
 Copy one of the examples from `configs/` to `~/.config/council/config.json`.
 Edit the copy before a run. For each participant, select the model and one
@@ -107,14 +106,15 @@ Use `configs/council.antigravity.example.json` to declare the model, version and
 personal Google authentication choice explicitly. It does not use Gemini CLI
 or change to API-key billing.
 
-Only the fingerprinted official Linux x64 Antigravity CLI 1.5.23 build can run
-isolated `--version` and `--help` probes. Other builds fail before execution.
-The real probes confirm headless output and session settings. They do not
-establish personal-account enforcement, snapshot-only reads or the behavior of
-an empty tool allowlist. The adapter therefore reports the route unavailable
-before sending a prompt or accessing credentials. It cannot yet collect live
-Antigravity answers or reviews. Use `auth: {"mode": "google_subscription"}` and
-an explicit model slug. See [the contract and remaining checks](antigravity-contract.md).
+The adapter checks the official Linux x64 and macOS arm64 Antigravity CLI
+1.5.23 builds by hash. These builds can run isolated `--version` and `--help`
+probes. Other builds fail before execution. The probes confirm flags for
+headless output and session settings. Personal-account enforcement, billing
+controls, snapshot-only reads, and zero-tool review still require a live
+contract check. The adapter reports the route as unavailable before it sends
+a prompt or accesses credentials. Use `auth: {"mode": "google_subscription"}`
+and an explicit model slug for the diagnostic. See
+[the contract and remaining checks](antigravity-contract.md).
 
 ### Direct API participant
 
@@ -151,7 +151,10 @@ the Python runner. They are not replaced by Codex subagents.
 
 The parent immediately continues useful work. It records the selected run path
 in the chat before delegation. The launcher sends a receipt as soon as the
-worker acknowledges startup. It can monitor status and notify the parent while
+worker acknowledges startup. The parent can work on other tasks while the
+worker captures the snapshot. Before changing the selected worktree, its Git
+index, or the input materials, wait until `status` supplies `context_ready_at`.
+The launcher can monitor status and notify the parent while
 active. The parent reads saved evidence when ready, verifies findings and writes
 the synthesis in this chat. Do not wait for the entire collection in the parent.
 If the host exposes no native delegation, report the limitation.
@@ -199,7 +202,8 @@ receive the supplied materials and the prepared context. Architecture mode
 accepts an optional repository and no diff.
 
 `start` returns `0` when the worker acknowledges startup. It returns `2` if
-startup is unconfirmed and `1` on validation or spawn failure. An unconfirmed
+startup is unconfirmed and `1` for a launch or preparation error found before
+returning. Read `status` for preparation errors found later. An unconfirmed
 launch may still be running. Do not repeat `start` automatically. Inspect the
 same run path. The output directory must be new, so a second launch cannot
 overwrite an earlier run.
@@ -216,8 +220,11 @@ Credential values stay in process memory or private temporary CLI state.
 `job_status` is `starting`, `running`, `finished`, `interrupted` or `failed`.
 Older foreground run directories report `untracked` and `worker_alive: null`.
 The receipt also reports `launch_acknowledged`, `run_id`, `run_dir`, phase,
-collection status, answer/review counts, exit code and artifact paths. A
-`finished` worker still needs the parent to perform chairman verification.
+collection status, answer and review counts, exit code, and artifact paths.
+`context_ready_at` and `context_sha256` identify the prepared context.
+`updated_at` shows the last saved update. A delay between updates can occur
+while a provider prepares a reply. When `pipeline_status` is
+`awaiting_chairman`, the saved answers are ready for the parent's verification.
 
 ```bash
 python3 "$HOME/.agents/skills/council/scripts/council.py" status \
@@ -232,10 +239,16 @@ progress. `results` prints the saved `run.json`. A process that disappeared is
 not a completed collection. Keep its saved answers and ballots, and report the
 interruption. Do not silently rerun a provider.
 
-If an active job has lost its worker lock, the reader marks an unfinished saved
-collection as `interrupted`. It preserves completed collections and existing
-answers and ballots. It never resumes model requests. Status reads can perform
-this local recovery; they are not provider calls.
+If the reader can confirm that the worker lock is free, it can mark an
+unfinished collection as `interrupted` and save the update. It preserves
+completed collections and existing answers and ballots. It never resumes model
+requests. If the lock is missing or unreadable, worker liveness remains unknown.
+Saved evidence is still available when the run directory permits reading it.
+
+Use `stop --run-dir /absolute/path/to/run-directory` to request cancellation.
+Then read status to confirm that the worker has stopped. The command records
+the request for the selected run and preserves any results already saved.
+The provider may still complete requests it already received.
 
 At natural work checkpoints, read status or act on a launcher completion notice.
 Before the parent ends its turn, confirm the receipt or explicitly report that
@@ -245,8 +258,9 @@ just because the launcher has ended or the previous parent turn is complete.
 
 When `pipeline_status` is `awaiting_chairman`, read the separate answers,
 reviews, failures and ranking evidence. Verify important claims against the
-selected repository and tests. Save `final.md` and `verification.json`, then
-call the existing `finalize` command. The current chat remains the chairman.
+selected repository and tests. Write the synthesis and verification to private
+input files for this attempt. Then call `finalize` to save `final.md` and
+`verification.json` in the run directory. The current chat remains the chairman.
 If an interrupted run has saved answers, an explicitly requested synthesis can
 use them while keeping the interruption and missing evidence visible.
 

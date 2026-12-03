@@ -32,6 +32,11 @@ monitor saved status and send a completion notice while it remains active. Keep
 the receipt and run path available for later requests. Never make the subagent's
 lifetime the only owner of a collection.
 
+The receipt confirms worker startup. Before changing the selected worktree,
+its Git index, or the input materials, check `status` for `context_ready_at`.
+Continue independent work while the worker prepares the context. A run that
+ends before context preparation has no snapshot to preserve.
+
 Read status at natural checkpoints or on a completion notice. Before ending the
 parent turn, confirm a launch receipt or report that launch is unconfirmed. Do
 not wait for the whole collection merely to end the turn. A pending collection
@@ -118,10 +123,15 @@ not proof of completion. Do not restart it or switch routes without a new reques
 See the [local guide](docs/local-codex.md) for host limits and status semantics.
 
 `start` returns `0` after acknowledgement, `2` when startup is unconfirmed, and
-`1` for a validation or spawn error. A `2` can still have a live worker. Inspect
-the same path; do not launch a duplicate. `status` and `results` return `0` when
-their saved data is readable. Inspect the JSON state, not that exit code, to
-decide whether collection succeeded.
+`1` for a validation error or a worker failure found before it returns.
+An unconfirmed or interrupted launch can still have a live worker. Keep the
+same run path and inspect it again if status is unavailable. Do not launch a
+duplicate. `status` and `results` return `0` when their saved data is readable.
+Use the JSON state to decide whether collection succeeded.
+
+If the user asks to stop a run, have the subagent call
+`stop --run-dir <path>` on that saved run. Then check `status` to see whether
+the worker has stopped. Keep the saved answers and reviews.
 
 The runner performs these stages:
 
@@ -153,12 +163,17 @@ contract. Keep that failure visible. Do not substitute Gemini or API billing.
 
 ## 3. Inspect evidence and synthesize as chairman
 
-When collection has finished, read `results/run.json`, `report.md`,
-`initial-context.txt` and `chairman.md`. The parent Codex performs this stage in
-the current chat. A launcher notice does not replace inspection of saved evidence.
-Inspect every independent answer and peer review, not only the highest-ranked
-answer. Session metadata includes per-stage route, stdout, stderr, timeout or
-failure status, input hash, label mapping, valid ballot count and ranking spread.
+Read the available artifacts for the saved run. If the worker has stopped and
+`pipeline_status` is `awaiting_chairman`, inspect `run.json`, `report.md`,
+`initial-context.txt` and `chairman.md`. For a user-stopped run, synthesize only
+on request. If no answer was saved, report the saved failure or interruption.
+If worker liveness is unknown, report the saved status and wait for confirmation
+before finalizing. If stage 3 is complete, use the saved synthesis.
+
+The parent Codex performs verification and synthesis in the current chat.
+Inspect every saved answer and peer review. Session metadata includes per-stage
+route, stdout, stderr, timeout or failure status, input hash, label mapping,
+valid ballot count and ranking spread.
 Distinguish the configured route, the CLI's request telemetry and a model ID
 reported by the API; none independently attests the provider's internal execution.
 
@@ -180,24 +195,27 @@ Answer in the user's language. Include these items:
 - For architecture, acceptable compromises, kill criteria and one concrete next step.
 - A link to the transcript showing each answer, critique, ranking and error.
 
-Write the synthesis to `results/final.md`. Write `results/verification.json` as an
-array (empty only when no important candidate findings exist). Each finding must
+Write the synthesis and verification data to a new private input directory
+outside `results` for this attempt. Write the verification data as an array
+(empty only when no important candidate findings exist). Each finding must
 have exactly `finding`, `sources` (participant IDs or `chairman` for a finding
 from the current Codex chat), `status` (`confirmed`,
 `dismissed`, `unverified`) and `evidence` (code locations and reasoning or the reason
-verification was impossible). Keep unverified findings visible. Then record stage 3:
+verification was impossible). Keep unverified findings visible. Have the
+subagent record stage 3 for the saved run with this command.
 
 ```bash
 python3 "$SKILL_DIR/scripts/council.py" finalize \
   --run-dir "$RUN_PARENT/results" \
-  --synthesis-file "$RUN_PARENT/results/final.md" \
-  --verification-file "$RUN_PARENT/results/verification.json"
+  --synthesis-file "$FINALIZE_INPUT/synthesis.md" \
+  --verification-file "$FINALIZE_INPUT/verification.json"
 ```
 
 Return the synthesis in the current chat. A run with
 `pipeline_status: awaiting_chairman` still needs stage 3. The `finalize` command
-returns `0` when it saves the synthesis and verification. The collection status
-continues to show the results of stages 1 and 2.
+returns `0` when it saves the synthesis and verification to the run directory.
+Read the saved result if another call has already completed stage 3. The
+collection status continues to show the results of stages 1 and 2.
 
 ## Scope of this distribution
 

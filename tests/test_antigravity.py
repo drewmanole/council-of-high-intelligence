@@ -1,11 +1,13 @@
 """Offline fail-closed tests and optional real agy version/help probes."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -44,7 +46,9 @@ class AntigravityTests(unittest.TestCase):
             marker = root / "forbidden-shell-or-write"
             cli.write_text(f"#!/bin/sh\ntouch '{marker}'\necho {antigravity.VERSION}\n")
             cli.chmod(0o700)
-            with patch("council_runtime.common.subprocess.Popen", side_effect=AssertionError("No executable may start")):
+            with patch("council_runtime.common.subprocess.Popen", side_effect=AssertionError("No executable may start")), \
+                    patch.object(antigravity.platform, "system", return_value="Darwin"), \
+                    patch.object(antigravity.platform, "machine", return_value="arm64"):
                 for stage in (1, 2, 3):
                     with self.assertRaisesRegex(RouteError, "Unrecognized Antigravity CLI build"):
                         antigravity.prepare(seat(str(cli)), stage, root, root / "state", {}, {})
@@ -57,7 +61,8 @@ class AntigravityTests(unittest.TestCase):
 
         def invoke(argv, **kwargs):
             calls.append((argv, kwargs))
-            self.assertIn(argv, [["test-agy", "--version"], ["test-agy", "--help"]])
+            self.assertIn(argv[1:], [["--version"], ["--help"]])
+            self.assertEqual(Path(argv[0]), Path(kwargs["cwd"]).parent / "agy")
             self.assertNotIn("prompt", kwargs)
             self.assertFalse(any(Path(kwargs["cwd"]).iterdir()))
             for key in ("AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
@@ -88,7 +93,7 @@ class AntigravityTests(unittest.TestCase):
             credentials.write_text('{"access_token":"DO_NOT_READ_TOKEN"}')
             before = {path.name: path.read_bytes() for path in original.iterdir()}
             calls, invoke = self.probe(root)
-            with patch.object(antigravity, "_verify_probe_binary"), \
+            with patch.object(antigravity, "_copy_verified_probe"), \
                     patch.object(antigravity, "run_process", side_effect=invoke), \
                     patch("council_runtime.common.run_process", side_effect=invoke), \
                     patch.dict(os.environ, {"AGY_ADC_AUTH": "true", "GEMINI_API_KEY": "DO_NOT_READ_KEY"}):
@@ -114,12 +119,48 @@ class AntigravityTests(unittest.TestCase):
             root = Path(directory)
             for changes, expected in cases:
                 calls, invoke = self.probe(root, **changes)
-                with self.subTest(changes=changes), patch.object(antigravity, "_verify_probe_binary"), \
+                with self.subTest(changes=changes), patch.object(antigravity, "_copy_verified_probe"), \
                         patch.object(antigravity, "run_process", side_effect=invoke), \
                         patch("council_runtime.common.run_process", side_effect=invoke):
                     with self.assertRaisesRegex(RouteError, expected) as raised:
                         antigravity.prepare(seat("test-agy"), 1, root, root / "state", {}, {})
                     self.assertNotIn("sensitive-token", str(raised.exception))
+
+    def test_probes_use_the_verified_copy_if_the_original_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "original-agy"
+            contents = b"Fixture executable"
+            source.write_bytes(contents)
+            digest = hashlib.sha256(contents).hexdigest()
+            calls, fixture = self.probe(root)
+
+            def invoke(argv, **kwargs):
+                if argv[-1] == "--version":
+                    source.write_bytes(b"Updated executable")
+                self.assertEqual(Path(argv[0]).read_bytes(), contents)
+                return fixture(argv, **kwargs)
+
+            build = ("Darwin", "arm64")
+            with patch.dict(antigravity.PROBE_SHA256, {build: digest}), \
+                    patch.object(antigravity.platform, "system", return_value=build[0]), \
+                    patch.object(antigravity.platform, "machine", return_value=build[1]), \
+                    patch.object(antigravity, "run_process", side_effect=invoke), \
+                    patch("council_runtime.common.run_process", side_effect=invoke):
+                result = antigravity.inspect_cli(seat(str(source)), root / "state")
+            self.assertEqual(result["binary_sha256"], digest)
+            self.assertEqual(len(calls), 2)
+            self.assertFalse(list((root / "state").iterdir()))
+
+    def test_pre_cancelled_probe_never_starts_the_executable(self):
+        cancelled = threading.Event()
+        cancelled.set()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(antigravity.platform, "system", return_value="Darwin"), \
+                patch.object(antigravity.platform, "machine", return_value="arm64"), \
+                patch("council_runtime.common.subprocess.Popen", side_effect=AssertionError("No executable may start")):
+            with self.assertRaisesRegex(RouteError, "probe was cancelled"):
+                antigravity.inspect_cli(seat(), Path(directory), cancel_event=cancelled)
 
     def test_json_status_is_diagnostic_not_permission_evidence(self):
         response = {"status": "SUCCESS", "response": "Answer with a private token", "conversation_id": "private-id"}
@@ -185,7 +226,7 @@ class AntigravityTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("COUNCIL_NATIVE_AGY_COMMAND"),
-                     "Set COUNCIL_NATIVE_AGY_COMMAND to the inspected official Linux x64 1.5.23 binary")
+                     "Set COUNCIL_NATIVE_AGY_COMMAND to an inspected official 1.5.23 binary for this platform")
 class AntigravityNativeProbeTests(unittest.TestCase):
     def test_real_version_help_and_fail_closed_gate_without_a_prompt(self):
         command = json.loads(os.environ["COUNCIL_NATIVE_AGY_COMMAND"])

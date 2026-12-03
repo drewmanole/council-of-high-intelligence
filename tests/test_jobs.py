@@ -12,12 +12,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime.common import RouteError, run_process
+from council_runtime.common import RouteError, run_process, state_lock
 from council_runtime.config import load_config
-from council_runtime.jobs import read_results, read_status, start_job
+from council_runtime.jobs import fcntl, read_results, read_status, start_job
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/council.py"
@@ -202,6 +203,8 @@ class JobTests(unittest.TestCase):
             status = self.cli("status", "--run-dir", self.output)
             self.assertEqual(status["pipeline_status"], "complete_with_partial_evidence")
             self.assertEqual(status["chairman"], "complete")
+            self.assertIn("final.md", status["artifacts"])
+            self.assertIn("verification.json", status["artifacts"])
             self.assertEqual(len(server.requests), 2)
 
     def test_relative_cli_executable_uses_the_original_launch_directory(self):
@@ -282,6 +285,9 @@ class JobTests(unittest.TestCase):
             self.assertEqual(receipt["start_exit_code"], 1)
             self.assertEqual(receipt["job_status"], "failed")
             self.assertFalse(receipt["worker_alive"])
+            self.assertEqual(receipt["pipeline_status"], "failed")
+            self.assertEqual(receipt["chairman"], "unavailable")
+            self.assertIn("finished_at", json.loads((self.output / "job.json").read_text()))
             self.assertEqual(server.requests, [])
             self.assertNotIn("private-token-do-not-log", (self.output / "job.json").read_text())
 
@@ -343,6 +349,211 @@ class JobTests(unittest.TestCase):
         self.assertEqual(status["job_status"], "untracked")
         self.assertIsNone(status["worker_alive"])
         self.assertEqual(read_results(self.output), result)
+
+    def test_start_rejects_missing_material_and_invalid_diff_before_launch(self):
+        config = load_config(self.config(SimpleNamespace(server_port=1)))
+        cases = (
+            (None, [self.root / "missing.txt"], None, "missing.txt"),
+            (self.repo, [], "unknown-review-base", "--diff"),
+            (self.repo / "src", [], None, "root"),
+        )
+        for repo, materials, diff_ref, message in cases:
+            with self.subTest(repo=repo, materials=materials, diff_ref=diff_ref):
+                with self.assertRaisesRegex(RouteError, message):
+                    start_job(config, question="Review.", mode="architecture", repo=repo,
+                              materials=materials, diff_ref=diff_ref, include=[], output=self.output)
+                self.assertFalse(self.output.exists())
+
+    def test_start_discards_private_inputs_if_initial_state_cannot_be_saved(self):
+        config = load_config(self.config(SimpleNamespace(server_port=1)))
+        with patch("council_runtime.jobs._write_job", side_effect=OSError("private-token-do-not-log")):
+            with self.assertRaisesRegex(RouteError, "Cannot save the initial job state"):
+                start_job(config, question="Review.", mode="architecture", repo=None,
+                          materials=[], diff_ref=None, include=[], output=self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_selected_credential_cannot_configure_the_worker_process_loader(self):
+        config = load_config(self.config(SimpleNamespace(server_port=1)))
+        config["participants"][0]["auth"]["env"] = "LD_PRELOAD"
+        with self.assertRaisesRegex(RouteError, "controls the process loader"):
+            start_job(config, question="Review.", mode="architecture", repo=None,
+                      materials=[], diff_ref=None, include=[], output=self.output,
+                      source_env={"LD_PRELOAD": "private-test-marker"})
+        self.assertFalse(self.output.exists())
+
+    def test_background_context_failure_has_a_specific_safe_diagnostic(self):
+        config = load_config(self.config(SimpleNamespace(server_port=1)))
+        bad_material = self.root / "invalid-utf8.md"
+        bad_material.write_bytes(bytes([255]))
+        receipt = start_job(config, question="Review.", mode="architecture", repo=None,
+                            materials=[bad_material], diff_ref=None, include=[], output=self.output,
+                            source_env=self.env)
+        self.assertEqual(receipt["start_exit_code"], 1 if receipt["job_status"] == "failed" else 0)
+        self.wait_until(lambda: read_status(self.output)["job_status"] == "failed")
+        status = read_status(self.output)
+        self.assertEqual(status["pipeline_status"], "failed")
+        self.assertEqual(status["chairman"], "unavailable")
+        self.assertIn("invalid-utf8.md", status["error"])
+        self.assertIn("UTF-8", status["error"])
+        self.assertIsNone(status["context_ready_at"])
+        self.assertEqual(read_results(self.output)["stage1"], [])
+
+    def test_start_reports_failure_already_saved_after_acknowledgement(self):
+        config = load_config(self.config(SimpleNamespace(server_port=1)))
+
+        def launch_failed_worker(*_args, **_kwargs):
+            job_path = self.output / "job.json"
+            job = json.loads(job_path.read_text())
+            job.update(job_status="failed", launch_acknowledged=True, exit_code=1, error="Invalid material.")
+            job_path.write_text(json.dumps(job))
+            return SimpleNamespace(poll=lambda: 1)
+
+        with patch("council_runtime.jobs.subprocess.Popen", side_effect=launch_failed_worker):
+            receipt = start_job(config, question="Review.", mode="architecture", repo=None,
+                                materials=[], diff_ref=None, include=[], output=self.output,
+                                source_env=self.env)
+        self.assertTrue(receipt["launch_acknowledged"])
+        self.assertEqual(receipt["start_exit_code"], 1)
+        self.assertEqual(receipt["error"], "Invalid material.")
+
+    def test_start_normalizes_programmatic_config_and_records_a_fixed_diff_base(self):
+        config = {"schema_version": 1, "participants": [
+            {"id": name, "type": "openai-compatible", "model": f"fixture/{name}",
+             "base_url": "https://example.invalid/v1", "auth": {"mode": "env", "env": "FIXTURE_KEY"}}
+            for name in ("api-one", "api-two")
+        ]}
+        expected = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
+        receipt = start_job(config, question="Review.", mode="review", repo=self.repo, materials=[],
+                            diff_ref="HEAD", include=[], output=self.output, source_env={})
+        self.assertTrue(receipt["launch_acknowledged"])
+        self.assertEqual(receipt["start_exit_code"], 0)
+        self.assertNotIn("limits", config)
+        self.assertIn("limits", json.loads((self.output / "config.json").read_text()))
+        self.assertEqual(json.loads((self.output / "launch.json").read_text())["diff_ref"], expected)
+        self.wait_until(lambda: read_status(self.output)["job_status"] == "finished")
+        self.assertTrue(read_status(self.output)["context_ready_at"])
+        self.assertTrue(all(record["attempts"] == 0 for record in read_results(self.output)["stage1"]))
+
+    def test_parallel_readers_and_recovery_do_not_look_like_a_live_worker(self):
+        self.output.mkdir()
+        (self.output / "job.json").write_text(json.dumps({"job_status": "running"}))
+        with (self.output / "worker.lock").open("wb") as reader:
+            fcntl.flock(reader.fileno(), fcntl.LOCK_SH)
+            with state_lock(self.output):
+                status = self.cli("status", "--run-dir", self.output)
+                self.assertFalse(status["worker_alive"])
+                self.assertEqual(status["job_status"], "running")
+                self.assertIn("Another reader", status["warning"])
+            recovered = self.cli("status", "--run-dir", self.output)
+            self.assertEqual(recovered["job_status"], "interrupted")
+            self.assertEqual(recovered["pipeline_status"], "interrupted")
+            self.assertFalse(recovered["worker_alive"])
+
+    def test_status_and_results_keep_saved_evidence_without_worker_lock(self):
+        self.output.mkdir()
+        result = {"status": "partial", "pipeline_status": "awaiting_chairman",
+                  "chairman": {"status": "awaiting_codex"}}
+        (self.output / "job.json").write_text(json.dumps({"job_status": "finished"}))
+        (self.output / "run.json").write_text(json.dumps(result))
+        (self.output / "final.md").write_text("Provisional result")
+        (self.output / "verification.json").write_text("[]")
+        (self.output / "report.md").write_text("Provisional report")
+        status = self.cli("status", "--run-dir", self.output)
+        self.assertIsNone(status["worker_alive"])
+        self.assertIn("Cannot verify", status["warning"])
+        self.assertNotIn("final.md", status["artifacts"])
+        self.assertNotIn("verification.json", status["artifacts"])
+        self.assertNotIn("report.md", status["artifacts"])
+        self.assertEqual(self.cli("results", "--run-dir", self.output), result)
+        self.assertFalse((self.output / "state.lock").exists())
+
+    def test_read_only_run_directory_does_not_require_recovery_writes(self):
+        self.output.mkdir()
+        result = {"status": "partial", "pipeline_status": "awaiting_chairman",
+                  "chairman": {"status": "awaiting_codex"}}
+        (self.output / "job.json").write_text(json.dumps({"job_status": "finished"}))
+        (self.output / "run.json").write_text(json.dumps(result))
+        lock = self.output / "worker.lock"
+        lock.touch()
+        lock.chmod(0o400)
+        self.output.chmod(0o500)
+        try:
+            status = self.cli("status", "--run-dir", self.output)
+            self.assertFalse(status["worker_alive"])
+            self.assertEqual(self.cli("results", "--run-dir", self.output), result)
+            self.assertFalse((self.output / "state.lock").exists())
+        finally:
+            self.output.chmod(0o700)
+            lock.chmod(0o600)
+
+    def test_unwritable_recovery_does_not_hide_the_last_checkpoint(self):
+        self.output.mkdir()
+        result = {"status": "running", "pipeline_status": "collecting",
+                  "chairman": {"status": "pending"}, "counts": {"configured": 2, "answers": 1},
+                  "configured_participants": ["api-one", "api-two"],
+                  "stage1": [{"participant_id": "api-one", "status": "ok", "model": "fixture/model",
+                              "route": {"type": "openai-compatible"}, "text": "Saved answer."}],
+                  "stage2": [], "label_map": {}, "ranking": [], "disagreements": []}
+        (self.output / "job.json").write_text(json.dumps({"job_status": "running"}))
+        (self.output / "run.json").write_text(json.dumps(result))
+        (self.output / "worker.lock").touch()
+        with patch("council_runtime.jobs.state_lock", side_effect=PermissionError):
+            status = read_status(self.output)
+            self.assertEqual(status["job_status"], "running")
+            self.assertFalse(status["worker_alive"])
+            self.assertIn("Cannot write recovery state", status["warning"])
+            self.assertEqual(read_results(self.output), result)
+
+    def test_finalize_does_not_accept_provisional_results_from_an_active_worker(self):
+        self.output.mkdir()
+        result = {"status": "complete", "pipeline_status": "awaiting_chairman",
+                  "chairman": {"status": "awaiting_codex"}}
+        (self.output / "job.json").write_text(json.dumps({"job_status": "finished"}))
+        (self.output / "run.json").write_text(json.dumps(result))
+        with (self.output / "worker.lock").open("wb") as owner:
+            fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
+            self.assertTrue(self.cli("status", "--run-dir", self.output)["worker_alive"])
+            completed = subprocess.run(
+                [sys.executable, str(SCRIPT), "finalize", "--run-dir", str(self.output),
+                 "--synthesis-file", str(self.question), "--verification-file", str(self.question)],
+                capture_output=True, text=True, timeout=3,
+            )
+            self.assertEqual(completed.returncode, 1)
+            self.assertIn("detached collection is still active", completed.stderr)
+        (self.output / "job.json").unlink()
+        self.assertEqual(json.loads((self.output / "run.json").read_text()), result)
+
+    def test_invalid_saved_status_is_reported_without_traceback(self):
+        self.output.mkdir()
+        job_path = self.output / "job.json"
+        run_path = self.output / "run.json"
+        for invalid, valid in ((job_path, run_path), (run_path, job_path)):
+            content = ({"job_status": "finished"} if valid == job_path else
+                       {"status": "complete", "chairman": {"status": "awaiting_codex"}})
+            valid.write_text(json.dumps(content))
+            invalid.write_text("{}")
+            completed = subprocess.run([sys.executable, str(SCRIPT), "status", "--run-dir", str(self.output)],
+                                       capture_output=True, text=True, timeout=3)
+            self.assertEqual(completed.returncode, 1)
+            self.assertIn(f"Invalid {invalid.name}", completed.stderr)
+            self.assertNotIn("Traceback", completed.stderr)
+        job_path.unlink()
+
+    def test_stop_is_idempotent_and_preserves_answers_without_signaling_a_pid(self):
+        with held_api() as server:
+            receipt = self.start(self.config(server))
+            self.assertTrue(server.entered[1].wait(4))
+            self.wait_until(lambda: (read_status(self.output).get("counts") or {}).get("answers") == 2)
+            status = self.cli("stop", "--run-dir", self.output)
+            self.assertTrue(status["cancellation_requested"])
+            marker = self.output / "cancel.json"
+            saved_marker = marker.read_bytes()
+            self.assertEqual(json.loads(saved_marker)["run_id"], receipt["run_id"])
+            self.wait_until(lambda: read_status(self.output)["job_status"] == "interrupted")
+            self.assertEqual(self.cli("stop", "--run-dir", self.output)["job_status"], "interrupted")
+            self.assertEqual(marker.read_bytes(), saved_marker)
+            self.assertEqual(read_results(self.output)["counts"]["answers"], 2)
+            self.assertEqual([request["stage"] for request in server.requests], [1])
 
     def test_cancellation_stops_child_after_it_closes_output_pipes(self):
         cancelled = threading.Event()
