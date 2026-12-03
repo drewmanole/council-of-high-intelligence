@@ -49,7 +49,7 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         if kind != "openai-compatible":
             check = "executable"
             try:
-                command = resolve_command(participant["command"], node_launcher=True)
+                command = resolve_command(participant["command"], node_launcher=kind != "codex_exec")
             except RouteError:
                 raise RouteError("Cannot resolve the selected CLI executable or its interpreter") from None
             selected["command"] = command
@@ -77,6 +77,9 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         if kind == "antigravity":
             checks["authorization_source"] = "profile_available_locally"
             checks["peer_review_tool_execution"] = "denied_by_managed_hook"
+        elif kind == "codex_exec":
+            checks["authorization_source"] = "chatgpt_login_available_locally"
+            checks["peer_review_tool_execution"] = "environment_disabled"
         else:
             checks["authorization_source"] = "available_locally"
             checks["peer_review_tools"] = []

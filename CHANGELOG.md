@@ -11,6 +11,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Request background mode to return after the launch check.
 
 ### Added
+- Run a context-only Astra High participant through the verified Codex CLI
+  with a current ChatGPT sign-in.
 - Delegate Council collection to one Codex subagent. Read saved progress between
   turns and request cancellation with `stop`.
 - Run both Council rounds through Antigravity CLI 1.5.23 with a dedicated

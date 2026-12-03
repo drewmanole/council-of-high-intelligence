@@ -6,8 +6,9 @@ This source package extends upstream commit
 `fe66500239c88034d9badf53b5c4cff95e3d4329` for local Codex on macOS.
 The original MIT license and attribution are retained; see [NOTICE.md](NOTICE.md).
 
-The Codex path now runs real, explicitly configured OpenCode/Venice and Google
-Gemini CLI models, plus optional context-only OpenAI-compatible API participants.
+The Codex path runs explicitly configured OpenCode/Venice, Gemini CLI and
+Antigravity models. It also supports context-only Codex CLI and
+OpenAI-compatible API participants.
 Independent answers run in parallel; fresh anonymous peer reviews produce validated
 rankings; the current Codex chat verifies code findings and writes the synthesis.
 Failures remain visible and are excluded from rankings. There is no simulation,

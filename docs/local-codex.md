@@ -143,6 +143,38 @@ In peer review it uses a fresh session and blocks all tool calls before
 execution. Antigravity can still show built-in tools to the model. See
 [the Antigravity contract](antigravity-contract.md) for the checks and limits.
 
+### Codex CLI participant
+
+On macOS arm64, the verified Codex CLI can use an existing ChatGPT sign-in.
+Add this participant to the list:
+
+```json
+{
+  "id": "seat-codex-astra",
+  "type": "codex_exec",
+  "command": ["/opt/homebrew/bin/codex"],
+  "version": "0.173.0",
+  "model": "gpt-6.2-astra",
+  "reasoning_effort": "high",
+  "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"},
+  "timeout_seconds": 240
+}
+```
+
+Council verifies the executable signature, checksum and version. It resolves
+the native executable in the global npm installation. The signed CLI bundle
+from ChatGPT Desktop at version `0.173.0-alpha.4.1` is also supported when
+selected explicitly. An unverified build is unavailable.
+The file must contain a current ChatGPT sign-in. Council gives the CLI a
+temporary copy of the required login data without a refresh token. It removes
+the copy when the call ends. Refresh the sign-in in Codex if it expires.
+
+Both rounds use a new app-server session with environment access disabled.
+Supply any required source excerpt with `--material`. The participant receives
+the prompt text and cannot open the repository snapshot. Council verifies the
+session model and effort and rejects responses that contain tool events.
+Preflight checks local readiness. The model request checks account access.
+
 ### Direct API participant
 
 `configs/council.api.example.json` shows an optional `openai-compatible` participant.

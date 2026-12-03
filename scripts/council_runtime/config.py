@@ -11,12 +11,14 @@ from urllib.parse import urlsplit
 from .common import RouteError
 
 
-ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity", "openai-compatible": "api"}
+ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
+            "codex_exec": "codex_exec", "openai-compatible": "api"}
 COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases"}
 EXTRA_FIELDS = {
     "opencode": {"command", "version"},
     "gemini": {"command", "version"},
     "antigravity": {"command", "version"},
+    "codex_exec": {"command", "version", "reasoning_effort"},
     "openai-compatible": {"base_url", "allow_http_loopback", "max_tokens"},
 }
 
@@ -92,7 +94,7 @@ def validate_config(config: dict) -> dict:
             raise RouteError("Each participant must be an object")
         kind = participant.get("type")
         if not isinstance(kind, str) or kind not in ADAPTERS:
-            raise RouteError("Unsupported participant type; use opencode, gemini, antigravity or openai-compatible")
+            raise RouteError("Unsupported participant type. Select opencode, gemini, antigravity, codex_exec or openai-compatible.")
         if set(participant) - COMMON_FIELDS - EXTRA_FIELDS[kind]:
             raise RouteError(f"Unknown participant fields for {kind}")
         pid = participant.get("id", "")
@@ -129,7 +131,9 @@ def validate_config(config: dict) -> dict:
                 raise RouteError("CLI command must be a nonempty argv array")
             if any(argument.startswith("-") for argument in command[1:]):
                 raise RouteError("Command prefixes cannot contain CLI flags; the adapter owns routing and policy flags")
-            if not isinstance(participant.get("version"), str) or not re.fullmatch(r"\d+\.\d+\.\d+", participant["version"]):
+            if kind != "codex_exec" and (
+                    not isinstance(participant.get("version"), str)
+                    or not re.fullmatch(r"\d+\.\d+\.\d+", participant["version"])):
                 raise RouteError("CLI version must be pinned to an exact stable version")
         try:
             adapter_for(participant).validate(participant)

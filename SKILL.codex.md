@@ -96,8 +96,9 @@ subdirectory under `~/.local/share/council/runs/` or another private path
 that Codex can write to. Write the question
 to `question.txt` and any compact requirements or supplied patch to UTF-8 material
 files. Use the same prepared context for every participant. Include source excerpts
-needed by API seats: they cannot explore the repository and receive only the
-initial materials. CLI seats may read/search the frozen tracked-file snapshot.
+needed by context-only seats, including direct API and Codex CLI. These seats
+receive the supplied text and cannot explore the repository. CLI seats with
+snapshot access may read and search the frozen tracked files.
 The desktop session needs read access to the selected credential source, write
 access to temporary files and run results, and network access to the selected
 provider routes. Antigravity also needs write access to its dedicated profile.
@@ -150,8 +151,9 @@ the worker has stopped. Keep the saved answers and reviews.
 The runner performs these stages:
 
 1. Freeze one initial package and dispatch every available configured model in
-   parallel. CLI tools are restricted to reading/searching; shell, editing,
-   delegation, MCP and plugins are denied. API seats have no tools.
+   parallel. Seats with snapshot access can read and search. Context-only seats
+   receive the supplied text. Council denies shell, editing, delegation, MCP
+   and plugins.
 2. Start fresh processes/requests for the successful seats only. Supply the same
    question and initial materials plus anonymized, shuffled answers. All tools
    are denied and the repository snapshot is absent. Keep the private label map

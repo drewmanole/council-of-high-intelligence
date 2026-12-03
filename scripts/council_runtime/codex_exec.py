@@ -1,0 +1,221 @@
+"""Run text-only Council calls through the verified Codex CLI."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import platform
+import stat
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
+
+
+VERSION = "0.173.0"
+MODEL = "gpt-6.2-astra"
+EFFORT = "high"
+_BUNDLED_VERSION = "0.173.0-alpha.4.1"
+_DIGESTS = {
+    VERSION: "c1b28ffe0db1902e6b4e0c8c7df8c028cd0f4509e248ed13e0008bd3923df6f2",
+    _BUNDLED_VERSION: "07d2b5b341ca6ec990d603d0ad616dfb7722c59e04bdc8bcce0de254ba089f38",
+}
+CONTRACT_STATUS = "codex_app_server_without_environment"
+_TOKEN_FIELDS = ("access_token", "id_token", "account_id", "login_owner_id", "oauth_provenance")
+_BUNDLE_EXECUTABLE = Path("Contents/MacOS/codex")
+_SIGNER = 'anchor apple generic and identifier "codex" and certificate leaf[subject.OU] = "2DC432GLL2"'
+
+
+def validate(participant: dict) -> None:
+    version = participant.get("version")
+    if not isinstance(version, str) or version not in _DIGESTS:
+        raise RouteError("Codex requires a verified CLI version from the local guide.")
+    if participant.get("model") != MODEL or participant.get("reasoning_effort") != EFFORT:
+        raise RouteError(f"Codex requires {MODEL} with {EFFORT} reasoning effort.")
+    command = participant.get("command")
+    if not isinstance(command, list) or len(command) != 1 or not Path(command[0]).is_absolute():
+        raise RouteError("Set an absolute path to one Codex executable.")
+    auth = participant.get("auth")
+    if not isinstance(auth, dict) or auth.get("mode") != "chatgpt_file" or set(auth) != {"mode", "path"}:
+        raise RouteError("Codex requires chatgpt_file authentication and an explicit login file path.")
+
+
+def _auth_path(path: str, source_env: dict) -> Path:
+    if path.startswith("~/"):
+        home = source_env.get("HOME")
+        if not home or not Path(home).is_absolute():
+            raise RouteError("Cannot expand the selected Codex login path.")
+        return Path(home) / path[2:]
+    return Path(path)
+
+
+def _read_login(path: Path, minimum_seconds: float) -> tuple[dict, list[str]]:
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError
+            data = stream.read(65537)
+        if len(data) > 65536:
+            raise ValueError
+        source = json.loads(data)
+        tokens = source["tokens"]
+        last_refresh = source["last_refresh"]
+        if (source["auth_mode"] != "chatgpt" or source.get("OPENAI_API_KEY") or not isinstance(last_refresh, str)
+                or any(not isinstance(tokens[key], str) or not tokens[key] for key in _TOKEN_FIELDS[:3])):
+            raise ValueError
+        encoded = tokens["access_token"].split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+        expires_at = claims["exp"]
+        if type(expires_at) is not int or expires_at <= time.time() + minimum_seconds:
+            raise RouteError("The selected Codex login is near expiry. Refresh it in Codex and try again.")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UnicodeError):
+        raise RouteError("Cannot read a private ChatGPT login from the selected Codex file.") from None
+
+    selected = {key: tokens[key] for key in _TOKEN_FIELDS if key in tokens}
+    selected["refresh_token"] = ""
+    return {"auth_mode": "chatgpt", "last_refresh": last_refresh, "tokens": selected}, [
+        selected["access_token"], selected["id_token"]
+    ]
+
+
+def _copy_binary(source: Path, state: Path, version: str, workspace: Path,
+                 env: dict[str, str], cancel_event=None) -> Path:
+    if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        raise RouteError("The verified Codex CLI build requires macOS arm64.")
+    check_cancelled(cancel_event)
+    source = source.resolve()
+    if version == _BUNDLED_VERSION:
+        bundle = source.parent.parent.parent
+        if bundle.suffix != ".app" or source != bundle / _BUNDLE_EXECUTABLE:
+            raise RouteError("Select the Codex executable inside the signed Codex CLI application bundle.")
+        origin, target = bundle, state / "CodexCLI.app"
+        binary = target / _BUNDLE_EXECUTABLE
+    else:
+        if source.name == "codex.js":
+            # Resolve the native executable without running the npm launcher.
+            source = (source.parent.parent / "node_modules/@openai/codex-darwin-arm64/vendor/"
+                      "aarch64-apple-darwin/bin/codex").resolve()
+        origin, target = source, state / "codex"
+        binary = target
+    if not 0 < source.stat().st_size <= 512 * 1024 * 1024:
+        raise RouteError("The selected Codex executable is outside the supported size limit.")
+    commands = (
+        (["/usr/bin/ditto", str(origin), str(target)], "Cannot copy the signed Codex CLI."),
+        (["/usr/bin/codesign", "--verify", "--strict", "-R=" + _SIGNER, str(target)],
+         "The copied Codex CLI did not pass signature verification."),
+    )
+    for command, error in commands:
+        result = run_process(command, cwd=workspace, env=env, timeout=25, max_output_bytes=16384,
+                             cancel_event=cancel_event)
+        if result.status == "interrupted":
+            raise CollectionCancelled
+        if result.status != "ok":
+            raise RouteError(error)
+
+    with os.fdopen(os.open(binary, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 512 * 1024 * 1024:
+            raise RouteError("The copied bundle does not contain a supported Codex executable.")
+        digest = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            check_cancelled(cancel_event)
+            digest.update(block)
+        if digest.hexdigest() != _DIGESTS[version]:
+            raise RouteError("The selected Codex CLI build does not match the verified checksum.")
+    return binary
+
+
+def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
+                       env: dict[str, str], cancel_event=None) -> None:
+    result = run_process([str(executable), "debug", "models", "--bundled"], cwd=workspace, env=env,
+                         timeout=15, max_output_bytes=4 * 1024 * 1024, cancel_event=cancel_event)
+    if result.status == "interrupted":
+        raise CollectionCancelled
+    try:
+        if result.status != "ok":
+            raise ValueError
+        model, = (entry for entry in json.loads(result.stdout)["models"] if entry.get("slug") == MODEL)
+        if EFFORT not in {option["effort"] for option in model["supported_reasoning_levels"]}:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise RouteError("The bundled model catalog did not confirm the selected Codex model and effort.") from None
+
+    # The model's tool mode takes precedence over feature flags in this build.
+    model.update(tool_mode="direct", shell_type="disabled", apply_patch_tool_type=None,
+                 experimental_supported_tools=[], supports_search_tool=False)
+    catalog = codex_home / "council-models.json"
+    write_private(catalog, json.dumps({"models": [model]}))
+    write_private(codex_home / "config.toml", f"model_catalog_json = {json.dumps(str(catalog))}\n")
+
+
+def prepare(participant: dict, stage: int, workspace: Path, state: Path,
+            base_env: dict[str, str], source_env: dict[str, str], *, cancel_event=None) -> PreparedCommand:
+    validate(participant)
+    if stage not in (1, 2) or any(workspace.iterdir()):
+        raise RouteError("Codex requires an empty Council workspace in both rounds.")
+    check_cancelled(cancel_event)
+    codex_home = state / "codex-home"
+    codex_home.mkdir(mode=0o700)
+    env = {**base_env, "CODEX_HOME": str(codex_home)}
+    version = participant["version"]
+    executable = _copy_binary(Path(participant["command"][0]), state, version, workspace, env, cancel_event)
+    result = run_process([str(executable), "--version"], cwd=workspace, env=env,
+                         timeout=15, max_output_bytes=16384, cancel_event=cancel_event)
+    if result.status == "interrupted":
+        raise CollectionCancelled
+    if result.status != "ok" or result.stdout.strip() != f"codex-cli {version}":
+        raise RouteError("The verified Codex executable did not confirm its version.")
+    _write_tool_policy(executable, codex_home, workspace, env, cancel_event)
+    path = _auth_path(participant["auth"]["path"], source_env)
+    login, secrets = _read_login(path, participant.get("timeout_seconds", 240) + 60)
+    auth_file = codex_home / "auth.json"
+
+    @contextmanager
+    def use_login():
+        write_private(auth_file, json.dumps(login))
+        try:
+            yield None
+        finally:
+            auth_file.unlink(missing_ok=True)
+
+    return PreparedCommand(
+        [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")), str(executable), MODEL, EFFORT, str(stage)],
+        env, workspace, {"adapter": "codex_exec", "version": version, "binary_sha256": _DIGESTS[version],
+                         "model": MODEL, "model_evidence": "app-server thread configuration",
+                         "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
+                         "context_scope": "supplied_materials_only", "environment_access": "disabled"},
+        secrets, keep_raw_output=False, execution_guard=use_login,
+    )
+
+
+def parse(stdout: str, expected_model: str, stage: int) -> ParsedResponse:
+    try:
+        result = json.loads(stdout)
+        if (stage not in (1, 2) or set(result) != {"model", "reasoning_effort", "text"}
+                or result["model"] != expected_model or result["reasoning_effort"] != EFFORT
+                or not isinstance(result["text"], str) or not result["text"].strip()):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        raise RouteError("Codex returned an invalid response or different model settings.") from None
+    return ParsedResponse(result["text"].strip(), observed_models=[expected_model],
+                          warnings=["The app server confirms the selected model and effort. The output does not attest the served model."])
+
+
+def describe_failure(stdout: str, stderr: str, status: str) -> str:
+    if status == "timeout":
+        return "The Codex request reached its time limit."
+    if status == "output_limit":
+        return "The Codex response exceeded its size limit."
+    messages = {
+        "account": "Codex rejected the selected ChatGPT account or model.",
+        "unavailable": "The selected ChatGPT account cannot use the requested Codex model.",
+        "quota": "Codex reported a limit on requests for the selected account.",
+        "protocol": "Codex returned an unexpected app-server response.",
+        "policy": "Codex attempted an operation that Council does not permit.",
+    }
+    return messages.get(stderr.strip(), "Codex could not complete the selected request.")

@@ -22,12 +22,15 @@ from .context import ContextError, digest, freeze_repository, initial_context
 from .protocol import aggregate_rankings, anonymous_ballot, parse_review, review_prompt, stage1_prompt
 
 
+CONTEXT_ONLY_ROUTES = {"openai-compatible", "codex_exec"}
+
+
 def utc_now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
 def _public_route(participant: dict) -> dict:
-    fields = ("type", "command", "version", "model", "base_url", "timeout_seconds")
+    fields = ("type", "command", "version", "model", "reasoning_effort", "base_url", "timeout_seconds")
     route = {name: participant[name] for name in fields if name in participant}
     route["auth"] = dict(participant["auth"])
     route["fallback"] = "disabled"
@@ -58,7 +61,7 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
         root.mkdir(parents=True, mode=0o700)
         workspace, state = root / "workspace", root / "private"
         state.mkdir(mode=0o700)
-        if stage == 1 and participant["type"] != "openai-compatible":
+        if stage == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES:
             def copy_checked(source, destination):
                 check_cancelled(cancel_event)
                 return shutil.copy2(source, destination)
@@ -69,7 +72,7 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
         selected = dict(participant)
         command = None
         if participant["type"] != "openai-compatible":
-            command = resolve_command(participant["command"], node_launcher=True)
+            command = resolve_command(participant["command"], node_launcher=participant["type"] != "codex_exec")
             selected["command"] = command
         env = clean_environment(state, command)
         options = {"cancel_event": cancel_event} if cancel_event is not None else {}
@@ -130,7 +133,7 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
             record.update(stdout=process.stdout, stderr=process.stderr)
         if process.cleanup_error:
             record["cleanup_error"] = process.cleanup_error
-        if record["stage"] == 1 and participant["type"] != "openai-compatible":
+        if record["stage"] == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES:
             try:
                 unchanged = _snapshot_unchanged(
                     prepared.cwd, manifest, prepared.metadata.get("owned_workspace_files")
