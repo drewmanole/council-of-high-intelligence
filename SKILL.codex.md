@@ -20,29 +20,40 @@ an existing run. The runner calls the configured external models. The subagent
 is not a participant or chairman. Do not create one subagent per model.
 
 Give the subagent the resolved skill path, configuration, task, materials and
-private run path. Delegate preparation and preflight too when needed. Immediately
-continue useful work in the parent chat. Do not wait for model answers or run the
-foreground collection in the parent. If native delegation is unavailable, report
-that limitation. Do not silently replace this workflow with a blocking run.
-If no independent work remains, report pending state after the launch check.
+private run path. Delegate preparation and preflight when needed. If native
+delegation is unavailable, report that limitation. Both modes use the detached
+worker launched by `start`.
 
 Save the run path in the chat before delegation. Ask the subagent to send the
-launch receipt as soon as `start` acknowledges its independent worker. It may
-monitor saved status and send a completion notice while it remains active. Keep
-the receipt and run path available for later requests. Never make the subagent's
-lifetime the only owner of a collection.
+launch receipt as soon as `start` acknowledges worker startup. Select the mode
+from the user's request:
+
+- **Wait for the result (default).** Keep the parent turn open through both
+  rounds. Ask the same subagent to check `status` at bounded intervals. Report
+  the current stage and saved counts in progress messages. Use the user's
+  question to guide the final synthesis. Save and return that synthesis in this
+  turn.
+- **Background.** Use this mode when the user asks to run in the background
+  or to continue without waiting. Confirm startup and return the status and run
+  path. On a later request, inspect that run. The chat can stay idle after the
+  worker stops.
+
+While collection runs, show status before any other output. Give a preliminary
+opinion only if the user explicitly asks to receive it before the Council
+result. Label it as the parent Codex's preliminary opinion. Share individual
+saved answers before completion only on request and label them as individual
+answers.
 
 The receipt confirms worker startup. Before changing the selected worktree,
 its Git index, or the input materials, check `status` for `context_ready_at`.
-Continue independent work while the worker prepares the context. A run that
-ends before context preparation has no snapshot to preserve.
+The parent can do independent work while it waits for this check.
 
-Read status at natural checkpoints or on a completion notice. Before ending the
-parent turn, confirm a launch receipt or report that launch is unconfirmed. Do
-not wait for the whole collection merely to end the turn. A pending collection
-is not a completed Council answer. Do not promise an automatic chat reply after
-the parent turn ends. On the next request, inspect the same saved run first.
-Do not repeat provider calls to recover status or results.
+A status request returns the current state of the saved run. A request for its
+result waits for collection if it is still active, unless the user asks for the
+current state only. If the monitoring subagent ends early, resume that subagent
+on the same run when possible. If the host prevents a status check, report the
+last saved state and run path. Keep the same path for recovery. A status or
+result request never starts new model calls.
 
 ## 1. Resolve the task and routes
 
@@ -168,15 +179,21 @@ prepared snapshot. A managed hook blocks tool execution in peer review. See
 
 ## 3. Inspect evidence and synthesize as chairman
 
-Read the available artifacts for the saved run. If the worker has stopped and
-`pipeline_status` is `awaiting_chairman`, inspect `run.json`, `report.md`,
-`initial-context.txt` and `chairman.md`. For a user-stopped run, synthesize only
-on request. If no answer was saved, report the saved failure or interruption.
-If worker liveness is unknown, report the saved status and wait for confirmation
-before finalizing. If stage 3 is complete, use the saved synthesis.
+Use fresh saved status before starting a synthesis. For a detached run, require
+`worker_alive: false`, a terminal `job_status` (`finished`, `interrupted` or
+`failed`), and `pipeline_status: awaiting_chairman`. A saved answer, a report
+file or a subagent completion notice is evidence of progress. If the worker's
+state is unknown, report the last saved status and run path.
+
+If stage 3 is complete, return the saved synthesis. For an interrupted run,
+report the saved evidence and synthesize it only on request. If no participant
+answered, report the saved failures. An explicitly selected older foreground
+run has no worker lock. For that run, require a saved terminal collection
+status and `pipeline_status: awaiting_chairman` before writing a synthesis.
 
 The parent Codex performs verification and synthesis in the current chat.
-Inspect every saved answer and peer review. Session metadata includes per-stage
+Inspect `run.json`, `report.md`, `initial-context.txt` and `chairman.md`, including
+every saved answer and peer review. Session metadata includes per-stage
 route, timeout or failure status, input hash, label mapping, valid ballot count
 and ranking spread. Some adapters retain subprocess output. Antigravity keeps
 only the parsed answer and safe diagnostics.
@@ -191,9 +208,12 @@ Distinguish a defect, a hypothesis and a dismissed claim. Never claim an execute
 test based only on a model's output. Run a test only if it is separately authorized
 and appropriate for the user's review task.
 
-Answer in the user's language. Include these items:
+Start the synthesis with the saved collection status and the number of
+independent answers and valid reviews. State when fewer than two valid ballots
+leave the run without an aggregate rank. Answer in the user's language and
+include these items:
 
-- Actual participants/routes and complete, partial, or insufficient-quorum status.
+- Actual participants and routes.
 - Confirmed findings with severity, path/lines and concrete failure conditions,
   or an architecture recommendation with assumptions and tradeoffs.
 - Important dismissed/unverified claims with evidence and remaining disagreements.
@@ -208,7 +228,8 @@ have exactly `finding`, `sources` (participant IDs or `chairman` for a finding
 from the current Codex chat), `status` (`confirmed`,
 `dismissed`, `unverified`) and `evidence` (code locations and reasoning or the reason
 verification was impossible). Keep unverified findings visible. Have the
-subagent record stage 3 for the saved run with this command.
+same subagent record stage 3 for the saved run with this command. Resume it if
+it returned after collection.
 
 ```bash
 python3 "$SKILL_DIR/scripts/council.py" finalize \
@@ -217,11 +238,10 @@ python3 "$SKILL_DIR/scripts/council.py" finalize \
   --verification-file "$FINALIZE_INPUT/verification.json"
 ```
 
-Return the synthesis in the current chat. A run with
-`pipeline_status: awaiting_chairman` still needs stage 3. The `finalize` command
-returns `0` when it saves the synthesis and verification to the run directory.
-Read the saved result if another call has already completed stage 3. The
-collection status continues to show the results of stages 1 and 2.
+Return the final synthesis in the current chat after `finalize` saves it.
+If another call completed stage 3, use the saved synthesis. If saving fails,
+report the collection status, the save failure and the run path. The collection
+status continues to show the results of stages 1 and 2.
 
 ## Scope of this distribution
 

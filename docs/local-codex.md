@@ -4,8 +4,9 @@
 
 Use one `council` skill in the local Codex desktop app to review a diff or ask an
 architecture question. One native subagent launches the Python collection
-worker. The parent Codex keeps working and later verifies results in the same
-chat. This distribution needs no web app or separate paid chairman model.
+worker. By default, the parent Codex waits for collection and returns the
+synthesis in the same turn. Ask to run in the background to return to the
+result later.
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
 Background `start` also requires POSIX process sessions and advisory file locks.
@@ -168,6 +169,8 @@ Examples of one-skill requests:
 >
 > $council Should the payment retry worker share the ledger transaction?
 > Use the attached requirements and this repository as context.
+>
+> $council Run this architecture review in the background.
 
 For every `$council` invocation, the parent delegates its runner operation to
 exactly one native Codex subagent. For a new collection, that subagent prepares
@@ -175,15 +178,18 @@ the common question/materials, checks routes and calls `start`. For an existing
 run, it reads saved status/results. External models remain CLI or API seats in
 the Python runner. They are not replaced by Codex subagents.
 
-The parent immediately continues useful work. It records the selected run path
-in the chat before delegation. The launcher sends a receipt as soon as the
-worker acknowledges startup. The parent can work on other tasks while the
-worker captures the snapshot. Before changing the selected worktree, its Git
-index, or the input materials, wait until `status` supplies `context_ready_at`.
-The launcher can monitor status and notify the parent while
-active. The parent reads saved evidence when ready, verifies findings and writes
-the synthesis in this chat. Do not wait for the entire collection in the parent.
-If the host exposes no native delegation, report the limitation.
+Record the run path before delegation. The launcher sends a receipt as soon as
+the worker acknowledges startup. In the default mode, the parent keeps its turn
+open and the same subagent checks status until the worker stops. Progress
+updates show the stage and counts. Use a separate label for any preliminary
+Codex opinion that the user explicitly requests.
+
+In background mode, return the current status and run path after the launch
+check. A later status request reads that run. A later result request waits if
+collection is still active. Both modes use the same worker. Before changing
+the selected worktree, its Git index, or the input materials, wait until
+`status` supplies `context_ready_at`. If the host exposes no native delegation,
+report the limitation.
 
 The default configuration path is
 `~/.config/council/config.json`; use `COUNCIL_CONFIG` or an explicit request to
@@ -276,19 +282,16 @@ Then read status to confirm that the worker has stopped. The command records
 the request for the selected run and preserves any results already saved.
 The provider may still complete requests it already received.
 
-At natural work checkpoints, read status or act on a launcher completion notice.
-Before the parent ends its turn, confirm the receipt or explicitly report that
-launch is unconfirmed. If collection remains pending, return its path and state.
-On the next request, read that same run first. Do not create a new collection
-just because the launcher has ended or the previous parent turn is complete.
+Use the saved run path if startup is unconfirmed or the launcher ends early.
+If the host prevents a status check, return the last saved state and run path.
 
-When `pipeline_status` is `awaiting_chairman`, read the separate answers,
-reviews, failures and ranking evidence. Verify important claims against the
-selected repository and tests. Write the synthesis and verification to private
-input files for this attempt. Then call `finalize` to save `final.md` and
-`verification.json` in the run directory. The current chat remains the chairman.
-If an interrupted run has saved answers, an explicitly requested synthesis can
-use them while keeping the interruption and missing evidence visible.
+For a detached run, start synthesis when `worker_alive` is `false`, the job has
+a terminal status, and `pipeline_status` is `awaiting_chairman`. The parent reads
+the saved answers, reviews and failures, then verifies important claims. The
+subagent calls `finalize` to save `final.md` and `verification.json`. Publish the
+synthesis with the collection status and counts after the save succeeds. Two
+valid ballots are required for an aggregate rank. For an interrupted run,
+report saved evidence and synthesize it on explicit request.
 
 For explicit manual foreground use, replace `start` with `run`. Its existing
 arguments, artifacts and collection exit codes remain supported.

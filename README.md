@@ -13,11 +13,12 @@ rankings; the current Codex chat verifies code findings and writes the synthesis
 Failures remain visible and are excluded from rankings. There is no simulation,
 automatic provider/model switch or authentication/billing fallback.
 
-Each `$council` invocation delegates launch to one Codex subagent. The parent
-keeps working. The `start` command launches an independent collection worker.
-Use `status` and `results` to inspect saved work across requests. Completed
-answers and ballots are checkpointed as they arrive. Host shutdown and automatic
-chat wake-up still depend on the host; see the [local guide](docs/local-codex.md).
+Each `$council` invocation delegates runner operations to one Codex subagent.
+By default, the chat waits for both rounds and returns the saved synthesis in
+the same turn. Ask to run in the background to get a launch receipt and return
+to the result later. Both modes use `start` to launch an independent collection
+worker. Use `status` and `results` to inspect saved work. See the
+[local guide](docs/local-codex.md) for host limits.
 
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke

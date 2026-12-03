@@ -6,6 +6,10 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Wait for the Council synthesis in the current Codex turn by default.
+  Request background mode to return after the launch check.
+
 ### Added
 - Delegate Council collection to one Codex subagent. Read saved progress between
   turns and request cancellation with `stop`.
