@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Local Council entry point; no third-party Python dependencies."""
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+from council_runtime.common import RouteError
+from council_runtime.config import load_config
+from council_runtime.preflight import preflight
+from council_runtime.runner import finalize, run_council
+
+
+def main() -> int:
+    if sys.version_info < (3, 11):
+        sys.exit("Council requires Python 3.11 or newer")
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="collect parallel answers/reviews and hand stage 3 to Codex")
+    run.add_argument("--config", type=Path, required=True)
+    run.add_argument("--mode", choices=("review", "architecture"), required=True)
+    run.add_argument("--question-file", type=Path, required=True)
+    run.add_argument("--repo", type=Path)
+    run.add_argument("--diff", metavar="BASE", help="review tracked working-tree differences from this commit")
+    run.add_argument("--material", type=Path, action="append", default=[], help="UTF-8 context file; repeatable")
+    run.add_argument("--include", action="append", default=[], help="add an untracked file to CLI snapshots; repeatable")
+    run.add_argument("--output", type=Path, required=True, help="new private run directory; must not already exist")
+    validate = commands.add_parser("validate-config", help="check schema and audited contract, without invoking providers")
+    validate.add_argument("--config", type=Path, required=True)
+    check = commands.add_parser("preflight", help="check local participant readiness without provider calls")
+    check.add_argument("--config", type=Path, required=True)
+    finish = commands.add_parser("finalize", help="record the current Codex chat's synthesis and verification")
+    finish.add_argument("--run-dir", type=Path, required=True)
+    finish.add_argument("--synthesis-file", type=Path, required=True)
+    finish.add_argument("--verification-file", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.command == "validate-config":
+            config = load_config(args.config)
+            print(json.dumps({"status": "valid", "participants": len(config["participants"]), "provider_calls": 0}))
+            return 0
+        if args.command == "preflight":
+            result = preflight(load_config(args.config))
+            print(json.dumps(result))
+            return 0 if result["status"] == "ready" else 2
+        if args.command == "finalize":
+            result = finalize(args.run_dir.resolve(), args.synthesis_file.resolve(), args.verification_file.resolve())
+        else:
+            config = load_config(args.config)
+            result = run_council(
+                config, question=args.question_file.read_text(encoding="utf-8"), mode=args.mode,
+                repo=args.repo.resolve() if args.repo else None, materials=[p.resolve() for p in args.material],
+                diff_ref=args.diff, include=args.include, output=args.output.resolve(),
+            )
+        print(json.dumps({"status": result["status"], "pipeline_status": result["pipeline_status"],
+                          "chairman": result["chairman"]["status"], "counts": result["counts"]}))
+        if args.command == "finalize":
+            return 0
+        return 0 if result["status"] == "complete" else (3 if result["status"] == "failed" else 2)
+    except (RouteError, OSError, ValueError, TypeError) as exc:
+        print(f"Council error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Council interrupted; inspect any checkpoint in the run directory", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

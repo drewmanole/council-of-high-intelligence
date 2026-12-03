@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "chairman": {"type": "codex-chat"},
+  "participants": [
+    {
+      "id": "seat-venice-kimi",
+      "type": "opencode",
+      "command": ["opencode"],
+      "version": "2.4.4",
+      "model": "venice/kimi-k3-1-pro",
+      "auth": {"mode": "env", "env": "VENICE_API_KEY"},
+      "timeout_seconds": 240
+    },
+    {
+      "id": "seat-google-gemini",
+      "type": "gemini",
+      "command": ["gemini"],
+      "version": "0.72.0",
+      "model": "gemini-3.8-flash",
+      "auth": {"mode": "api_key", "env": "GEMINI_API_KEY"},
+      "timeout_seconds": 240
+    },
+    {
+      "id": "seat-api-context",
+      "type": "openai-compatible",
+      "base_url": "https://api.example.invalid/v1",
+      "model": "replace-with-an-explicit-provider-model-id",
+      "auth": {"mode": "env", "env": "COUNCIL_CONTEXT_API_KEY"},
+      "max_tokens": 4096,
+      "timeout_seconds": 240
+    }
+  ]
+}

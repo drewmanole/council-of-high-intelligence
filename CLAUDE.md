@@ -1,13 +1,21 @@
 # Council of High Intelligence
 
+## Local Codex distribution
+
+`SKILL.codex.md` and `scripts/council_runtime/` intentionally use a separate,
+executable Karpathy protocol for real-model review and architecture work.
+Do not mirror the legacy persona simulation/fallback/weighted-stance behavior
+into this path. Its protocol is tested by `python3 -m unittest discover -s tests -v`.
+See `docs/local-codex.md` and `NOTICE.md`. Other host protocols remain upstream.
+
 ## Architecture
 
 - `SKILL.md` — coordinator protocol with execution sequence, modes, and verdict templates (canonical — feature changes land here first, then get mirrored)
-- `SKILL.codex.md` — Codex-specific council coordinator protocol (compressed mirror of SKILL.md)
+- `SKILL.codex.md` — local Codex real-model protocol; intentional exception to host parity
 - `SKILL.gemini.md` — Gemini CLI-specific council coordinator protocol (compressed mirror of SKILL.md)
 - `SKILL.opencode.md` — opencode-specific council coordinator protocol (mirror of SKILL.md)
 - `agents/council-*.md` — 18 member personas with YAML frontmatter
-- `install.sh` — installs to `~/.claude/`, optionally `~/.codex/skills/council/`, `~/.gemini/extensions/council-of-high-intelligence/`, and `~/.config/opencode/`
+- `install.sh` — installs to `~/.claude/`, optionally `~/.agents/skills/council/`, `~/.gemini/extensions/council-of-high-intelligence/`, and `~/.config/opencode/`
 - `configs/` — provider/model routing templates
 - `demos/` — example prompts and scoring rubric
 - `scripts/` — validation checklist

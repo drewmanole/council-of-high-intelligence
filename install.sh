@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_VERSION="$(sed -nE 's/^## \[([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p' "${SCRIPT_DIR}/CHANGELOG.md" 2>/dev/null | head -1 || true)"
 PROJECT_VERSION="${PROJECT_VERSION:-0.0.0}"
 CLAUDE_DIR="${HOME}/.claude"
-CODEX_DIR="${HOME}/.codex"
+CODEX_DIR="${HOME}/.agents"
 GEMINI_DIR="${HOME}/.gemini"
 OPENCODE_DIR="${HOME}/.config/opencode"
 DRY_RUN=false
@@ -25,7 +25,7 @@ Install Council of High Intelligence into Claude Code, Codex, Gemini CLI, and/or
 
 Options:
   --claude-dir PATH    Target Claude config directory (default: ~/.claude)
-  --codex-dir PATH     Target Codex config directory (default: ~/.codex)
+  --codex-dir PATH     Parent of the Codex skills directory (default: ~/.agents)
   --gemini-dir PATH    Target Gemini config directory (default: ~/.gemini)
   --opencode-dir PATH  Target opencode config directory (default: ~/.config/opencode)
   --codex              Also install a Codex-compatible council skill
@@ -233,6 +233,8 @@ if [[ "${INSTALL_CODEX}" == true ]]; then
   CODEX_AGENTS_DEST_DIR="${CODEX_SKILL_DEST_DIR}/agents"
   CODEX_SCRIPTS_DEST_DIR="${CODEX_SKILL_DEST_DIR}/scripts"
   CODEX_CONFIGS_DEST_DIR="${CODEX_SKILL_DEST_DIR}/configs"
+  CODEX_DOCS_DEST_DIR="${CODEX_SKILL_DEST_DIR}/docs"
+  CODEX_RUNTIME_DEST_DIR="${CODEX_SCRIPTS_DEST_DIR}/council_runtime"
 
   echo "Codex target directory: ${CODEX_DIR}"
   echo "Creating Codex destination directories..."
@@ -240,6 +242,7 @@ if [[ "${INSTALL_CODEX}" == true ]]; then
 
   echo "Installing Codex council skill..."
   run_cmd install -m 0644 "${SCRIPT_DIR}/SKILL.codex.md" "${CODEX_SKILL_DEST}"
+  run_cmd install -m 0644 "${SCRIPT_DIR}/metadata.codex.yaml" "${CODEX_SKILL_DEST_DIR}/metadata.yaml"
 
   echo "Installing Codex council agents..."
   codex_agents_installed=0
@@ -250,13 +253,18 @@ if [[ "${INSTALL_CODEX}" == true ]]; then
 
   echo "Installing Codex council scripts..."
   codex_scripts_installed=0
-  shopt -s nullglob
-  codex_script_files=("${SCRIPT_DIR}"/scripts/detect-*.sh)
-  shopt -u nullglob
-  for script_file in "${codex_script_files[@]}"; do
-    run_cmd install -m 0755 "${script_file}" "${CODEX_SCRIPTS_DEST_DIR}/"
+  run_cmd install -m 0755 "${SCRIPT_DIR}/scripts/council.py" "${CODEX_SCRIPTS_DEST_DIR}/"
+  run_cmd mkdir -p "${CODEX_RUNTIME_DEST_DIR}" "${CODEX_CONFIGS_DEST_DIR}" "${CODEX_DOCS_DEST_DIR}"
+  for script_file in "${SCRIPT_DIR}"/scripts/council_runtime/*.py; do
+    run_cmd install -m 0644 "${script_file}" "${CODEX_RUNTIME_DEST_DIR}/"
     ((codex_scripts_installed+=1))
   done
+  ((codex_scripts_installed+=1))
+  for doc_file in "${SCRIPT_DIR}"/docs/*.md; do
+    run_cmd install -m 0644 "${doc_file}" "${CODEX_DOCS_DEST_DIR}/"
+  done
+  run_cmd install -m 0644 "${SCRIPT_DIR}/LICENSE" "${SCRIPT_DIR}/NOTICE.md" "${CODEX_SKILL_DEST_DIR}/"
+  run_cmd install -m 0644 "${SCRIPT_DIR}/configs/council.local.example.json" "${SCRIPT_DIR}/configs/council.api.example.json" "${CODEX_CONFIGS_DEST_DIR}/"
 
   codex_configs_installed=0
   if [[ "$COPY_CONFIGS" == true ]]; then
@@ -429,4 +437,4 @@ if [[ "${INSTALL_OPENCODE}" == true ]]; then
   fi
 fi
 
-echo "Restart your CLI client(s) and use /council to convene the council."
+echo "Refresh the client skill list. In Codex, enter \$council. In other clients, enter /council."

@@ -108,9 +108,9 @@ grep -q "Kill Criteria" SKILL.md || fail "Kill Criteria section missing in SKILL
 grep -q "Concrete Next Step" SKILL.md || fail "Concrete Next Step section missing in SKILL.md (issue #21)"
 pass "Verdict actionability sections present in SKILL.md (Acceptable Compromises / Kill Criteria / Concrete Next Step)"
 
-grep -q "Acceptable Compromises" SKILL.codex.md || fail "Acceptable Compromises missing in SKILL.codex.md (issue #21)"
-grep -q "Kill Criteria" SKILL.codex.md || fail "Kill Criteria missing in SKILL.codex.md (issue #21)"
-grep -q "Concrete Next Step" SKILL.codex.md || fail "Concrete Next Step missing in SKILL.codex.md (issue #21)"
+grep -qi "acceptable compromises" SKILL.codex.md || fail "Acceptable compromises missing in SKILL.codex.md (issue #21)"
+grep -qi "kill criteria" SKILL.codex.md || fail "Kill criteria missing in SKILL.codex.md (issue #21)"
+grep -qi "concrete next step" SKILL.codex.md || fail "Concrete next step missing in SKILL.codex.md (issue #21)"
 pass "Verdict actionability sections present in SKILL.codex.md"
 
 # OpenAI-compatible API archetype (issue #16) — must be wired in dispatch + routing
@@ -127,7 +127,7 @@ grep -q "Session Metadata" SKILL.md || fail "Session Metadata block missing in S
 grep -q "schema_version: 1" SKILL.md || fail "schema_version: 1 marker missing in SKILL.md Session Metadata (issue #7)"
 pass "Session Metadata schema wired in SKILL.md"
 
-grep -q "Session Metadata\|session metadata\|session_metadata" SKILL.codex.md || fail "Session Metadata missing in SKILL.codex.md (issue #7)"
+grep -qi "session metadata\|session_metadata" SKILL.codex.md || fail "Session metadata missing in SKILL.codex.md (issue #7)"
 pass "Session Metadata referenced in SKILL.codex.md"
 
 # --- SKILL.gemini.md parity checks ---
@@ -156,17 +156,21 @@ grep -q "Session Metadata\|session metadata\|session_metadata" SKILL.gemini.md |
 pass "Session Metadata referenced in SKILL.gemini.md"
 
 # --- Structured stance / weighted tally parity (PR #36) ---
-# All three coordinator files must carry the STANCE line, the Vote Tally
-# verdict field, and the 1.5x domain-weight seat. This is the check that
-# would have caught the Gemini regression.
+# Legacy persona hosts carry weighted STANCE votes. Codex intentionally uses
+# the executable Karpathy protocol and strict complete preference rankings.
 
-for skill_file in SKILL.md SKILL.codex.md SKILL.gemini.md; do
+for skill_file in SKILL.md SKILL.gemini.md; do
   grep -q "STANCE:" "${skill_file}" || fail "Structured STANCE line missing in ${skill_file} (PR #36)"
   grep -q "Vote Tally" "${skill_file}" || fail "Vote Tally verdict field missing in ${skill_file} (PR #36)"
   grep -q "1\.5" "${skill_file}" || fail "1.5x domain-weight seat missing in ${skill_file} (PR #36)"
   grep -q "2/3" "${skill_file}" || fail "2/3 consensus threshold missing in ${skill_file} (PR #36)"
 done
-pass "Structured stance + weighted tally present in all three SKILL files"
+pass "Structured stance + weighted tally present in legacy persona hosts"
+
+[[ -f scripts/council.py && -f scripts/council_runtime/runner.py ]] || fail "Codex executable runtime missing"
+grep -q "finalize" SKILL.codex.md || fail "Codex chairman finalization missing"
+grep -q "single\|just one model" SKILL.codex.md || fail "Codex minority finding verification missing"
+pass "Codex executable protocol present (behavior tested by tests/)"
 
 # NOTE: SKILL.opencode.md is existence/lint/install-guarded only for now. It was
 # authored from a pre-v1.2.0 base and still lacks E3 (reasoning_method), E9

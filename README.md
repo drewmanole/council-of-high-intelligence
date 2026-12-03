@@ -1,5 +1,29 @@
 # Council of High Intelligence
 
+## Local Codex distribution
+
+This source package extends upstream commit
+`fe66500239c88034d9badf53b5c4cff95e3d4329` for local Codex on macOS.
+The original MIT license and attribution are retained; see [NOTICE.md](NOTICE.md).
+
+The Codex path now runs real, explicitly configured OpenCode/Venice and Google
+Gemini CLI models, plus optional context-only OpenAI-compatible API participants.
+Independent answers run in parallel; fresh anonymous peer reviews produce validated
+rankings; the current Codex chat verifies code findings and writes the synthesis.
+Failures remain visible and are excluded from rankings. There is no simulation,
+automatic provider/model switch or authentication/billing fallback.
+
+**Start with [the local Codex guide](docs/local-codex.md).** Run
+`./install.sh --codex-only`, configure the two explicit routes, then invoke
+`$council` in your local Codex project. Python 3.11+ is required; the runner has no
+third-party Python dependencies. Audited CLI contracts are OpenCode 2.4.4 and
+Gemini CLI 0.72.0; unsupported versions fail closed.
+
+The material below documents the preserved upstream persona workflows for other
+hosts. Its automatic routing, simulation and legacy mode flags do **not** apply
+to the local Codex runner. Cloning upstream as shown below does not obtain these
+local changes; install this source package to use them.
+
 <p align="center">
   <img src="assets/header.jpeg" alt="Council of High Intelligence" width="800">
 </p>
@@ -39,19 +63,18 @@ Then convene the full council, a faster panel, or a two-member dialectic:
 /council --duo Should we use microservices or a monolith?
 ```
 
-For Codex, Gemini CLI, or OpenCode, clone once and use the matching installer flag:
+For the upstream Gemini CLI or OpenCode host workflows, clone once and use the matching installer flag:
 
 ```bash
 git clone https://github.com/0xNyk/council-of-high-intelligence.git
 cd council-of-high-intelligence
 
-./install.sh --codex-only
 ./install.sh --gemini-only
 ./install.sh --opencode-only
 ```
 
-Restart the target client after installation. The command remains `/council` on every
-supported host.
+Refresh the target client's skill list after installation. These upstream host
+workflows use `/council`; the local Codex distribution above uses `$council`.
 
 ## Use it for the decision boundary
 

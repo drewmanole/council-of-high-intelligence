@@ -52,3 +52,16 @@ jobs:
 
       - name: Council simulation checklist (drift guard)
         run: ./scripts/council-simulation-checklist.sh
+
+      - name: Local Codex runtime tests (offline)
+        run: python3 -m unittest discover -s tests -v
+
+  macos-process-and-context:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Test subprocess cleanup and Git context
+        env:
+          PYTHONPATH: tests
+        run: python3 -m unittest -v test_common test_context
