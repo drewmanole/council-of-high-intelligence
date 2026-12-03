@@ -437,4 +437,4 @@ if [[ "${INSTALL_OPENCODE}" == true ]]; then
   fi
 fi
 
-echo 'Refresh the client skill list. In Codex invoke $council; other hosts retain /council.'
+echo "Refresh the client skill list. In Codex, enter \$council. In other clients, enter /council."
