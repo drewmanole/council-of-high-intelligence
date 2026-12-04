@@ -2,20 +2,59 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 class RouteError(Exception):
     """An explicit route cannot be used safely; never select a replacement."""
+
+
+class CollectionCancelled(Exception):
+    """The user stopped collection before the next operation."""
+
+
+def check_cancelled(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise CollectionCancelled
+
+
+@contextmanager
+def state_lock(output: Path, *, blocking: bool = True):
+    """Serialize changes to saved results without changing worker ownership."""
+    if fcntl is None:
+        raise RouteError("Council state updates require POSIX advisory locks")
+    fd = os.open(output / "state.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RouteError("Council state.lock must be a regular file")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if blocking:
+                raise
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
 
 
 @dataclass
@@ -25,6 +64,10 @@ class PreparedCommand:
     cwd: Path
     metadata: dict = field(default_factory=dict)
     secrets: list[str] = field(default_factory=list, repr=False)
+    stdin_format: str = "text"
+    keep_raw_output: bool = True
+    parse_response: Callable[[str, str, int], ParsedResponse] | None = None
+    execution_guard: Callable[[], AbstractContextManager[int | None]] | None = None
 
 
 @dataclass
@@ -150,10 +193,15 @@ def _cleanup_process(proc: subprocess.Popen) -> str | None:
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
     timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
+    cancel_event=None, stdin_format: str = "text", pass_fds: tuple[int, ...] = (),
 ) -> ProcessResult:
+    if stdin_format == "antigravity_ndjson":
+        prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
+    elif stdin_format != "text":
+        raise RouteError("Unsupported subprocess input format")
     capture = capture_process(
         argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
-        timeout=timeout, max_output_bytes=max_output_bytes,
+        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event, pass_fds=pass_fds,
     )
     return ProcessResult(
         capture.stdout.decode("utf-8", "replace"), capture.stderr.decode("utf-8", "replace"),
@@ -163,15 +211,17 @@ def run_process(
 
 def capture_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], input_bytes: bytes | None = None,
-    timeout: float, max_output_bytes: int,
+    timeout: float, max_output_bytes: int, cancel_event=None, pass_fds: tuple[int, ...] = (),
 ) -> CapturedProcess:
     """Collect binary output from both pipes. Limit time and total output."""
     started = time.monotonic()
     deadline = started + timeout
+    if cancel_event is not None and cancel_event.is_set():
+        return CapturedProcess(b"", b"", None, "interrupted", 0.0, None)
     proc = subprocess.Popen(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if input_bytes is None else subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, start_new_session=True, shell=False,
+        stderr=subprocess.PIPE, start_new_session=True, shell=False, pass_fds=pass_fds,
     )
     output = {"stdout": bytearray(), "stderr": bytearray()}
     pending = memoryview(input_bytes or b"")
@@ -188,6 +238,9 @@ def capture_process(
             elif proc.stdin is not None:
                 proc.stdin.close()
             while selector.get_map():
+                if cancel_event is not None and cancel_event.is_set():
+                    status = "interrupted"
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     status = "timeout"
@@ -216,13 +269,20 @@ def capture_process(
                 if status != "ok":
                     break
             if status == "ok":
-                try:
-                    proc.wait(timeout=max(0.001, deadline - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    status = "timeout"
-                else:
-                    if proc.returncode:
-                        status = "process_error"
+                while proc.poll() is None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        status = "interrupted"
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        status = "timeout"
+                        break
+                    try:
+                        proc.wait(timeout=min(0.1, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
+                if status == "ok" and proc.returncode:
+                    status = "process_error"
     finally:
         try:
             cleanup_error = _cleanup_process(proc)
@@ -238,10 +298,13 @@ def capture_process(
     )
 
 
-def verify_version(command: list[str], expected: str, cwd: Path, env: dict[str, str]) -> str:
+def verify_version(command: list[str], expected: str, cwd: Path, env: dict[str, str], *, cancel_event=None) -> str:
     if not re.fullmatch(r"\d+\.\d+\.\d+", expected):
         raise RouteError("An exact audited CLI version is required")
-    result = run_process([*command, "--version"], cwd=cwd, env=env, timeout=15, max_output_bytes=16384)
+    options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+    result = run_process([*command, "--version"], cwd=cwd, env=env, timeout=15, max_output_bytes=16384, **options)
+    if result.status == "interrupted":
+        raise CollectionCancelled
     versions = re.findall(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![\w.+-])", result.stdout.strip())
     if result.status != "ok" or versions != [expected]:
         raise RouteError(f"CLI version contract mismatch; required {expected}; no provider call made")

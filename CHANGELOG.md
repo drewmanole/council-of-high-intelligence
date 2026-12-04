@@ -6,10 +6,35 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- Use the order of the peer critiques to rank each answer.
+- Wait for the Council synthesis in the current Codex turn by default.
+  Request background mode to return after the launch check.
+
 ### Added
+- Read selected local text files in both rounds through OpenCode, Antigravity,
+  and Codex CLI.
+- Run a context-only Astra High participant through the verified Codex CLI
+  with a current ChatGPT sign-in.
+- Delegate Council collection to one Codex subagent. Read saved progress between
+  turns and request cancellation with `stop`.
+- Run both Council rounds through Antigravity CLI 1.5.23 with a dedicated
+  Google profile. Limit file access to the snapshot in the first round and
+  deny tool calls in peer review.
+- Refresh Antigravity policy files while retaining the Google account state.
 - **Roster validation drift guard** — `scripts/validate-roster.py`, wired into CI. Runs 166 structural checks that `SKILL.md` prose and `agents/*.md` frontmatter describe the same council: profile sizes and enumerated member lists against `profiles:` tags, polarity pairs resolvable/mutual/mirrored in the Polarity Pairs list, `reasoning_method` uniqueness (DMAD), triad references, and roster-table parity. Panel selection reads the frontmatter while the coordinator reads the prose, so drift silently seats the wrong members with no visible error. Complements `council-simulation-checklist.sh`, which greps for protocol features rather than checking roster consistency.
 
 ### Fixed
+- Count a ballot once when it repeats an identical ranking field.
+- Check the complete prompt size before each Antigravity request and report
+  inputs that are too large or incomplete.
+- Accept valid peer review ballots with extra top-level fields.
+- Connect the isolated Antigravity profile to the user's default keychain on
+  macOS. Check access before Antigravity starts.
+- Match the Antigravity policy receipt to the CLI response. Check profile and
+  account access when interactive sign-in finishes.
+- Report Council preparation failures with the failed input or check. Preserve
+  saved answers after interruption and serialize writes to the final result.
 - **`codex_exec` seats failed outside a git repo and could hang on stdin (#84)** — `codex exec` now runs with `--skip-git-repo-check` and `</dev/null` in `SKILL.md` and `SKILL.opencode.md`, so `/council` works from any directory and a seat can no longer wait on an open stdin.
 - **`openai_compatible_api` seats returned empty or truncated answers from reasoning models (#82)** — `max_tokens` raised from 1200 to 4000 and the per-seat timeout from 90 s to 240 s in all four `SKILL*.md` variants, so reasoning models can finish thinking and still produce a visible answer instead of silently falling back to Anthropic.
 - **Socrates/Watts polarity pair was missing from the Polarity Pairs list** — mutual in frontmatter and present in the duo table, but absent from the list the coordinator reads. Added to `SKILL.md` and `SKILL.opencode.md`.

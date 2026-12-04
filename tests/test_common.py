@@ -1,6 +1,7 @@
 """Real local subprocess checks, with no provider CLIs or credentials."""
 
 import errno
+import json
 import os
 from pathlib import Path
 import signal
@@ -8,12 +9,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.common import (  # noqa: E402
+    CollectionCancelled,
     RouteError,
     clean_environment,
     redact,
@@ -92,6 +95,15 @@ class CommonTests(unittest.TestCase):
         self.assertIn("INPUT_BYTES=1048576", result.stdout)
         self.assertEqual(result.stdout.count("O"), 262144)
         self.assertEqual(result.stderr, "E" * 262144)
+
+    def test_antigravity_prompt_is_one_utf8_record(self):
+        prompt = "Review the café.\nDo not run commands.\n"
+        result = self.run_stub("import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+                               prompt=prompt, stdin_format="antigravity_ndjson", timeout=2)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.stdout.count("\n"), 1)
+        self.assertIn("café", result.stdout)
+        self.assertEqual(json.loads(result.stdout), {"event": "user", "message": {"content": prompt}})
 
     @unittest.skipUnless(os.name == "posix", "process-group lifecycle is POSIX-specific")
     def test_timeout_kills_child_holding_pipe_after_parent_exit(self):
@@ -221,6 +233,33 @@ class CommonTests(unittest.TestCase):
             with self.subTest(version=version), self.assertRaises(RouteError):
                 verify_version([sys.executable, "-c", f"open({str(marker)!r},'w').close()"], version, self.root, self.env)
         self.assertFalse(marker.exists())
+
+    def test_cancellation_stops_a_running_version_check(self):
+        marker = self.root / "version-check-started"
+        cancelled = threading.Event()
+        command = [sys.executable, "-c", (
+            "import pathlib,time\n"
+            f"pathlib.Path({str(marker)!r}).touch()\n"
+            "time.sleep(6)\n"
+            "print('1.2.3')\n"
+        )]
+
+        def stop_after_start():
+            deadline = time.monotonic() + 3
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            cancelled.set()
+
+        requester = threading.Thread(target=stop_after_start)
+        requester.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaises(CollectionCancelled):
+                verify_version(command, "1.2.3", self.root, self.env, cancel_event=cancelled)
+        finally:
+            requester.join(timeout=4)
+        self.assertTrue(marker.is_file())
+        self.assertLess(time.monotonic() - started, 4)
 
     def test_command_resolution_rejects_shell_string_and_preserves_launcher(self):
         link = self.root / "provider-launcher"

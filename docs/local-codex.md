@@ -2,21 +2,26 @@
 
 ## Scope and requirements
 
-Use one `council` skill in the local Codex desktop app on macOS to review a diff
-or ask an architecture question. This distribution adds a small Python runner
-inside the upstream project; it does not require a web app, server, package
-manager for Python, or a separate paid chairman model.
+Use one `council` skill in the local Codex desktop app to review a diff, ask an
+architecture question, or compare options against supplied sources. One native
+subagent launches the Python collection
+worker. By default, the parent Codex waits for collection and returns the
+synthesis in the same turn. Ask to run in the background to return to the
+result later.
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
-The audited contracts are OpenCode **2.4.4** and Google Gemini CLI **0.72.0**.
+Background `start` also requires POSIX process sessions and advisory file locks.
+The checked CLI versions are OpenCode **2.4.4**, Google Gemini CLI **0.72.0**,
+and Google Antigravity CLI **1.5.23**.
 Version mismatches are errors, not a reason to relax tool restrictions or
 automatically upgrade the user's tools. Use separate installations if necessary.
 The maintained Google model in this distribution is **`gemini-3.8-flash`**; see
 [the Google contract](gemini-contract.md) for its strict routing configuration.
 
-Local checks use fixtures on macOS. Production authentication, provider access,
-and skill discovery in Codex Desktop still need a live check. See
-[validation](validation.md) for the earlier contract probes.
+The original contract checks used fixtures on macOS. New background-worker
+checks use fixtures on Linux. Neither establishes Codex Desktop integration or
+live provider access. See [validation](validation.md) for the earlier probes and
+the validation limits below.
 
 ## Package setup
 
@@ -31,6 +36,13 @@ python3 scripts/council.py --help
 To make the skill available in Codex, install the checked `council` folder with
 your skill manager. Select `council` in the Codex skill list or enter `$council`
 in a local project chat. [OpenAI skill locations](https://learn.chatgpt.com/docs/build-skills).
+
+### Known Skillshare installation block
+
+Skillshare 0.37.0 reports `subprocess.Popen` at `HIGH` in the shared process
+runner and the background worker launcher. Both calls pass an argument list
+with `shell=False`. Keep the strict audit at `HIGH`. Install only after
+`skillshare-checked` scans all files and accepts the package.
 
 Copy one of the examples from `configs/` to `~/.config/council/config.json`.
 Edit the copy before a run. For each participant, select the model and one
@@ -90,9 +102,90 @@ OAuth refreshes in the temporary home are not written back to the source file;
 if existing credentials cease working, reauthenticate separately. There is no
 browser/login or API-key fallback in the runner.
 
-The current `agy` CLI was researched, but this minimal distribution does not
-claim an audited per-run isolation/routing contract for it. Choosing `type: agy`
-is an explicit unsupported-route error; no automatic switch to `gemini` occurs.
+### Antigravity CLI
+
+Use `configs/council.antigravity.example.json` for an Antigravity and OpenCode
+panel. For Antigravity, select the official `agy` 1.5.23 executable and an
+absolute path for a separate Council profile. Run this command from the skill
+directory and select your personal Google account in the CLI.
+
+```bash
+python3 scripts/council.py agy-login \
+  --profile "$HOME/.config/council/agy-profile" \
+  --command /absolute/path/to/agy
+```
+
+Set `auth.mode` to `google_subscription` and `auth.profile_home` to this
+profile path. Add `--list-models` to the same command to list model slugs
+for that profile. Use the slug for your selected model in `model`.
+After interactive sign-in, `agy-login` checks the profile and uses `agy usage`
+to check account access. This check sends no prompt. The account can still lack
+access to the selected model.
+
+To update an existing profile, refresh its policy files, or reconnect the
+default keychain on macOS, run:
+
+```bash
+python3 scripts/council.py agy-profile refresh \
+  --profile "$HOME/.config/council/agy-profile"
+```
+
+Before the first update of a version 1 profile, close all `agy` sessions and
+stop Council runs that use that profile. Later versions use a profile lock.
+If the profile is busy, finish those sessions before you refresh it. Repeat the
+refresh if an interruption left the last update incomplete. The command updates
+Council's managed files and retains the existing account and settings.
+
+On macOS, `agy-login` and `agy-profile refresh` link the profile's
+`Library/Keychains/login.keychain-db` to the user's default keychain.
+Credentials stay in the existing keychain. Council checks that macOS can
+find that keychain from the isolated profile. It checks this during
+`preflight` and before a model call. If the check fails, the Antigravity
+route is unavailable. Other participants can still run. Linux uses the
+existing profile setup.
+
+The local `preflight` checks the executable and managed profile. The CLI
+reports model access and quota failures during collection. Council sets
+`useG1Credits` to `false` and uses account sign-in.
+
+The adapter permits reads inside the copied snapshot. In a normal run, peer
+review blocks all tool calls. In selected-file mode, both rounds allow reads
+of the listed snapshot files. Antigravity can still show other built-in tools
+to the model. See
+[the Antigravity contract](antigravity-contract.md) for the checks and limits.
+
+### Codex CLI participant
+
+On macOS arm64, the verified Codex CLI can use an existing ChatGPT sign-in.
+Add this participant to the list:
+
+```json
+{
+  "id": "seat-codex-astra",
+  "type": "codex_exec",
+  "command": ["/opt/homebrew/bin/codex"],
+  "version": "0.173.0",
+  "model": "gpt-6.2-astra",
+  "reasoning_effort": "high",
+  "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"},
+  "timeout_seconds": 240
+}
+```
+
+Council verifies the executable signature, checksum and version. It resolves
+the native executable in the global npm installation. The signed CLI bundle
+from ChatGPT Desktop at version `0.173.0-alpha.4.1` is also supported when
+selected explicitly. An unverified build is unavailable.
+The file must contain a current ChatGPT sign-in. Council gives the CLI a
+temporary copy of the required login data without a refresh token. It removes
+the copy when the call ends. Refresh the sign-in in Codex if it expires.
+
+Both rounds use a new app-server session with environment access disabled.
+Supply inline source excerpts with `--material`. In selected-file mode,
+Council exposes only `read_material` to this participant. The function reads
+bounded ranges from the private snapshot. Council verifies the session model,
+effort, and permitted read events.
+Preflight checks local readiness. The model request checks account access.
 
 ### Direct API participant
 
@@ -115,15 +208,34 @@ Examples of one-skill requests:
 
 > $council Review my working-tree diff against HEAD. Verify important findings
 > against callers, including findings raised by only one participant.
-
+>
 > $council Review this branch against its merge-base with main.
-
+>
 > $council Should the payment retry worker share the ledger transaction?
 > Use the attached requirements and this repository as context.
+>
+> $council Run this architecture review in the background.
 
-Codex writes the common question/materials once, runs the script, reads the
-results, verifies findings and synthesizes in the same chat. The Python runner
-does not create a second Codex session. The default configuration path is
+For every `$council` invocation, the parent delegates its runner operation to
+exactly one native Codex subagent. For a new collection, that subagent prepares
+the common question/materials, checks routes and calls `start`. For an existing
+run, it reads saved status/results. External models remain CLI or API seats in
+the Python runner. They are not replaced by Codex subagents.
+
+Record the run path before delegation. The launcher sends a receipt as soon as
+the worker acknowledges startup. In the default mode, the parent keeps its turn
+open and the same subagent checks status until the worker stops. Progress
+updates show the stage and counts. Use a separate label for any preliminary
+Codex opinion that the user explicitly requests.
+
+In background mode, return the current status and run path after the launch
+check. A later status request reads that run. A later result request waits if
+collection is still active. Both modes use the same worker. Before changing
+the selected worktree, its Git index, or the input materials, wait until
+`status` supplies `context_ready_at`. If the host exposes no native delegation,
+report the limitation.
+
+The default configuration path is
 `~/.config/council/config.json`; use `COUNCIL_CONFIG` or an explicit request to
 select another path.
 
@@ -146,10 +258,10 @@ Live requests also need network access to the selected endpoints. Use
 there. If it cannot, choose a writable private directory outside the reviewed
 repository. Give each run a new directory.
 
-An explicit manual run after your own authorization setup:
+A delegated background launch after your authorization setup:
 
 ```bash
-python3 "$HOME/.agents/skills/council/scripts/council.py" run \
+python3 "$HOME/.agents/skills/council/scripts/council.py" start \
   --config "$HOME/.config/council/config.json" \
   --mode review --repo /absolute/path/to/repository --diff HEAD \
   --question-file /absolute/path/to/question.txt \
@@ -165,6 +277,138 @@ patches, requirements, or source excerpts to all participants. API seats only
 receive the supplied materials and the prepared context. Architecture mode
 accepts an optional repository and no diff.
 
+`start` returns `0` when the worker acknowledges startup. It returns `2` if
+startup is unconfirmed and `1` for a launch or preparation error found before
+returning. Read `status` for preparation errors found later. An unconfirmed
+launch may still be running. Do not repeat `start` automatically. Inspect the
+same run path. The output directory must be new, so a second launch cannot
+overwrite an earlier run.
+
+### Read status and collect results
+
+The launch receipt contains the run path and current state. Keep it with the
+chat. The worker stores lifecycle state in `job.json` and a launch record in
+`launch.json`. It uses `worker.lock` to identify an active owner. It checkpoints
+collection data in the existing `run.json` and report artifacts.
+`config.json` stores the selected routes and credential source references.
+Credential values stay in process memory or private temporary CLI state.
+
+`job_status` is `starting`, `running`, `finished`, `interrupted` or `failed`.
+Older foreground run directories report `untracked` and `worker_alive: null`.
+The receipt also reports `launch_acknowledged`, `run_id`, `run_dir`, phase,
+collection status, answer and review counts, exit code, and artifact paths.
+`context_ready_at` and `context_sha256` identify the prepared context.
+`updated_at` shows the last saved update. A delay between updates can occur
+while a provider prepares a reply. When `pipeline_status` is
+`awaiting_chairman`, the saved answers are ready for the parent's verification.
+
+```bash
+python3 "$HOME/.agents/skills/council/scripts/council.py" status \
+  --run-dir /absolute/path/to/run-directory
+python3 "$HOME/.agents/skills/council/scripts/council.py" results \
+  --run-dir /absolute/path/to/run-directory
+```
+
+These commands contact no providers. They return `0` when their saved data is
+readable. Inspect JSON lifecycle state, collection status and counts to assess
+progress. `results` prints the saved `run.json`. A process that disappeared is
+not a completed collection. Keep its saved answers and ballots, and report the
+interruption. Do not silently rerun a provider.
+
+If the reader can confirm that the worker lock is free, it can mark an
+unfinished collection as `interrupted` and save the update. It preserves
+completed collections and existing answers and ballots. It never resumes model
+requests. If the lock is missing or unreadable, worker liveness remains unknown.
+Saved evidence is still available when the run directory permits reading it.
+
+Use `stop --run-dir /absolute/path/to/run-directory` to request cancellation.
+Then read status to confirm that the worker has stopped. The command records
+the request for the selected run and preserves any results already saved.
+The provider may still complete requests it already received.
+
+Use the saved run path if startup is unconfirmed or the launcher ends early.
+If the host prevents a status check, return the last saved state and run path.
+
+For a detached run, start synthesis when `worker_alive` is `false`, the job has
+a terminal status, and `pipeline_status` is `awaiting_chairman`. The parent reads
+the saved answers, reviews and failures, then verifies important claims. The
+subagent calls `finalize` to save `final.md` and `verification.json`. Publish the
+synthesis with the collection status and counts after the save succeeds. Two
+valid ballots are required for an aggregate rank. For an interrupted run,
+report saved evidence and synthesize it on explicit request.
+
+For explicit manual foreground use, replace `start` with `run`. Its existing
+arguments, artifacts and collection exit codes remain supported.
+
+### Host lifetime and notification limits
+
+The collection worker runs independently of the launcher process. The launcher
+subagent can finish without owning the remaining model calls. This protects
+collection from an ordinary launcher exit on the tested POSIX host. It does not
+guarantee survival after Codex Desktop closes, its sandbox is destroyed, the
+machine restarts, or the operating system stops processes.
+
+`SIGTERM` and `SIGINT` request graceful cancellation and process-group cleanup.
+A hard kill such as `SIGKILL` or host teardown cannot guarantee cancellation of
+provider calls already in flight. It can also leave private temporary credential
+copies behind. Saved completed answers and ballots remain recoverable. Reading
+status never retries an interrupted request.
+
+Do not assume that a subagent continues after the parent's final answer. Do not
+promise that a completed worker will automatically wake an idle chat. A skill
+cannot establish either contract merely by instructing an agent to continue.
+Keep the durable run path and check status on the next request. Do not change
+host feature flags or permission settings to make a run work.
+
+OpenAI documents [native subagent orchestration](https://learn.chatgpt.com/docs/agent-configuration/subagents).
+Current upstream source sends completion messages without requesting a new
+turn in the [completion watcher](https://github.com/openai/codex/blob/ea5f6b303c720e47f390f2fefa28277904957fef/codex-rs/core/src/agent/control.rs).
+The separate `wake_on_agent_messages` feature can wake idle root sessions when
+enabled. Its [default is false](https://github.com/openai/codex/blob/454aa73d3a2778a849a2cbb19d82b49cb87d3768/codex-rs/features/src/lib.rs),
+and [wake admission](https://github.com/openai/codex/blob/454aa73d3a2778a849a2cbb19d82b49cb87d3768/codex-rs/core/src/session/turn_input.rs)
+also depends on interruption state and session mode. These source observations
+do not verify a particular Desktop build or its settings.
+
+The local probe found `codex-cli 0.172.0-alpha.2` on Linux, with
+`wake_on_agent_messages` reported as under development and disabled. Only CLI
+version, help and feature output were checked. No real Codex Desktop launch,
+post-final subagent lifetime, idle-chat wake, or client-close behavior was tested.
+
+### Large materials
+
+Plan one package for all selected participants. Keep the requested question
+and all required evidence. For example, keep every entry on a required reading
+list and select only the relevant records from a large supporting catalogue.
+Give the user enough source identifiers to check the selection.
+
+Leave space for the Stage 2 instructions and complete anonymous answers.
+Council checks the final UTF-8 byte count in each round. The general
+`max_context_bytes` limit applies to the complete prompt in both rounds.
+Antigravity CLI 1.5.23 also has a Council limit of 180,000 bytes per prompt.
+When only this route exceeds its limit, Council skips it for that round and
+continues with the other routes. A usable Stage 1 answer remains in the ballot
+if only the review exceeds the limit. Council keeps the complete answers.
+
+### Selected local files
+
+Use `--source-file PATH` once per local UTF-8 file in architecture mode without
+a repository. Use the original file paths. Council copies the selected files
+once and keeps their IDs and SHA-256 values in the run. Models use the private
+snapshot in both rounds. OpenCode and Antigravity use their read tools. Codex
+CLI uses Council's read function through app-server.
+
+In this mode, every selected route must pass local preparation before
+`context_ready_at` and the first provider request. A route that cannot read
+selected files stops preparation. If a round fails its size or preparation
+check, Council records the reason and keeps the prior results. Peer reviews
+can read the selected files and receive the complete anonymous answers as
+text. They use fresh sessions with no repository or author map.
+
+Reports distinguish successful reads with confirmed ranges from reads for
+which the CLI does not confirm the range. Council removes the temporary
+copies when the worker finishes. Run artifacts can contain excerpts in
+answers. The selected files still go to the selected providers when read.
+
 ## Evidence, isolation and statuses
 
 Stage 1 uses the exact same question/context bytes for all participants, with
@@ -172,9 +416,9 @@ SHA-256 hashes in the transcript. Preflights run concurrently; after preflight,
 all requests are submitted concurrently. CLI seats each receive their own frozen
 copy of the same tracked working-tree sources. A diff prompt lists paths changed
 since the selected base. The full snapshot inventory stays in the run directory.
-Stage 2 starts fresh sessions in empty working directories and uses the saved
-context. All successful answers, including a reviewer's own, appear in the
-shuffled anonymous ballot.
+Stage 2 starts fresh sessions and uses the saved context. Working directories
+are empty unless the run supplies selected local files. All successful answers,
+including a reviewer's own, appear in the shuffled anonymous ballot.
 
 Question, context and anonymous answers use lossless JSON data encoding. The
 at-sign is escaped as `\u0040` for every route because Gemini otherwise expands
@@ -211,6 +455,10 @@ partial collections. Run outputs include:
 - `run.json`: every route, stdout/stderr, timeout/error, exact input hashes,
   successful answers, validated reviews, private label mapping and aggregate ranks.
 - `report.md`: separate answers/reviews, ranking, disagreement spread and failures.
+- `status` lists input issues by participant and round. `input_too_large`
+  means that Council skipped the request. `input_incomplete` means that
+  Antigravity returned the incomplete input signal. Council keeps that text
+  in the run but excludes it from the answer and ballot counts.
 - `initial-context.txt` and stage prompt files: the exact prepared inputs.
 - `chairman.md`: handoff instructions requiring verification of every important
   finding, including single-seat claims.
@@ -218,8 +466,18 @@ partial collections. Run outputs include:
   dismissed and unverified findings and supporting code locations. A finding
   from the current Codex chat can use `chairman` in its `sources` array.
 
-The runner checks each ballot for unknown or duplicate labels and missing
-positions. It calculates aggregate ranks when it has at least two valid ballots.
+Council asks for `ranked_critiques` and `disagreements` in each new ballot. The critiques
+must list every anonymous response once, in order of preference, best first.
+Council uses that order for the ranking. A complete ballot with separate
+`critiques` and `ranking` fields is also valid. A ballot that mixes the two
+formats fails validation.
+
+Council can use one copy of a repeated top-level `ranked_critiques` or
+`ranking` field if every copy is valid and the copies are identical. The
+transcript retains the original response and records the format and any
+identical copies. Conflicting copies and other duplicate keys fail validation.
+Council ignores extra top-level fields. It calculates aggregate ranks when it
+has at least two valid ballots.
 It keeps individual results when a limit or failure prevents aggregate ranking.
 The runner removes explicit self-identification and assigns shuffled labels.
 It keeps technology names that form part of an argument. Models can still use

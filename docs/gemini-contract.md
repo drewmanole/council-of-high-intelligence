@@ -132,15 +132,13 @@ Any reported forbidden tool, context-only-stage tool attempt, file mutation,
 missing model evidence, provider error or incomplete-turn warning excludes that
 answer. The coordinator captures stdout/stderr, timeout, exit code and route.
 
-## Why Antigravity is not enabled
+## Separate Antigravity route
 
-Official Antigravity CLI now documents `agy -p`, explicit `--model`, JSON output
-and permission rules. However, the audited public contract places permissions
-in a shared global settings file and does not establish a sufficient independent
-per-run settings/authentication override for this adapter. `--mode plan` alone
-is not accepted as enforcement. This implementation therefore explicitly uses
-Gemini CLI; it does not silently translate `agy` to `gemini`. A future agy
-adapter needs its own isolation, auth/billing and tool-contract verification.
+The `antigravity` adapter runs both rounds with the official `agy 1.5.23`
+binary and a dedicated Google account profile. It limits reads to the snapshot
+in the first round and denies all tool calls in peer review. The adapter keeps
+the selected model and sign-in method. See the
+[Antigravity contract](antigravity-contract.md) for setup and validation.
 
 ## Evidence and test scope
 

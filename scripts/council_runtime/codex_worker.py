@@ -1,0 +1,472 @@
+"""Run one restricted Codex app-server turn over private stdio."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+from collections import deque
+from itertools import islice
+from pathlib import Path
+from typing import BinaryIO
+
+if __package__ in ("", None):
+    # Isolated Python does not add this worker's script directory to sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from council_runtime.common import RouteError
+from council_runtime.context import _read_beneath
+
+
+MAX_LINE = 8 * 1024 * 1024
+MAX_STREAM = 24 * 1024 * 1024
+MAX_SOURCE_BYTES = 100_000_000  # The upper limit for max_file_bytes.
+MAX_SOURCE_CHUNK = 8192
+MAX_SOURCE_LINES = 100
+READ_TOOL = "read_material"
+DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "code_mode", "code_mode_host",
+    "multi_agent", "multi_agent_v2", "apps", "hooks", "plugins", "remote_plugin",
+    "browser_use", "computer_use", "skill_search", "sleep_tool", "tool_suggest",
+    "standalone_web_search", "request_permissions_tool",
+)
+STATUS_NOTIFICATIONS = {
+    "account/updated", "account/rateLimits/updated", "thread/started",
+    "thread/status/changed", "thread/tokenUsage/updated", "turn/moderationMetadata",
+    "remoteControl/status/changed",
+}
+TURN_NOTIFICATIONS = {
+    "turn/started", "turn/completed", "item/started", "item/completed",
+    "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
+    "item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
+}
+TEXT_ITEM_TYPES = {"userMessage", "agentMessage", "reasoning"}
+
+
+class WorkerError(Exception):
+    """Carry a fixed error code across the worker boundary."""
+
+
+def _read_tool() -> dict:
+    return {
+        "type": "function",
+        "name": READ_TOOL,
+        "description": "Read lines from a selected Council source. Use the returned next values to continue.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string", "description": "The source ID from the Council prompt."},
+                "start_line": {"type": "integer", "minimum": 1, "description": "The first line. Default: 1."},
+                "line_count": {"type": "integer", "minimum": 1, "maximum": MAX_SOURCE_LINES},
+                "byte_offset": {"type": "integer", "minimum": 0,
+                                "description": "Use the byte offset from a previous next value."},
+            },
+            "required": ["source_id"],
+            "additionalProperties": False,
+        },
+    }
+
+
+def _source_excerpt(data: bytes, start: int, count: int, offset: int) -> tuple[dict, dict]:
+    if start > len(data) + 1:
+        raise ValueError
+    lines = islice(io.BytesIO(data), start - 1, start - 1 + count + 1)
+    content = bytearray()
+    first_complete = last_complete = None
+    position = start
+    next_offset = 0
+    has_next = False
+    for line in lines:
+        if position == start + count:
+            has_next = True
+            break
+        if offset >= len(line) or line[offset] & 0xC0 == 0x80:
+            raise ValueError
+        segment = line[offset:]
+        remaining = MAX_SOURCE_CHUNK - len(content)
+        if len(segment) > remaining:
+            has_next = True
+            next_offset = offset
+            if not content:
+                # Keep the end of the fragment on a UTF-8 character boundary.
+                while segment[remaining] & 0xC0 == 0x80:
+                    remaining -= 1
+                content.extend(segment[:remaining])
+                next_offset += remaining
+            break
+        content.extend(segment)
+        if offset == 0:
+            first_complete = position if first_complete is None else first_complete
+            last_complete = position
+        position += 1
+        offset = 0
+    if not content and (data or start != 1 or offset):
+        raise ValueError
+    result = {
+        "start_line": start,
+        "text": content.decode("utf-8"),
+        "next": {"start_line": position, "line_count": count, "byte_offset": next_offset} if has_next else None,
+    }
+    coverage = {} if first_complete is None else {"start_line": first_complete, "end_line": last_complete}
+    return result, coverage
+
+
+def _read_source(arguments, files: dict[str, str]) -> tuple[dict, dict | None, bool]:
+    source_id = arguments.get("source_id") if isinstance(arguments, dict) else None
+    if not isinstance(source_id, str) or source_id not in files:
+        return {"error": "Select a source ID from the Council prompt."}, None, False
+    event = {"source_id": source_id, "status": "failed"}
+    start = arguments.get("start_line", 1)
+    count = arguments.get("line_count", MAX_SOURCE_LINES)
+    offset = arguments.get("byte_offset", 0)
+    if (set(arguments) - {"source_id", "start_line", "line_count", "byte_offset"}
+            or type(start) is not int or start < 1
+            or type(count) is not int or not 1 <= count <= MAX_SOURCE_LINES
+            or type(offset) is not int or offset < 0):
+        return {"error": "Supply a valid line range or use the previous next value."}, event, False
+    try:
+        data = _read_beneath(Path.cwd(), files[source_id], MAX_SOURCE_BYTES)
+        excerpt, coverage = _source_excerpt(data, start, count, offset)
+    except (OSError, RouteError, ValueError, OverflowError):
+        return {"error": "Cannot read the selected source range."}, event, False
+    return {"source_id": source_id, **excerpt}, {**event, "status": "completed", **coverage}, True
+
+
+def _provider_error(error) -> WorkerError:
+    """Classify diagnostics without copying provider text to the report."""
+    info = error.get("codexErrorInfo") if isinstance(error, dict) else None
+    data = json.dumps(error).casefold()
+    if info == "modelNotFound" or any(
+        marker in data for marker in ("model_not_found", "model_not_in_accessible_catalog")
+    ):
+        return WorkerError("unavailable")
+    if info in ("usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded") or any(
+        marker in data for marker in ("quota", "rate limit", "usage_limit_reached")
+    ):
+        return WorkerError("quota")
+    if any(marker in data for marker in ("unauthorized", "not logged in", "authentication", "token_expired")):
+        return WorkerError("account")
+    return WorkerError("protocol")
+
+
+def _object(value) -> dict:
+    if not isinstance(value, dict):
+        raise WorkerError("protocol")
+    return value
+
+
+def _identifier(value) -> str:
+    if not isinstance(value, str) or not value:
+        raise WorkerError("protocol")
+    return value
+
+
+def _unique(pairs: list[tuple]) -> dict:
+    unique = {}
+    for key, value in pairs:
+        if key in unique:
+            raise WorkerError("protocol")
+        unique[key] = value
+    return unique
+
+
+def _constant(_value: str):
+    raise WorkerError("protocol")
+
+
+class _Rpc:
+    def __init__(self, incoming: BinaryIO, outgoing: BinaryIO):
+        self.incoming = incoming
+        self.outgoing = outgoing
+        self.remaining = MAX_STREAM
+        self.turn_events: deque[dict] = deque()
+
+    def send(self, method: str, params: dict | None = None, request_id: int | None = None) -> None:
+        message = {"method": method}
+        if params is not None:
+            message["params"] = params
+        if request_id is not None:
+            message["id"] = request_id
+        self._write(message)
+
+    def _write(self, message: dict) -> None:
+        self.outgoing.write(json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n")
+        self.outgoing.flush()
+
+    def tool_result(self, request_id: int | str, content: dict, success: bool) -> None:
+        self._write({
+            "id": request_id,
+            "result": {
+                "contentItems": [{"type": "inputText", "text": json.dumps(content, ensure_ascii=False)}],
+                "success": success,
+            },
+        })
+
+    def receive(self) -> dict:
+        line = self.incoming.readline(min(MAX_LINE, self.remaining) + 1)
+        self.remaining -= len(line)
+        if not line.endswith(b"\n") or len(line) > MAX_LINE or self.remaining < 0:
+            raise WorkerError("protocol")
+        return _object(json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
+                                  parse_constant=_constant))
+
+    def notification(self, message: dict, *, file_mode: bool = False) -> tuple[str, dict]:
+        if "id" in message:
+            # Tool requests go through the active turn's source policy.
+            raise WorkerError("policy")
+        method = message.get("method")
+        params = _object(message.get("params", {}))
+        if method == "error":
+            raise _provider_error(params.get("error"))
+        if not isinstance(method, str):
+            raise WorkerError("protocol")
+        if method not in STATUS_NOTIFICATIONS and method not in TURN_NOTIFICATIONS and not (
+            file_mode and method == "serverRequest/resolved"
+        ):
+            raise WorkerError("policy")
+        if method == "remoteControl/status/changed" and (
+            params.get("status") != "disabled" or params.get("environmentId") is not None
+        ):
+            raise WorkerError("policy")
+        if method in {"item/started", "item/completed"}:
+            _check_item(params.get("item"), file_mode)
+        return method, params
+
+    def request(self, request_id: int, method: str, params: dict, *, file_mode: bool = False) -> dict:
+        self.send(method, params, request_id)
+        while True:
+            message = self.receive()
+            if "method" in message:
+                if file_mode and method == "turn/start" and "id" in message and message["method"] == "item/tool/call":
+                    self.turn_events.append(message)
+                    continue
+                name, _ = self.notification(message, file_mode=file_mode)
+                if name in TURN_NOTIFICATIONS or name == "serverRequest/resolved":
+                    if method != "turn/start":
+                        raise WorkerError("protocol")
+                    self.turn_events.append(message)
+                continue
+            if type(message.get("id")) is not int or message["id"] != request_id:
+                raise WorkerError("protocol")
+            if "error" in message:
+                raise _provider_error(message["error"])
+            return _object(message.get("result"))
+
+
+def _check_item(value, file_mode: bool = False) -> dict:
+    item = _object(value)
+    kind = item.get("type")
+    if (file_mode and kind == "dynamicToolCall" and item.get("tool") == READ_TOOL
+            and item.get("namespace") is None and not item.get("questions")):
+        return item
+    if not isinstance(kind, str) or kind not in TEXT_ITEM_TYPES or item.get("questions"):
+        raise WorkerError("policy")
+    return item
+
+
+def _turn_items(turn: dict, file_mode: bool = False) -> list[dict]:
+    items = turn.get("items")
+    if not isinstance(items, list):
+        raise WorkerError("protocol")
+    return [_check_item(item, file_mode) for item in items]
+
+
+def _review_schema() -> dict:
+    def structure(properties: dict) -> dict:
+        return {"type": "object", "properties": properties, "required": list(properties),
+                "additionalProperties": False}
+
+    string = {"type": "string"}
+    labels = {"type": "array", "items": string}
+    return structure({
+        "ranked_critiques": {"type": "array", "items": structure({"label": string, "assessment": string})},
+        "disagreements": {"type": "array", "items": structure({
+            "labels": labels, "issue": string, "evidence_needed": string,
+        })},
+    })
+
+
+def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
+             source_files: dict[str, str] | None) -> tuple[str, list[dict]]:
+    final = None
+    file_mode = source_files is not None
+    calls: dict[str, dict] = {}
+    responses: dict[str, bool] = {}
+    completed_calls: set[str] = set()
+    requests: set[int | str] = set()
+    reads: list[dict] = []
+    while True:
+        message = rpc.turn_events.popleft() if rpc.turn_events else rpc.receive()
+        if file_mode and message.get("method") == "item/tool/call" and "id" in message:
+            params = _object(message.get("params"))
+            request_id = message["id"]
+            call_id = _identifier(params.get("callId"))
+            if (params.get("threadId") != thread_id or params.get("turnId") != turn_id
+                    or params.get("tool") != READ_TOOL or params.get("namespace") is not None
+                    or call_id not in calls or call_id in responses
+                    or params.get("arguments") != calls[call_id]["arguments"]
+                    or not (type(request_id) is int or isinstance(request_id, str) and request_id)
+                    or request_id in requests):
+                raise WorkerError("policy")
+            content, read, success = _read_source(params["arguments"], source_files)
+            rpc.tool_result(request_id, content, success)
+            requests.add(request_id)
+            responses[call_id] = success
+            if read:
+                reads.append(read)
+            continue
+        method, params = rpc.notification(message, file_mode=file_mode)
+        if method in STATUS_NOTIFICATIONS:
+            continue
+        if params.get("threadId") != thread_id:
+            raise WorkerError("protocol")
+        if method == "serverRequest/resolved":
+            request_id = params.get("requestId")
+            if type(request_id) not in (int, str) or request_id not in requests:
+                raise WorkerError("policy")
+            continue
+        if method in {"turn/completed", "turn/started"}:
+            turn = _object(params.get("turn"))
+            if turn.get("id") != turn_id:
+                raise WorkerError("protocol")
+            items = _turn_items(turn, file_mode)
+            if method == "turn/started":
+                continue
+            if turn.get("status") != "completed" or turn.get("error") is not None:
+                raise _provider_error(turn.get("error"))
+            if final is None or set(calls) != completed_calls:
+                raise WorkerError("protocol")
+            final_id, text = final
+            for item in items:
+                if item["type"] == "dynamicToolCall" and item.get("id") not in completed_calls:
+                    raise WorkerError("policy")
+                if (item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer")
+                        and (item.get("id"), item.get("text")) != (final_id, text)):
+                    raise WorkerError("protocol")
+            return text.strip(), reads
+        if params.get("turnId") != turn_id:
+            raise WorkerError("protocol")
+        if method in {"item/started", "item/completed"}:
+            item = _check_item(params["item"], file_mode)
+            if item["type"] == "dynamicToolCall":
+                call_id = _identifier(item.get("id"))
+                if method == "item/started":
+                    if call_id in calls or item.get("status") != "inProgress" or "arguments" not in item:
+                        raise WorkerError("policy")
+                    calls[call_id] = item
+                else:
+                    if (call_id not in responses or call_id in completed_calls
+                            or item.get("arguments") != calls[call_id]["arguments"]
+                            or item.get("status") not in ("completed", "failed")
+                            or item.get("success") not in (None, responses[call_id])):
+                        raise WorkerError("policy")
+                    completed_calls.add(call_id)
+                continue
+        if method != "item/completed":
+            continue
+        if item["type"] != "agentMessage" or item.get("phase") in ("commentary", "partial_answer"):
+            continue
+        if item.get("phase") not in (None, "final_answer"):
+            raise WorkerError("protocol")
+        item_id = _identifier(item.get("id"))
+        text = item.get("text")
+        if final is not None or not isinstance(text, str) or not text.strip():
+            raise WorkerError("protocol")
+        final = (item_id, text)
+
+
+def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
+            source_files: dict[str, str] | None = None) -> dict:
+    rpc.request(1, "initialize", {
+        "clientInfo": {"name": "council", "version": "1"},
+        "capabilities": {"experimentalApi": True},
+    })
+    rpc.send("initialized")
+    thread_response = rpc.request(2, "thread/start", {
+        "model": model, "modelProvider": "openai", "environments": [],
+        "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": True,
+        "allowProviderModelFallback": False,
+        "dynamicTools": [_read_tool()] if source_files is not None else [],
+        "cwd": str(Path.cwd()),
+    })
+    if (thread_response.get("model") != model or thread_response.get("modelProvider") != "openai"
+            or thread_response.get("reasoningEffort") != effort):
+        raise WorkerError("unavailable")
+    sandbox = _object(thread_response.get("sandbox"))
+    if (sandbox.get("type") != "readOnly" or sandbox.get("networkAccess", False) is not False
+            or thread_response.get("approvalPolicy") != "never"
+            or thread_response.get("instructionSources") != []
+            or thread_response.get("cwd") not in (str(Path.cwd()), str(Path.cwd().resolve()))):
+        raise WorkerError("policy")
+    thread_id = _identifier(_object(thread_response.get("thread")).get("id"))
+    params = {
+        "threadId": thread_id, "model": model, "effort": effort, "environments": [],
+        "input": [{"type": "text", "text": prompt, "text_elements": []}],
+    }
+    if stage == 2:
+        params["outputSchema"] = _review_schema()
+    file_mode = source_files is not None
+    turn = _object(rpc.request(3, "turn/start", params, file_mode=file_mode).get("turn"))
+    turn_id = _identifier(turn.get("id"))
+    _turn_items(turn, file_mode)
+    text, reads = _collect(rpc, thread_id, turn_id, source_files)
+    result = {"model": model, "reasoning_effort": effort, "text": text}
+    if file_mode:
+        result["source_reads"] = reads
+    return result
+
+
+def run(binary: str, model: str, effort: str, stage: int, prompt: str,
+        source_files: dict[str, str] | None = None) -> dict:
+    argv = [
+        binary, "app-server", "--stdio", "--strict-config",
+        "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
+        "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="high"',
+    ]
+    for feature in DISABLED_FEATURES:
+        argv.extend(["--disable", feature])
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            return collect(_Rpc(process.stdout, process.stdin), prompt, model, effort, stage, source_files)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
+def main() -> int:
+    try:
+        binary, model, effort, raw_stage, *source_manifest = sys.argv[1:]
+        if (not Path(binary).is_absolute() or model != "gpt-6.2-astra"
+                or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
+            raise WorkerError("policy")
+        source_files = None
+        if source_manifest:
+            manifest = Path(source_manifest[0])
+            if not manifest.is_absolute() or manifest.is_symlink() or manifest.stat().st_size > MAX_LINE:
+                raise WorkerError("policy")
+            source_files = _object(json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique))
+            if not source_files or any(not isinstance(path, str) for path in source_files.values()):
+                raise WorkerError("policy")
+        prompt = sys.stdin.buffer.read(MAX_LINE + 1)
+        if len(prompt) > MAX_LINE or not prompt.strip():
+            raise WorkerError("protocol")
+        result = run(binary, model, effort, int(raw_stage), prompt.decode("utf-8"), source_files)
+        print(json.dumps(result, ensure_ascii=True))
+    except WorkerError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RecursionError):
+        print("protocol", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

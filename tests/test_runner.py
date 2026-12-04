@@ -10,14 +10,16 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime.common import ProcessResult, RouteError
+from council_runtime import antigravity, antigravity_profile
+from council_runtime.common import PreparedCommand, ProcessResult, RouteError, fcntl, state_lock, write_private
 from council_runtime.config import load_config
-from council_runtime.protocol import review_prompt
+from council_runtime.jobs import read_status
+from council_runtime.protocol import review_prompt, stage1_prompt
 from council_runtime.runner import _invoke, finalize, run_council
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
@@ -38,10 +40,10 @@ class APIFixture(http.server.BaseHTTPRequestHandler):
         if prompt.startswith("Council stage 2:"):
             ballot, _ = json.JSONDecoder().raw_decode(prompt.split("Anonymous answers (JSON data):\n")[1])
             labels = [x["label"] for x in ballot]
-            text = json.dumps({"critiques": [{"label": x, "assessment": "Plausible; verify."} for x in labels],
-                               "ranking": labels, "disagreements": []})
+            text = json.dumps({"ranked_critiques": [{"label": x, "assessment": "Plausible. Check the evidence."}
+                                                   for x in labels], "disagreements": []})
             if self.server.behavior == "invalid_review_encoding":
-                text = text.replace("Plausible; verify.", r"\ud800")
+                text = text.replace("Plausible. Check the evidence.", r"\ud800")
         else:
             text = "Finding: inspect src/service.py:2. I have only the supplied materials."
             if self.server.behavior == "invalid_answer_encoding":
@@ -193,6 +195,35 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(all(x["ballots"] == 2 for x in result["ranking"]))
         self.assertEqual(len(result["stage2"]), 3)  # no correction call
 
+    def test_extra_ballot_fields_are_kept_in_the_transcript_only(self):
+        with api_fixture() as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            result = self.run_council(self.config(endpoint, "extra_fields"))
+        record = result["stage2"][0]
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["counts"]["valid_reviews"], 3)
+        self.assertEqual(set(record["review"]), {"critiques", "ranking", "disagreements"})
+        self.assertEqual(json.loads(record["text"])["extra"], {"count": 3})
+        self.assertIn("Preserve this note in the transcript.", (self.root / "run" / "report.md").read_text())
+
+    def test_both_ballot_formats_count_and_record_identical_copies(self):
+        with api_fixture() as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            result = self.run_council(self.config(endpoint, "legacy_ranking_repeat"))
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["counts"]["valid_reviews"], 3)
+        self.assertTrue(all(record["attempts"] == 1 for record in result["stage2"]))
+        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(len({record["input_sha256"] for record in result["stage2"]}), 1)
+        legacy, *ranked = result["stage2"]
+        self.assertEqual(legacy["review_format"], "legacy")
+        self.assertEqual(legacy["review_normalization"], {"field": "ranking", "copies": 2})
+        self.assertEqual(legacy["text"].count('"ranking"'), 2)
+        self.assertTrue(all(record["review_format"] == "ranked_critiques" for record in ranked))
+        self.assertTrue(all(row["ballots"] == 3 for row in result["ranking"]))
+        transcript = (self.root / "run" / "report.md").read_text()
+        self.assertIn("Counted 2 identical copies of `ranking` as one field.", transcript)
+
     def test_one_valid_ballot_remains_visible_without_a_ranking(self):
         with api_fixture("invalid_review_encoding") as server:
             config = self.config(f"http://127.0.0.1:{server.server_port}/v1", "invalid_review")
@@ -265,6 +296,20 @@ class RunnerTests(unittest.TestCase):
                     self.assertCountEqual([item["text"] for item in result["anonymous_ballot"]], visible_texts)
                     self.assertIsNone(result["stage2_skip_reason"])
 
+    def test_stage1_global_limit_counts_question_and_instructions(self):
+        config = self.config("http://127.0.0.1:54321/v1")
+        context = "Prepared materials. " + "я" * 500
+        bytes_used = len(stage1_prompt(QUESTION, context, "review").encode("utf-8"))
+        config["limits"]["max_context_bytes"] = bytes_used - 1
+        with (patch("council_runtime.runner.initial_context", return_value=context),
+              patch("council_runtime.runner.run_stage") as collect,
+              self.assertRaisesRegex(RouteError, f"Stage 1 prompt is {bytes_used} bytes")):
+            self.run_council(config)
+        collect.assert_not_called()
+        status = read_status(self.root / "run")
+        self.assertEqual(status["status"], "failed")
+        self.assertIn(f"{bytes_used} bytes", status["error"])
+
     def test_timeout_and_snapshot_write_exclude_seat_and_preserve_source(self):
         for behavior in ("hang", "mutate"):
             with self.subTest(behavior=behavior), api_fixture() as server:
@@ -276,7 +321,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual((self.repo / "src/service.py").read_text(), "def service():\n    return 2\n")
 
     def test_snapshot_check_warning_preserves_process_status_and_cleanup_error(self):
-        prepared = SimpleNamespace(argv=[], cwd=self.root, env={}, metadata={}, secrets=[])
+        prepared = PreparedCommand([], {}, self.root)
         for status in ("timeout", "output_limit"):
             process = ProcessResult("", "", None, status, 0.5, "Process cleanup could not be verified")
             with (self.subTest(status=status),
@@ -287,6 +332,282 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["status"], status)
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
+
+    def _antigravity_and_opencode(self, mismatched_stage=None, *, behavior="ok", third_seat=False, name=None):
+        config = self.config("https://example.invalid/v1")
+        agy = {"id": "agy", "type": "antigravity", "command": [sys.executable],
+               "model": "fixture-claude-thinking", "version": antigravity.VERSION,
+               "auth": {"mode": "google_subscription"}}
+        config["participants"] = [agy, *config["participants"][:2 if third_seat else 1]]
+        verified = []
+
+        def prepare(participant, stage, workspace, state, env, _source_env, **_options):
+            receipt = state / "fixture-receipt"
+
+            def verify():
+                self.assertEqual(receipt.read_text(), "fixture-policy-verified")
+                verified.append(stage)
+                return "other-private-session" if stage == mismatched_stage else f"fixture-antigravity-{stage}"
+
+            agent = "council-read" if stage == 1 else "council-text"
+            argv = [sys.executable, str(FIXTURE), "antigravity", str(self.log), behavior,
+                    "--model", participant["model"], "--agent", agent]
+
+            def parse_response(stdout, model, round_number):
+                return antigravity.parse(stdout, model, round_number,
+                                          expected_conversation=verify(), expected_workspace=workspace)
+
+            return PreparedCommand(argv, {**env, "COUNCIL_FIXTURE_RECEIPT": str(receipt)}, workspace,
+                                   stdin_format="antigravity_ndjson", keep_raw_output=False,
+                                   parse_response=parse_response)
+
+        name = name or ("run" if mismatched_stage is None else f"mismatched-{mismatched_stage}")
+        with patch.object(antigravity, "prepare", side_effect=prepare):
+            result = self.run_council(config, name)
+        return result, verified, self.root / name / "run.json"
+
+    def test_antigravity_and_opencode_finish_both_rounds(self):
+        result, verified, transcript = self._antigravity_and_opencode()
+        self.assertEqual(result["status"], "complete", result)
+        self.assertEqual(result["counts"], {"configured": 2, "answers": 2, "valid_reviews": 2})
+        self.assertEqual(verified, [1, 2])
+        self.assertEqual(len(result["ranking"]), 2)
+        self.assertNotIn("private-provider-diagnostic", transcript.read_text())
+        for round_number in (1, 2):
+            agy_call = json.loads((self.log / f"antigravity-{round_number}.json").read_text())
+            opencode_call = json.loads((self.log / f"opencode-{round_number}.json").read_text())
+            self.assertEqual(agy_call["prompt"], opencode_call["prompt"])
+            if round_number == 2:
+                self.assertEqual(agy_call["files"], [])
+                self.assertNotIn("fixture-claude-thinking", agy_call["prompt"])
+
+    def test_receipt_mismatch_keeps_other_seats_and_excludes_the_answer_or_ballot(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result, verified, transcript = self._antigravity_and_opencode(stage)
+                self.assertEqual(verified, list(range(1, stage + 1)))
+                failed, healthy = result[f"stage{stage}"]
+                self.assertEqual(failed["status"], "route_error")
+                self.assertIn("does not match the Council policy receipt", failed["error"])
+                self.assertFalse(failed["text"])
+                self.assertEqual(healthy["status"], "ok")
+                self.assertEqual(result["counts"]["answers"], stage)
+                self.assertEqual(result["counts"]["valid_reviews"], stage - 1)
+                self.assertFalse(result["ranking"])
+                self.assertNotIn("other-private-session", transcript.read_text())
+                self.assertNotIn("fixture-antigravity-", transcript.read_text())
+
+    def test_antigravity_limit_keeps_healthy_routes_and_the_complete_ballot(self):
+        baseline, _, _ = self._antigravity_and_opencode(third_seat=True)
+        stage1_size = baseline["stage1"][0]["prompt_bytes"]
+        self.assertGreater(baseline["stage2"][0]["prompt_bytes"], stage1_size)
+        for stage, limit in ((1, stage1_size - 1), (2, stage1_size)):
+            with self.subTest(stage=stage), patch("council_runtime.runner.PROMPT_LIMIT_BYTES", limit):
+                result, verified, transcript = self._antigravity_and_opencode(
+                    third_seat=True, name=f"skip-agy-{stage}",
+                )
+                self.assertEqual(verified, list(range(1, stage)))
+                blocked = result[f"stage{stage}"][0]
+                self.assertEqual(blocked["status"], "input_too_large")
+                self.assertEqual(blocked["attempts"], 0)
+                self.assertEqual(blocked["prompt_limit_bytes"], limit)
+                self.assertGreater(blocked["prompt_bytes"], limit)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["stage2_skipped"], ["agy"])
+                self.assertEqual(result["counts"], {"configured": 3, "answers": stage + 1, "valid_reviews": 2})
+                self.assertEqual(len(result["ranking"]), stage + 1)
+                self.assertEqual("agy" in result["label_map"].values(), stage == 2)
+                for record in result["stage2"][-2:]:
+                    self.assertEqual(len(record["review"]["ranking"]), stage + 1)
+                issue, = read_status(transcript.parent)["input_issues"]
+                self.assertEqual((issue["participant_id"], issue["stage"]), ("agy", stage))
+                self.assertIn(blocked["error"], (transcript.parent / "report.md").read_text())
+
+    def test_antigravity_incomplete_input_signal_excludes_only_that_response(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result, _, transcript = self._antigravity_and_opencode(
+                    behavior=f"incomplete_{stage}", name=f"incomplete-{stage}",
+                )
+                record = result[f"stage{stage}"][0]
+                self.assertEqual(record["status"], "input_incomplete")
+                self.assertEqual(record["attempts"], 1)
+                self.assertIn("The final line is missing.", record["text"])
+                self.assertNotIn("review", record)
+                self.assertEqual(result["counts"]["answers"], stage)
+                self.assertEqual(result["counts"]["valid_reviews"], stage - 1)
+                self.assertEqual(result["ranking"], [])
+                issue, = read_status(transcript.parent)["input_issues"]
+                self.assertEqual(issue["status"], "input_incomplete")
+        result, _, _ = self._antigravity_and_opencode(behavior="quoted_input", name="quoted-input")
+        self.assertEqual(result["status"], "complete")
+
+    def test_antigravity_reports_a_conflicting_ballot_without_counting_it(self):
+        result, verified, transcript = self._antigravity_and_opencode(behavior="conflicting_ranked_critiques")
+        rejected = result["stage2"][0]
+        self.assertEqual(verified, [1, 2])
+        self.assertEqual(rejected["status"], "invalid_review")
+        self.assertEqual(rejected["attempts"], 1)
+        self.assertIn("conflicting copies of ranked_critiques", rejected["error"])
+        self.assertNotIn("review", rejected)
+        self.assertEqual(result["counts"]["valid_reviews"], 1)
+        self.assertEqual(result["ranking"], [])
+        self.assertIn(rejected["error"], (transcript.parent / "report.md").read_text())
+
+    def test_execution_guard_spans_the_subprocess_and_closes_on_error(self):
+        calls = []
+
+        @contextlib.contextmanager
+        def guard():
+            calls.append("enter")
+            try:
+                yield 11
+            finally:
+                calls.append("exit")
+
+        def process(*args, **kwargs):
+            self.assertEqual(calls, ["enter"])
+            self.assertEqual(kwargs["pass_fds"], (11,))
+            calls.append("process")
+            raise OSError("private process error")
+
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False, execution_guard=guard)
+        with patch("council_runtime.runner.run_process", side_effect=process):
+            record = _invoke({"type": "antigravity"}, {"stage": 2}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+        self.assertEqual(calls, ["enter", "process", "exit"])
+        self.assertEqual(record["status"], "route_error")
+        self.assertNotIn("private process error", json.dumps(record))
+
+    def test_execution_guard_refuses_an_unavailable_profile_before_dispatch(self):
+        @contextlib.contextmanager
+        def guard():
+            raise RouteError("Antigravity profile is busy.")
+            yield
+
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False, execution_guard=guard)
+        with patch("council_runtime.runner.run_process") as process:
+            record = _invoke({"type": "antigravity"}, {"stage": 2, "attempts": 0}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+        process.assert_not_called()
+        self.assertEqual(record["attempts"], 0)
+        self.assertEqual(record["status"], "route_error")
+        self.assertEqual(record["error"], "Antigravity profile is busy.")
+
+    @unittest.skipIf(fcntl is None, "Profile locks require POSIX.")
+    def test_profile_lock_survives_worker_termination_until_provider_exits(self):
+        with patch.object(antigravity_profile, "configure_keychain"):
+            home = antigravity_profile.initialize_profile(self.root / "profile")
+        started = self.root / "provider-started"
+        release = self.root / "provider-release"
+        provider_code = """
+import sys
+import time
+from pathlib import Path
+started, release = map(Path, sys.argv[1:])
+started.touch()
+deadline = time.monotonic() + 15
+while not release.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+"""
+        worker_code = """
+import os
+import sys
+from pathlib import Path
+from council_runtime import antigravity_profile
+from council_runtime.common import run_process
+home, code, started, release = sys.argv[1:]
+def fixture_keychain(home, *, create):
+    pass
+antigravity_profile.configure_keychain = fixture_keychain
+with antigravity_profile.profile_run_guard(Path(home)) as fd:
+    result = run_process([sys.executable, "-c", code, started, release], cwd=Path(home),
+                         env=dict(os.environ), timeout=20, pass_fds=(fd,))
+    sys.exit(result.exit_code or 0)
+"""
+        module_path = str(Path(__file__).resolve().parents[1] / "scripts")
+        worker_env = dict(os.environ, PYTHONPATH=module_path, PYTHONDONTWRITEBYTECODE="1")
+        worker = subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(home), provider_code, str(started), str(release)],
+            env=worker_env,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while not started.exists() and time.monotonic() < deadline and worker.poll() is None:
+                time.sleep(0.02)
+            self.assertTrue(started.exists(), "The test provider did not start.")
+            worker.kill()
+            worker.wait(timeout=5)
+
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                exclusive = fcntl.LOCK_EX | fcntl.LOCK_NB
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, exclusive)
+                release.touch()
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        fcntl.flock(fd, exclusive)
+                        break
+                    except BlockingIOError:
+                        self.assertLess(time.monotonic(), deadline, "The provider did not release the profile lock.")
+                        time.sleep(0.02)
+            finally:
+                os.close(fd)
+        finally:
+            release.touch()
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=5)
+
+    def test_private_route_uses_only_the_safe_failure_description(self):
+        prepared = PreparedCommand([], {}, self.root, keep_raw_output=False)
+        process = ProcessResult("private stdout", "private stderr", 1, "process_error", 0.1)
+        with (patch("council_runtime.runner.run_process", return_value=process),
+              patch("council_runtime.runner.adapter_for") as adapter):
+            adapter.return_value.describe_failure.return_value = "The login is required."
+            record = _invoke({"type": "antigravity"}, {"stage": 2}, prepared, "Review.",
+                             {"max_output_bytes": 1024}, {}, None)
+
+        adapter.return_value.describe_failure.assert_called_once_with("private stdout", "private stderr", "process_error")
+        self.assertEqual(record["error"], "The login is required.")
+        self.assertNotIn("private", json.dumps(record))
+
+    def test_preparation_failure_records_safe_context_reason_and_missing_seats(self):
+        config = self.config("https://example.invalid/v1")
+        output = self.root / "failed-context"
+        material = self.root / "missing-material.md"
+        with (patch("council_runtime.runner.run_stage", side_effect=AssertionError("No model call expected")),
+              self.assertRaisesRegex(RouteError, "Cannot read material .*missing-material.md")):
+            run_council(config, question=QUESTION, mode="architecture", repo=None,
+                        materials=[material], diff_ref=None, include=[], output=output)
+        result = json.loads((output / "run.json").read_text())
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["phase"], "preparing_context")
+        self.assertEqual(result["chairman"]["status"], "unavailable")
+        self.assertNotIn("context_ready_at", result)
+        self.assertNotIn("context_sha256", result)
+        self.assertIn("missing-material.md", result["collection_error"])
+        self.assertNotIn(str(self.root), result["collection_error"])
+        report = (output / "report.md").read_text()
+        self.assertIn("missing-material.md", report)
+        for participant in config["participants"]:
+            self.assertIn(f"| {participant['id']} | No saved route | not started", report)
+
+    def test_cancel_during_context_preparation_preserves_interrupted_status(self):
+        config = self.config("https://example.invalid/v1")
+        output = self.root / "cancelled-context"
+        event = threading.Event()
+        event.set()
+        with patch("council_runtime.runner.run_stage", side_effect=AssertionError("No model call expected")):
+            result = run_council(config, question=QUESTION, mode="architecture", repo=None,
+                                 materials=[], diff_ref=None, include=[], output=output,
+                                 cancel_event=event)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertEqual(result["phase"], "preparing_context")
+        self.assertNotIn("context_ready_at", result)
+        self.assertNotIn("context_sha256", result)
 
     def test_api_redirect_model_switch_and_tools_fail_without_another_request(self):
         for behavior in ("redirect", "mismatch", "tool_call"):
@@ -313,6 +634,86 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result["counts"]["answers"], 0)
             self.assertEqual(result["chairman"]["status"], "unavailable")
             self.assertEqual(len(server.requests), 1)
+
+
+class FinalizationTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="council-finalize-")
+        self.addCleanup(temporary.cleanup)
+        self.output = Path(temporary.name)
+        result = {"status": "complete", "collection_status": "complete", "mode": "architecture",
+                  "pipeline_status": "awaiting_chairman", "chairman": {"status": "awaiting_codex"},
+                  "stage1": [], "stage2": [], "counts": {"answers": 0, "valid_reviews": 0},
+                  "ranking": [], "label_map": {}, "disagreements": []}
+        (self.output / "run.json").write_text(json.dumps(result))
+
+    def inputs(self, label):
+        synthesis = self.output / f"input-{label}.md"
+        verification = self.output / f"input-{label}.json"
+        synthesis.write_text(f"Review result {label}\n")
+        verification.write_text(json.dumps([{"finding": f"Finding {label}", "sources": ["chairman"],
+                                             "status": "confirmed", "evidence": "Fixture evidence"}]))
+        return synthesis, verification
+
+    def assert_final(self, label):
+        result = json.loads((self.output / "run.json").read_text())
+        verification = json.loads((self.output / "verification.json").read_text())
+        self.assertEqual(result["chairman"]["text"], f"Review result {label}")
+        self.assertEqual(result["updated_at"], result["chairman"]["completed_at"])
+        self.assertEqual((self.output / "final.md").read_text().strip(), result["chairman"]["text"])
+        self.assertEqual(verification, result["chairman"]["verification"])
+        self.assertEqual(verification[0]["finding"], f"Finding {label}")
+        self.assertIn(f"Review result {label}", (self.output / "report.md").read_text())
+
+    def test_competing_finalizations_publish_one_consistent_result(self):
+        first = self.inputs("A")
+        second = self.inputs("B")
+        first_saved = threading.Event()
+        second_waiting = threading.Event()
+        publish_first = threading.Event()
+
+        def observed_lock(path):
+            if first_saved.is_set():
+                second_waiting.set()
+            return state_lock(path)
+
+        def delayed_write(path, value):
+            write_private(path, value)
+            if path.name == "final.md" and value == "Review result A\n":
+                first_saved.set()
+                if not publish_first.wait(5):
+                    raise AssertionError("First result was not released")
+
+        with (patch("council_runtime.runner.state_lock", side_effect=observed_lock),
+              patch("council_runtime.runner.write_private", side_effect=delayed_write),
+              ThreadPoolExecutor(2) as pool):
+            first_future = pool.submit(finalize, self.output, *first)
+            try:
+                self.assertTrue(first_saved.wait(5))
+                second_future = pool.submit(finalize, self.output, *second)
+                self.assertTrue(second_waiting.wait(5))
+            finally:
+                publish_first.set()
+            self.assertEqual(first_future.result()["chairman"]["status"], "complete")
+            with self.assertRaisesRegex(RouteError, "already saved"):
+                second_future.result()
+        self.assert_final("A")
+
+    def test_retry_can_finish_after_artifacts_were_written_without_a_commit(self):
+        inputs = self.inputs("retry")
+
+        def io_error_on_commit(path, value):
+            if path.name == "run.json":
+                raise OSError("Disk write failed")
+            write_private(path, value)
+
+        with (patch("council_runtime.runner.write_private", side_effect=io_error_on_commit),
+              self.assertRaises(OSError)):
+            finalize(self.output, *inputs)
+        result = json.loads((self.output / "run.json").read_text())
+        self.assertEqual(result["chairman"]["status"], "awaiting_codex")
+        finalize(self.output, *inputs)
+        self.assert_final("retry")
 
 
 if __name__ == "__main__":

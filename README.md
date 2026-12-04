@@ -6,18 +6,34 @@ This source package extends upstream commit
 `fe66500239c88034d9badf53b5c4cff95e3d4329` for local Codex on macOS.
 The original MIT license and attribution are retained; see [NOTICE.md](NOTICE.md).
 
-The Codex path now runs real, explicitly configured OpenCode/Venice and Google
-Gemini CLI models, plus optional context-only OpenAI-compatible API participants.
+The Codex path runs explicitly configured OpenCode/Venice, Gemini CLI and
+Antigravity models. It also supports context-only Codex CLI and
+OpenAI-compatible API participants.
 Independent answers run in parallel; fresh anonymous peer reviews produce validated
 rankings; the current Codex chat verifies code findings and writes the synthesis.
 Failures remain visible and are excluded from rankings. There is no simulation,
 automatic provider/model switch or authentication/billing fallback.
 
+Each `$council` invocation delegates runner operations to one Codex subagent.
+By default, the chat waits for both rounds and returns the saved synthesis in
+the same turn. Ask to run in the background to get a launch receipt and return
+to the result later. Both modes use `start` to launch an independent collection
+worker. Use `status` and `results` to inspect saved work. See the
+[local guide](docs/local-codex.md) for host limits.
+
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke
 `$council` in your local Codex project. Python 3.11+ is required; the runner has no
-third-party Python dependencies. Audited CLI contracts are OpenCode 2.4.4 and
-Gemini CLI 0.72.0; unsupported versions fail closed.
+third-party Python dependencies. The checked CLI versions are OpenCode 2.4.4,
+Gemini CLI 0.72.0, and Antigravity CLI 1.5.23.
+
+The [Antigravity adapter](docs/antigravity-contract.md) runs both Council
+rounds with a dedicated Google account profile. In a normal run, repository
+reads are available in the first round. Selected-file mode allows reads of
+the listed snapshots in both rounds. Run `agy-login` to check the profile and
+sign-in before collection.
+See [validation results](docs/durable-council-validation.md) for test coverage
+and the remaining installation and host limitations.
 
 The material below documents the preserved upstream persona workflows for other
 hosts. Its automatic routing, simulation and legacy mode flags do **not** apply

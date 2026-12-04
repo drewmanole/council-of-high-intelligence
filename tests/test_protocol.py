@@ -9,8 +9,10 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.protocol import (  # noqa: E402
+    ReviewConflict,
     aggregate_rankings,
     anonymous_ballot,
+    parse_ballot,
     parse_review,
     review_prompt,
     stage1_prompt,
@@ -32,6 +34,19 @@ def valid_review():
             }
         ],
     }
+
+
+def ranked_review():
+    review = valid_review()
+    critiques = {item["label"]: item for item in review["critiques"]}
+    return {
+        "ranked_critiques": [critiques[label] for label in review["ranking"]],
+        "disagreements": review["disagreements"],
+    }
+
+
+def repeat_key(review, key, copy_value):
+    return json.dumps(review)[:-1] + ", " + json.dumps(key) + ": " + json.dumps(copy_value) + "}"
 
 
 class AnonymizationTests(unittest.TestCase):
@@ -138,6 +153,13 @@ class AnonymizationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             review_prompt("Q", "C", [{"label": "Response A", "text": "Answer", "model": "secret-model"}])
 
+    def test_review_prompt_asks_for_the_order_in_one_field(self):
+        prompt = review_prompt("Q", "C", [{"label": "Response A", "text": "Answer"}])
+        example = prompt.split("Return only one JSON object with exactly these fields:\n", 1)[1]
+        fields, _ = json.JSONDecoder().raw_decode(example)
+        self.assertEqual(set(fields), {"ranked_critiques", "disagreements"})
+        self.assertIn("The order of the critiques is the ranking.", prompt)
+
     def test_same_question_and_materials_survive_both_stages_losslessly(self):
         question = "Check cancellation; preserve α and `quotes`."
         context = "File: server.go\n42: <-ctx.Done()\nPATCH: + return ctx.Err()"
@@ -145,9 +167,7 @@ class AnonymizationTests(unittest.TestCase):
         self.assertEqual(first, stage1_prompt(question, context, "review"))
         visible, _ = anonymous_ballot(self.answers, random.Random(3))
         second = review_prompt(question, context, visible)
-        for prompt in (first, second):
-            data, _ = json.JSONDecoder().raw_decode(prompt.split("exact text):\n", 1)[1])
-            self.assertEqual(data, {"question": question, "prepared_materials": context})
+        self.assert_shared_inputs(first, second, question, context)
         self.assertIn("Never edit, run a shell", first)
         self.assertIn("Do not identify your model", first)
         self.assertIn("Do not read or search the repository again", second)
@@ -167,14 +187,88 @@ class AnonymizationTests(unittest.TestCase):
         second = review_prompt(question, context, ballot)
         for prompt in (first, second):
             self.assertNotIn("@", prompt)
-            data, _ = json.JSONDecoder().raw_decode(prompt.split("exact text):\n", 1)[1])
-            self.assertEqual(data, {"question": question, "prepared_materials": context})
+        self.assert_shared_inputs(first, second, question, context)
         decoded, _ = json.JSONDecoder().raw_decode(second.split("Anonymous answers (JSON data):\n", 1)[1])
         self.assertEqual(decoded, ballot)
+
+    def assert_shared_inputs(self, first, second, question, context):
+        decode = json.JSONDecoder().raw_decode
+        first_data, _ = decode(first.split("exact text):\n", 1)[1])
+        second_question, _ = decode(second.split("Original question (JSON data):\n", 1)[1])
+        second_materials, _ = decode(second.split("Prepared materials (JSON data):\n", 1)[1])
+        self.assertEqual(first_data, {"question": question, "prepared_materials": context})
+        self.assertEqual(second_question, question)
+        self.assertEqual(second_materials, context)
+        headings = ["Return only one JSON", "Original question", "Anonymous answers", "Prepared materials"]
+        positions = [second.index(heading) for heading in headings]
+        self.assertEqual(positions, sorted(positions))
+        for prompt in (first, second):
+            self.assertIn("COUNCIL_INPUT_INCOMPLETE", prompt)
+            self.assertTrue(prompt.endswith("\nCOUNCIL_INPUT_END\n"))
 
 
 class ReviewValidationTests(unittest.TestCase):
     labels = ["Response A", "Response B"]
+
+    def test_ranked_critiques_keep_assessments_with_their_labels(self):
+        source = ranked_review()
+        result = parse_ballot(json.dumps({**source, "ranking_note": ["extra"]}), self.labels)
+        self.assertEqual((result.format, result.order_field, result.order_copies),
+                         ("ranked_critiques", "ranked_critiques", 1))
+        self.assertEqual(result.review["critiques"], source["ranked_critiques"])
+        self.assertEqual(result.review["ranking"], ["Response B", "Response A"])
+        self.assertEqual(result.review["disagreements"], source["disagreements"])
+
+    def test_only_identical_complete_order_copies_are_accepted(self):
+        for source, field, format_name in (
+            (valid_review(), "ranking", "legacy"),
+            (ranked_review(), "ranked_critiques", "ranked_critiques"),
+        ):
+            with self.subTest(field=field):
+                order = source[field]
+                valid = parse_ballot(json.dumps(source), self.labels)
+                combined = parse_ballot(repeat_key(source, field, order), self.labels)
+                self.assertEqual((combined.format, combined.order_field, combined.order_copies),
+                                 (format_name, field, 2))
+                self.assertEqual(combined.review, valid.review)
+                with self.assertRaisesRegex(ReviewConflict, f"conflicting copies of {field}"):
+                    parse_ballot(repeat_key(source, field, order[::-1]), self.labels)
+                with self.assertRaises(ValueError):
+                    parse_ballot(repeat_key(source, field, order[:1]), self.labels)
+        source = ranked_review()
+        different_assessments = copy.deepcopy(source["ranked_critiques"])
+        different_assessments[0]["assessment"] += " More evidence is available."
+        with self.assertRaisesRegex(ReviewConflict, "conflicting copies of ranked_critiques"):
+            parse_ballot(repeat_key(source, "ranked_critiques", different_assessments), self.labels)
+
+    def test_mixed_ballot_formats_are_rejected(self):
+        source = ranked_review()
+        legacy = valid_review()
+        for key in ("ranking", "critiques"):
+            with self.subTest(key=key), self.assertRaisesRegex(ReviewConflict, "both ballot formats"):
+                parse_ballot(json.dumps({**source, key: legacy[key]}), self.labels)
+
+    def test_ranked_critiques_require_every_label_and_nonempty_assessments(self):
+        source = ranked_review()
+        first, second = source["ranked_critiques"]
+        for critiques in ([first], [first, first], [first, {**second, "label": "Response C"}],
+                          [first, {**second, "assessment": ""}]):
+            with self.subTest(critiques=critiques), self.assertRaises(ValueError):
+                parse_ballot(json.dumps({**source, "ranked_critiques": critiques}), self.labels)
+
+    def test_additional_top_level_fields_are_ignored(self):
+        ballot = valid_review()
+        for extra in ("Other evidence.", None, ["source"], {"source": True}, 3, False):
+            with self.subTest(extra=extra):
+                payload = {**ballot, "ranking_note": extra, "author": "provider/model"}
+                self.assertEqual(parse_review(json.dumps(payload), self.labels), ballot)
+
+    def test_additional_fields_do_not_make_an_incomplete_ballot_valid(self):
+        for field in valid_review():
+            payload = {**valid_review(), "ranking_note": "An explanation."}
+            del payload[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parse_review(json.dumps(payload), self.labels)
 
     def test_valid_json_and_single_fence_are_accepted(self):
         review = valid_review()
@@ -221,13 +315,22 @@ class ReviewValidationTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 parse_review(json.dumps(review), self.labels)
 
-    def test_unknown_fields_duplicate_keys_and_nonstandard_numbers_fail(self):
-        review = valid_review()
-        review["author"] = "provider/model"
-        with self.assertRaises(ValueError):
-            parse_review(json.dumps(review), self.labels)
+    def test_additional_nested_fields_are_rejected(self):
+        for field in ("critiques", "disagreements"):
+            review = valid_review()
+            review[field][0]["author"] = "provider/model"
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parse_review(json.dumps(review), self.labels)
+
+    def test_duplicate_keys_and_nonstandard_numbers_fail(self):
         payload = json.dumps(valid_review())
         for text in [payload[:-1] + ', "ranking": ["Response A", "Response B"]}',
+                     payload[:-1] + ', "extra": null, "extra": null}',
+                     payload[:-1] + ', "extra": {"ranking": [], "ranking": []}}',
+                     repeat_key(valid_review(), "disagreements", valid_review()["disagreements"]),
+                     json.dumps(ranked_review()).replace(
+                         '"label": "Response B"', '"label": "Response B", "label": "Response B"', 1),
+                     payload[:-1] + ', "extra": NaN}',
                      payload.replace('"Response B", "Response A"', 'NaN, "Response A"')]:
             with self.subTest(text=text), self.assertRaises(ValueError):
                 parse_review(text, self.labels)
