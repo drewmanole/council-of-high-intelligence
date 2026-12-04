@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import antigravity, antigravity_profile
 from council_runtime.common import PreparedCommand, ProcessResult, RouteError, fcntl, state_lock, write_private
 from council_runtime.config import load_config
-from council_runtime.protocol import review_prompt
+from council_runtime.jobs import read_status
+from council_runtime.protocol import review_prompt, stage1_prompt
 from council_runtime.runner import _invoke, finalize, run_council
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
@@ -194,6 +195,17 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(all(x["ballots"] == 2 for x in result["ranking"]))
         self.assertEqual(len(result["stage2"]), 3)  # no correction call
 
+    def test_extra_ballot_fields_are_kept_in_the_transcript_only(self):
+        with api_fixture() as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            result = self.run_council(self.config(endpoint, "extra_fields"))
+        record = result["stage2"][0]
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["counts"]["valid_reviews"], 3)
+        self.assertEqual(set(record["review"]), {"critiques", "ranking", "disagreements"})
+        self.assertEqual(json.loads(record["text"])["extra"], {"count": 3})
+        self.assertIn("Preserve this note in the transcript.", (self.root / "run" / "report.md").read_text())
+
     def test_one_valid_ballot_remains_visible_without_a_ranking(self):
         with api_fixture("invalid_review_encoding") as server:
             config = self.config(f"http://127.0.0.1:{server.server_port}/v1", "invalid_review")
@@ -266,6 +278,20 @@ class RunnerTests(unittest.TestCase):
                     self.assertCountEqual([item["text"] for item in result["anonymous_ballot"]], visible_texts)
                     self.assertIsNone(result["stage2_skip_reason"])
 
+    def test_stage1_global_limit_counts_question_and_instructions(self):
+        config = self.config("http://127.0.0.1:54321/v1")
+        context = "Prepared materials. " + "я" * 500
+        bytes_used = len(stage1_prompt(QUESTION, context, "review").encode("utf-8"))
+        config["limits"]["max_context_bytes"] = bytes_used - 1
+        with (patch("council_runtime.runner.initial_context", return_value=context),
+              patch("council_runtime.runner.run_stage") as collect,
+              self.assertRaisesRegex(RouteError, f"Stage 1 prompt is {bytes_used} bytes")):
+            self.run_council(config)
+        collect.assert_not_called()
+        status = read_status(self.root / "run")
+        self.assertEqual(status["status"], "failed")
+        self.assertIn(f"{bytes_used} bytes", status["error"])
+
     def test_timeout_and_snapshot_write_exclude_seat_and_preserve_source(self):
         for behavior in ("hang", "mutate"):
             with self.subTest(behavior=behavior), api_fixture() as server:
@@ -289,12 +315,12 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
 
-    def _antigravity_and_opencode(self, mismatched_stage=None):
+    def _antigravity_and_opencode(self, mismatched_stage=None, *, behavior="ok", third_seat=False, name=None):
         config = self.config("https://example.invalid/v1")
         agy = {"id": "agy", "type": "antigravity", "command": [sys.executable],
                "model": "fixture-claude-thinking", "version": antigravity.VERSION,
                "auth": {"mode": "google_subscription"}}
-        config["participants"] = [agy, config["participants"][0]]
+        config["participants"] = [agy, *config["participants"][:2 if third_seat else 1]]
         verified = []
 
         def prepare(participant, stage, workspace, state, env, _source_env, **_options):
@@ -306,7 +332,7 @@ class RunnerTests(unittest.TestCase):
                 return "other-private-session" if stage == mismatched_stage else f"fixture-antigravity-{stage}"
 
             agent = "council-read" if stage == 1 else "council-text"
-            argv = [sys.executable, str(FIXTURE), "antigravity", str(self.log), "ok",
+            argv = [sys.executable, str(FIXTURE), "antigravity", str(self.log), behavior,
                     "--model", participant["model"], "--agent", agent]
 
             def parse_response(stdout, model, round_number):
@@ -317,7 +343,7 @@ class RunnerTests(unittest.TestCase):
                                    stdin_format="antigravity_ndjson", keep_raw_output=False,
                                    parse_response=parse_response)
 
-        name = "run" if mismatched_stage is None else f"mismatched-{mismatched_stage}"
+        name = name or ("run" if mismatched_stage is None else f"mismatched-{mismatched_stage}")
         with patch.object(antigravity, "prepare", side_effect=prepare):
             result = self.run_council(config, name)
         return result, verified, self.root / name / "run.json"
@@ -352,6 +378,51 @@ class RunnerTests(unittest.TestCase):
                 self.assertFalse(result["ranking"])
                 self.assertNotIn("other-private-session", transcript.read_text())
                 self.assertNotIn("fixture-antigravity-", transcript.read_text())
+
+    def test_antigravity_limit_keeps_healthy_routes_and_the_complete_ballot(self):
+        baseline, _, _ = self._antigravity_and_opencode(third_seat=True)
+        stage1_size = baseline["stage1"][0]["prompt_bytes"]
+        self.assertGreater(baseline["stage2"][0]["prompt_bytes"], stage1_size)
+        for stage, limit in ((1, stage1_size - 1), (2, stage1_size)):
+            with self.subTest(stage=stage), patch("council_runtime.runner.PROMPT_LIMIT_BYTES", limit):
+                result, verified, transcript = self._antigravity_and_opencode(
+                    third_seat=True, name=f"skip-agy-{stage}",
+                )
+                self.assertEqual(verified, list(range(1, stage)))
+                blocked = result[f"stage{stage}"][0]
+                self.assertEqual(blocked["status"], "input_too_large")
+                self.assertEqual(blocked["attempts"], 0)
+                self.assertEqual(blocked["prompt_limit_bytes"], limit)
+                self.assertGreater(blocked["prompt_bytes"], limit)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["stage2_skipped"], ["agy"])
+                self.assertEqual(result["counts"], {"configured": 3, "answers": stage + 1, "valid_reviews": 2})
+                self.assertEqual(len(result["ranking"]), stage + 1)
+                self.assertEqual("agy" in result["label_map"].values(), stage == 2)
+                for record in result["stage2"][-2:]:
+                    self.assertEqual(len(record["review"]["ranking"]), stage + 1)
+                issue, = read_status(transcript.parent)["input_issues"]
+                self.assertEqual((issue["participant_id"], issue["stage"]), ("agy", stage))
+                self.assertIn(blocked["error"], (transcript.parent / "report.md").read_text())
+
+    def test_antigravity_incomplete_input_signal_excludes_only_that_response(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result, _, transcript = self._antigravity_and_opencode(
+                    behavior=f"incomplete_{stage}", name=f"incomplete-{stage}",
+                )
+                record = result[f"stage{stage}"][0]
+                self.assertEqual(record["status"], "input_incomplete")
+                self.assertEqual(record["attempts"], 1)
+                self.assertIn("The final line is missing.", record["text"])
+                self.assertNotIn("review", record)
+                self.assertEqual(result["counts"]["answers"], stage)
+                self.assertEqual(result["counts"]["valid_reviews"], stage - 1)
+                self.assertEqual(result["ranking"], [])
+                issue, = read_status(transcript.parent)["input_issues"]
+                self.assertEqual(issue["status"], "input_incomplete")
+        result, _, _ = self._antigravity_and_opencode(behavior="quoted_input", name="quoted-input")
+        self.assertEqual(result["status"], "complete")
 
     def test_execution_guard_spans_the_subprocess_and_closes_on_error(self):
         calls = []

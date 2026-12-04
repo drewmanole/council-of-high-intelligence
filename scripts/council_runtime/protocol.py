@@ -16,6 +16,15 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 
+INPUT_INCOMPLETE = "COUNCIL_INPUT_INCOMPLETE"
+INPUT_END = "COUNCIL_INPUT_END"
+_INPUT_CHECK = (
+    f"If you are running in Antigravity and the final {INPUT_END} line or a required "
+    f"section is missing, or the CLI reports truncated input, reply with {INPUT_INCOMPLETE} "
+    "on the first line and a brief description on the next line. Otherwise follow the requested format.\n\n"
+)
+
+
 _FAMILY_IDENTIFIERS = {
     "gemini": ("Gemini", "Google", "Google Gemini"),
     "kimi": ("Kimi", "Moonshot", "Moonshot AI", "MoonshotAI"),
@@ -59,7 +68,7 @@ def stage1_prompt(question: str, context: str, mode: str) -> str:
         "and line references, evidence, and a concrete reproduction or failure scenario. Distinguish "
         "verified defects from hypotheses; do not invent lines or test results."
         if mode == "review"
-        else "Answer the architecture question. Explain assumptions, alternatives, "
+        else "Answer the architecture question or compare the supplied options. Explain assumptions, alternatives, "
         "tradeoffs, and evidence that would change your recommendation."
     )
     return (
@@ -72,7 +81,8 @@ def stage1_prompt(question: str, context: str, mode: str) -> str:
         "Do not identify your model, provider, participant name, or persona. "
         "You have not seen other answers; form your own conclusion.\n\n"
         f"{focus}\n\n"
-        + _task_data(question, context) + "\n"
+        + _INPUT_CHECK
+        + _task_data(question, context) + f"\n\n{INPUT_END}\n"
     )
 
 
@@ -188,10 +198,7 @@ def review_prompt(question: str, context: str, ballot: Sequence[Mapping[str, str
         "Judge reasoning and evidence, not repetition or agreement. Preserve "
         "plausible minority findings even if no other answer mentions them. "
         "A preference ranking does not establish whether a code defect exists.\n\n"
-        + _task_data(question, context) + "\n\n"
-        + "Anonymous answers (JSON data):\n"
-        + prompt_json(visible)
-        + "\n\nReturn only one JSON object with exactly these fields:\n"
+        "Return only one JSON object with exactly these fields:\n"
         '{"critiques": [{"label": "Response A", "assessment": "Evidence-based strengths, '
         'weaknesses, and unsupported claims"}], "ranking": ["Response A"], '
         '"disagreements": [{"labels": ["Response A"], "issue": "An unresolved '
@@ -202,7 +209,12 @@ def review_prompt(question: str, context: str, ballot: Sequence[Mapping[str, str
         "label exactly once, best first; no duplicates, omissions, extra labels, "
         "ties, or author names. disagreements must be a list, possibly empty. "
         "Each disagreement references one or more unique supplied labels and "
-        "contains nonempty issue and evidence_needed strings. Do not add fields.\n"
+        "contains nonempty issue and evidence_needed strings. Put other comments in "
+        "the existing assessment or disagreement fields.\n\n"
+        + _INPUT_CHECK
+        + "Original question (JSON data):\n" + prompt_json(question) + "\n\n"
+        + "Anonymous answers (JSON data):\n" + prompt_json(visible) + "\n\n"
+        + "Prepared materials (JSON data):\n" + prompt_json(context) + f"\n\n{INPUT_END}\n"
     )
 
 
@@ -251,8 +263,9 @@ def parse_review(text: str, labels: Sequence[str]) -> dict[str, Any]:
         value = json.loads(text, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
     except RecursionError:
         raise ValueError("review JSON is nested too deeply") from None
-    if not isinstance(value, dict) or set(value) != {"critiques", "ranking", "disagreements"}:
-        raise ValueError("review must contain exactly critiques, ranking, and disagreements")
+    required = ("critiques", "ranking", "disagreements")
+    if not isinstance(value, dict) or not all(field in value for field in required):
+        raise ValueError("The review requires critiques, ranking, and disagreements.")
     _permutation(value["ranking"], expected)
     critiques = value["critiques"]
     if not isinstance(critiques, list) or len(critiques) != len(expected):
@@ -283,7 +296,7 @@ def parse_review(text: str, labels: Sequence[str]) -> dict[str, Any]:
             raise ValueError("disagreement labels must be unique supplied labels")
         _nonempty_string(disagreement["issue"], "disagreement issue")
         _nonempty_string(disagreement["evidence_needed"], "evidence_needed")
-    return value
+    return {field: value[field] for field in required}
 
 
 def aggregate_rankings(

@@ -340,6 +340,34 @@ class JobTests(unittest.TestCase):
             self.finish(server)
             self.assertEqual(len(server.requests), 2)
 
+    def test_status_reports_large_input_while_another_route_is_running(self):
+        with held_api() as server:
+            path = self.config(server)
+            config = json.loads(path.read_text())
+            config["participants"][1] = {
+                "id": "seat-agy", "type": "antigravity", "command": [str(self.root / "unused-agy")],
+                "version": "1.5.23", "model": "gemini-4-neon-medium",
+                "auth": {"mode": "google_subscription"},
+            }
+            path.write_text(json.dumps(config))
+            material = self.root / "large-material.txt"
+            material.write_text("я" * 90_001, encoding="utf-8")
+            self.cli("start", "--config", path, "--mode", "review", "--repo", self.repo,
+                     "--question-file", self.question, "--material", material, "--output", self.output)
+            self.assertTrue(server.entered[1].wait(3))
+            self.wait_until(lambda: read_status(self.output)["input_issues"])
+            status = self.cli("status", "--run-dir", self.output)
+            issue, = status["input_issues"]
+            self.assertTrue(status["worker_alive"])
+            self.assertFalse(server.gates[1].is_set())
+            self.assertEqual((issue["participant_id"], issue["stage"], issue["status"]),
+                             ("seat-agy", 1, "input_too_large"))
+            self.assertGreater(issue["prompt_bytes"], issue["prompt_limit_bytes"])
+            result = self.finish(server)
+            self.assertEqual(result["counts"], {"configured": 3, "answers": 2, "valid_reviews": 2})
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["stage1"][1]["attempts"], 0)
+
     def test_status_reads_legacy_synchronous_artifacts_without_claiming_liveness(self):
         self.output.mkdir()
         result = {"status": "complete", "pipeline_status": "awaiting_chairman",
@@ -348,6 +376,7 @@ class JobTests(unittest.TestCase):
         status = self.cli("status", "--run-dir", self.output)
         self.assertEqual(status["job_status"], "untracked")
         self.assertIsNone(status["worker_alive"])
+        self.assertEqual(status["input_issues"], [])
         self.assertEqual(read_results(self.output), result)
 
     def test_start_rejects_missing_material_and_invalid_diff_before_launch(self):

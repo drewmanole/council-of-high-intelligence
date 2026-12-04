@@ -51,10 +51,19 @@ else:
     ranking = list(reversed(labels)) if kind == "gemini" else list(labels)
     if behavior == "invalid_review":
         ranking = [labels[0]] * len(labels)
-    text = json.dumps({"critiques": [{"label": label, "assessment": "Check the claim against code."} for label in labels],
-                       "ranking": ranking,
-                       "disagreements": [{"labels": [labels[0]], "issue": "Minority overflow claim remains unresolved",
-                                          "evidence_needed": "Read src/helper.py:1 and its callers"}]})
+    ballot = {"critiques": [{"label": label, "assessment": "Check the claim against code."} for label in labels],
+              "ranking": ranking,
+              "disagreements": [{"labels": [labels[0]], "issue": "Minority overflow claim remains unresolved",
+                                 "evidence_needed": "Read src/helper.py:1 and its callers"}]}
+    if behavior == "extra_fields":
+        ballot.update(ranking_note="Preserve this note in the transcript.", extra={"count": 3})
+    if behavior == "quoted_input":
+        ballot["critiques"][0]["assessment"] = "The example quotes COUNCIL_INPUT_INCOMPLETE."
+    text = json.dumps(ballot)
+if behavior == f"incomplete_{stage}":
+    text = "COUNCIL_INPUT_INCOMPLETE\nThe final line is missing."
+elif behavior == "quoted_input" and stage == 1:
+    text += " The example contains `COUNCIL_INPUT_INCOMPLETE` and `<truncated 12 bytes>`."
 log["finished"] = time.time()
 Path(log_dir).mkdir(parents=True, exist_ok=True)
 (Path(log_dir) / f"{kind}-{stage}.json").write_text(json.dumps(log))

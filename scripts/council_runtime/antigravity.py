@@ -19,6 +19,8 @@ from .common import (
 
 
 VERSION = "1.5.23"
+# Keep space for the text that this CLI build adds before it sends the request.
+PROMPT_LIMIT_BYTES = 180_000
 # Use the executable hashes from the verified Google updater archives.
 PROBE_SHA256 = {
     ("Linux", "x86_64"): "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9",

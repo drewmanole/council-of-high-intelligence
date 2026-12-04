@@ -391,6 +391,13 @@ def read_status(output: Path) -> dict:
         artifact_names += ("report.md",)
     timestamps = [value for value in (job.get("updated_at"), (result or {}).get("updated_at"),
                                      (result or {}).get("finished_at")) if isinstance(value, str)]
+    input_issues = [
+        {key: record[key] for key in ("participant_id", "stage", "status", "error",
+                                     "prompt_bytes", "prompt_limit_bytes") if key in record}
+        for stage in ("stage1", "stage2")
+        for record in (result or {}).get(stage, [])
+        if record.get("status") in {"input_too_large", "input_incomplete"}
+    ]
     return {"run_dir": str(output), "run_id": job.get("run_id"), "job_status": job["job_status"],
             "launch_acknowledged": job.get("launch_acknowledged", False), "worker_alive": alive,
             "status": result["status"] if result else job["job_status"],
@@ -398,6 +405,7 @@ def read_status(output: Path) -> dict:
                 (job["job_status"] if terminal_job else "initializing"),
             "chairman": chairman,
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
+            "input_issues": input_issues,
             "context_ready_at": (result or {}).get("context_ready_at"),
             "context_sha256": (result or {}).get("context_sha256"),
             "cancellation_requested": _cancellation_requested(output, job.get("run_id")),

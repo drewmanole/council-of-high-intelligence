@@ -65,6 +65,12 @@ an unknown build fails before Council sends a prompt.
 
 ## Validation limits
 
+Council limits the complete prompt to 180,000 UTF-8 bytes in both rounds.
+This leaves space for the text that the verified 1.5.23 build adds to the
+request. Local tests found that the CLI can cut the end of a larger request
+before it sends it and still report success. Council skips this route for
+the affected round when the prompt exceeds the limit.
+
 An Apple Silicon test used the real 1.5.23 executable with a local provider
 fixture. The second-round agent still declared `manage_task`. The managed
 hook denied a request to run it. First-round tests allowed a file inside the

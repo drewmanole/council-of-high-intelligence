@@ -2,8 +2,9 @@
 
 ## Scope and requirements
 
-Use one `council` skill in the local Codex desktop app to review a diff or ask an
-architecture question. One native subagent launches the Python collection
+Use one `council` skill in the local Codex desktop app to review a diff, ask an
+architecture question, or compare options against supplied sources. One native
+subagent launches the Python collection
 worker. By default, the parent Codex waits for collection and returns the
 synthesis in the same turn. Ask to run in the background to return to the
 result later.
@@ -371,6 +372,21 @@ The local probe found `codex-cli 0.172.0-alpha.2` on Linux, with
 version, help and feature output were checked. No real Codex Desktop launch,
 post-final subagent lifetime, idle-chat wake, or client-close behavior was tested.
 
+### Large materials
+
+Plan one package for all selected participants. Keep the requested question
+and all required evidence. For example, keep every entry on a required reading
+list and select only the relevant records from a large supporting catalogue.
+Give the user enough source identifiers to check the selection.
+
+Leave space for the Stage 2 instructions and complete anonymous answers.
+Council checks the final UTF-8 byte count in each round. The general
+`max_context_bytes` limit applies to the complete prompt in both rounds.
+Antigravity CLI 1.5.23 also has a Council limit of 180,000 bytes per prompt.
+When only this route exceeds its limit, Council skips it for that round and
+continues with the other routes. A usable Stage 1 answer remains in the ballot
+if only the review exceeds the limit. Council keeps the complete answers.
+
 ## Evidence, isolation and statuses
 
 Stage 1 uses the exact same question/context bytes for all participants, with
@@ -417,6 +433,10 @@ partial collections. Run outputs include:
 - `run.json`: every route, stdout/stderr, timeout/error, exact input hashes,
   successful answers, validated reviews, private label mapping and aggregate ranks.
 - `report.md`: separate answers/reviews, ranking, disagreement spread and failures.
+- `status` lists input issues by participant and round. `input_too_large`
+  means that Council skipped the request. `input_incomplete` means that
+  Antigravity returned the incomplete input signal. Council keeps that text
+  in the run but excludes it from the answer and ballot counts.
 - `initial-context.txt` and stage prompt files: the exact prepared inputs.
 - `chairman.md`: handoff instructions requiring verification of every important
   finding, including single-seat claims.
@@ -426,6 +446,8 @@ partial collections. Run outputs include:
 
 The runner checks each ballot for unknown or duplicate labels and missing
 positions. It calculates aggregate ranks when it has at least two valid ballots.
+Council ignores extra top-level fields when it reads a ballot. The original
+response in the transcript retains these fields.
 It keeps individual results when a limit or failure prevents aggregate ranking.
 The runner removes explicit self-identification and assigns shuffled labels.
 It keeps technology names that form part of an argument. Models can still use

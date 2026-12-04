@@ -22,6 +22,9 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roster validation drift guard** — `scripts/validate-roster.py`, wired into CI. Runs 166 structural checks that `SKILL.md` prose and `agents/*.md` frontmatter describe the same council: profile sizes and enumerated member lists against `profiles:` tags, polarity pairs resolvable/mutual/mirrored in the Polarity Pairs list, `reasoning_method` uniqueness (DMAD), triad references, and roster-table parity. Panel selection reads the frontmatter while the coordinator reads the prose, so drift silently seats the wrong members with no visible error. Complements `council-simulation-checklist.sh`, which greps for protocol features rather than checking roster consistency.
 
 ### Fixed
+- Check the complete prompt size before each Antigravity request and report
+  inputs that are too large or incomplete.
+- Accept valid peer review ballots with extra top-level fields.
 - Connect the isolated Antigravity profile to the user's default keychain on
   macOS. Check access before Antigravity starts.
 - Match the Antigravity policy receipt to the CLI response. Check profile and

@@ -74,7 +74,8 @@ class CodexExecTests(unittest.TestCase):
               patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
               patch.object(codex_exec, "run_process", side_effect=local_outputs)):
             for stage in (1, 2):
-                _, prepared = runner._prepare(self.participant, stage, self.root, snapshot, {}, "fixture")
+                _, prepared = runner._prepare(self.participant, stage, self.root, snapshot, {}, "fixture",
+                                              prompt_bytes=0)
                 self.assertIsNotNone(prepared)
                 self.assertEqual(list(prepared.cwd.iterdir()), [])
                 isolated = Path(prepared.env["CODEX_HOME"])

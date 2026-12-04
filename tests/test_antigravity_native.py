@@ -16,7 +16,8 @@ from council_runtime.antigravity_hook import POLICY_ENV
 from council_runtime.antigravity_profile import initialize_profile
 from council_runtime.common import run_process
 from council_runtime.context import digest
-from council_runtime.runner import _invoke, _prepare
+from council_runtime.protocol import INPUT_END, review_prompt, stage1_prompt
+from council_runtime.runner import _invoke, _prepare, run_stage
 
 
 NATIVE_COMMAND = os.environ.get("COUNCIL_NATIVE_AGY_COMMAND")
@@ -50,7 +51,9 @@ class NativeAntigravityTests(unittest.TestCase):
             for case, stage in (("inside", 1), ("outside", 1), ("task", 2), ("text", 2), ("mismatch", 2)):
                 with self.subTest(case=case):
                     state = root / case
-                    record, prepared = _prepare(seat, stage, state, snapshot, {}, digest(prompt))
+                    record, prepared = _prepare(
+                        seat, stage, state, snapshot, {}, digest(prompt), prompt_bytes=len(prompt.encode("utf-8")),
+                    )
                     self.assertIsNotNone(prepared, record.get("error"))
                     tool = {
                         "inside": {"name": "read_file", "args": {"Path": "source.txt"}},
@@ -82,7 +85,73 @@ class NativeAntigravityTests(unittest.TestCase):
                     elif tool:
                         self.assertIn("denied by pre-tool hook", json.dumps(requests[1]))
 
-    def run_fixture(self, prepared, seat, record, prompt, manifest, tool, *, mismatch=False):
+    def test_prompt_limit_keeps_the_full_input_or_skips_the_cli(self):
+        with tempfile.TemporaryDirectory(prefix="council-native-limit-") as directory:
+            root = Path(directory).resolve()
+            profile = initialize_profile(root / "profile")
+            snapshot = root / "snapshot"
+            snapshot.mkdir()
+            seat = {
+                "id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
+                "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                "auth": {"mode": "google_subscription", "profile_home": str(profile)},
+            }
+            labels = ["Response A", "Response B"]
+            ballot = [{"label": label, "text": "Check the evidence."} for label in labels]
+            review = json.dumps({
+                "critiques": [{"label": label, "assessment": "Compare the examples."} for label in labels],
+                "ranking": labels, "disagreements": [],
+            })
+            question = "Compare the supplied examples."
+            manifest = {"files": []}
+
+            for stage in (1, 2):
+                def build_prompt(context):
+                    if stage == 1:
+                        return stage1_prompt(question, context, "architecture")
+                    return review_prompt(question, context, ballot)
+
+                overhead = len(build_prompt("").encode("utf-8"))
+                for size in (179_999, 180_000, 180_001):
+                    with self.subTest(stage=stage, size=size):
+                        filler = size - overhead
+                        prompt = build_prompt("я" * (filler // 2) + "x" * (filler % 2))
+                        self.assertEqual(len(prompt.encode("utf-8")), size)
+                        state = root / f"{stage}-{size}"
+                        requests = []
+
+                        def invoke_fixture(participant, record, prepared, prompt, _limits, manifest, labels, _cancel):
+                            requests.extend(self.run_fixture(
+                                prepared, participant, record, prompt, manifest, None, labels=labels,
+                                response_text=review if stage == 2 else FIXTURE_REPLY,
+                            ))
+                            return record
+
+                        with patch("council_runtime.runner._invoke", side_effect=invoke_fixture):
+                            record, = run_stage([seat], stage, prompt, state, snapshot, {},
+                                                {"max_output_bytes": 1_000_000}, manifest,
+                                                labels if stage == 2 else None)
+                        self.assertEqual(record["prompt_bytes"], size)
+                        self.assertEqual(record["prompt_limit_bytes"], 180_000)
+                        if size > 180_000:
+                            self.assertEqual(record["status"], "input_too_large")
+                            self.assertEqual(record["attempts"], 0)
+                            self.assertEqual(requests, [])
+                            self.assertFalse(state.exists())
+                            continue
+                        self.assertEqual(record["status"], "ok", record.get("error"))
+                        self.assertEqual(len(requests), 1)
+                        contents = requests[0]["contents"]
+                        user_text = "\n".join(
+                            part.get("text", "") for content in contents if content["role"] == "user"
+                            for part in content["parts"]
+                        )
+                        self.assertIn(prompt.rstrip("\n"), user_text)
+                        self.assertIn(INPUT_END, user_text.splitlines())
+                        self.assertNotIn("<truncated ", user_text)
+
+    def run_fixture(self, prepared, seat, record, prompt, manifest, tool, *, mismatch=False, labels=None,
+                    response_text=FIXTURE_REPLY):
         requests = []
 
         class Fixture(BaseHTTPRequestHandler):
@@ -98,7 +167,7 @@ class NativeAntigravityTests(unittest.TestCase):
                     return
                 requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
                 first_request = len(requests) == 1
-                reply = {"functionCall": tool} if tool and first_request else {"text": FIXTURE_REPLY}
+                reply = {"functionCall": tool} if tool and first_request else {"text": response_text}
                 candidate = {"content": {"role": "model", "parts": [reply]}, "finishReason": "STOP"}
                 response = b"data: " + json.dumps({"candidates": [candidate]}).encode() + b"\n\n"
                 self.send_response(200)
@@ -135,7 +204,7 @@ class NativeAntigravityTests(unittest.TestCase):
 
         try:
             with patch("council_runtime.runner.run_process", side_effect=confirm_native_receipt):
-                _invoke(seat, record, prepared, prompt, {"max_output_bytes": 1_000_000}, manifest, None)
+                _invoke(seat, record, prepared, prompt, {"max_output_bytes": 1_000_000}, manifest, labels)
         finally:
             server.shutdown()
             server.server_close()

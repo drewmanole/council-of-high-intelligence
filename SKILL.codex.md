@@ -1,6 +1,6 @@
 ---
 name: council
-description: "Use when the user requests a model council for a code review or architecture question. Collect independent answers from configured CLI and API models, get anonymous peer rankings, and synthesize in the current Codex chat."
+description: "Use when the user requests a model council for code review, an architecture question, or a comparison of options against supplied sources. Collect independent answers, get anonymous peer rankings, and synthesize in the current Codex chat."
 ---
 
 # Council for local Codex
@@ -80,8 +80,11 @@ log in, upgrade versions, add a paid API route or rewrite configuration implicit
 If the user has not selected routes yet, point to the examples and ask only for
 the missing selections. Never treat a fixture as a real participant.
 
-Choose `review` or `architecture`. Use the user's question verbatim, preserving
-constraints. For a diff review, resolve the repository root and the intended base
+Choose `review` for a diff review and `architecture` for an architecture
+question. If the user explicitly requests Council to compare options against
+source material, use `architecture` without a diff and verify the recommendation
+against those sources. Use the user's question verbatim, preserving constraints.
+For a diff review, resolve the repository root and the intended base
 revision. `--diff HEAD` includes tracked staged and unstaged working-tree changes;
 it is not a branch PR diff. Use the user-selected base or a resolved merge-base
 for a branch review. Add explicitly requested untracked files to CLI snapshots
@@ -99,6 +102,15 @@ files. Use the same prepared context for every participant. Include source excer
 needed by context-only seats, including direct API and Codex CLI. These seats
 receive the supplied text and cannot explore the repository. CLI seats with
 snapshot access may read and search the frozen tracked files.
+
+If the selected materials are large, prepare one compact package from the
+materials the user selected. Keep the question, criteria, and all required
+items. Use excerpts or a selection with source identifiers for large
+supporting files. Tell the user what you included, shortened, or omitted.
+If the user requires the full materials, supply them in full. See
+[the local guide](docs/local-codex.md#large-materials) for the input limit and
+how to leave space for the anonymous answers.
+
 The desktop session needs read access to the selected credential source, write
 access to temporary files and run results, and network access to the selected
 provider routes. Antigravity also needs write access to its dedicated profile.
@@ -212,15 +224,18 @@ and appropriate for the user's review task.
 
 Start the synthesis with the saved collection status and the number of
 independent answers and valid reviews. State when fewer than two valid ballots
-leave the run without an aggregate rank. Answer in the user's language and
+leave the run without an aggregate rank. For each skipped or incomplete input,
+name the participant, round, and saved reason. Answer in the user's language and
 include these items:
 
 - Actual participants and routes.
 - Confirmed findings with severity, path/lines and concrete failure conditions,
-  or an architecture recommendation with assumptions and tradeoffs.
+  or a recommendation with the evidence, assumptions, and tradeoffs.
 - Important dismissed/unverified claims with evidence and remaining disagreements.
 - Aggregate ranks and valid ballot counts as advisory information.
-- For architecture, acceptable compromises, kill criteria and one concrete next step.
+- For architecture or a comparison, the assumptions that affect the recommendation
+  and one concrete next step. For architecture decisions, include the conditions
+  that would rule out the recommended option.
 - A link to the transcript showing each answer, critique, ranking and error.
 
 Write the synthesis and verification data to a new private input directory
