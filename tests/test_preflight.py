@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import antigravity, gemini, opencode
-from council_runtime.common import PreparedCommand
+from council_runtime.common import PreparedCommand, RouteError
 from council_runtime.preflight import preflight
 
 
@@ -129,6 +129,20 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(route["checks"]["authorization_source"], "profile_available_locally")
         self.assertEqual(route["checks"]["peer_review_tool_execution"], "denied_by_managed_hook")
         self.assertNotIn("peer_review_tools", route["checks"])
+
+    def test_unavailable_keychain_only_blocks_antigravity(self):
+        participant = {"id": "agy", "type": "antigravity", "command": [sys.executable],
+                       "version": antigravity.VERSION, "model": "fixture-model",
+                       "auth": {"mode": "google_subscription"}}
+        api_participant = api_seat()
+        with patch.object(antigravity, "prepare", side_effect=RouteError("Cannot find the default macOS Keychain.")):
+            result = preflight({"participants": [participant, api_participant]}, {"SELECTED_API_KEY": "fixture"})
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["provider_calls"], 0)
+        agy, api = result["participants"]
+        self.assertEqual(agy["status"], "unavailable")
+        self.assertIn("Keychain", agy["error"])
+        self.assertEqual(api["status"], "ready")
 
 
 if __name__ == "__main__":

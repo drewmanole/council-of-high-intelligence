@@ -105,4 +105,4 @@ jobs:
           PYTHONPATH: tests
         run: >-
           python3 -m unittest -v test_common test_context test_jobs test_runner
-          test_antigravity test_antigravity_profile test_antigravity_native
+          test_antigravity test_antigravity_profile test_antigravity_keychain test_antigravity_native

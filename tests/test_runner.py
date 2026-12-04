@@ -395,7 +395,8 @@ class RunnerTests(unittest.TestCase):
 
     @unittest.skipIf(fcntl is None, "Profile locks require POSIX.")
     def test_profile_lock_survives_worker_termination_until_provider_exits(self):
-        home = antigravity_profile.initialize_profile(self.root / "profile")
+        with patch.object(antigravity_profile, "configure_keychain"):
+            home = antigravity_profile.initialize_profile(self.root / "profile")
         started = self.root / "provider-started"
         release = self.root / "provider-release"
         provider_code = """
@@ -412,10 +413,13 @@ while not release.exists() and time.monotonic() < deadline:
 import os
 import sys
 from pathlib import Path
-from council_runtime.antigravity_profile import profile_run_guard
+from council_runtime import antigravity_profile
 from council_runtime.common import run_process
 home, code, started, release = sys.argv[1:]
-with profile_run_guard(Path(home)) as fd:
+def fixture_keychain(home, *, create):
+    pass
+antigravity_profile.configure_keychain = fixture_keychain
+with antigravity_profile.profile_run_guard(Path(home)) as fd:
     result = run_process([sys.executable, "-c", code, started, release], cwd=Path(home),
                          env=dict(os.environ), timeout=20, pass_fds=(fd,))
     sys.exit(result.exit_code or 0)

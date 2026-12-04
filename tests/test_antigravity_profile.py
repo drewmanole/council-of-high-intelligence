@@ -30,6 +30,7 @@ class AntigravityProfileTests(unittest.TestCase):
         self.workspace.mkdir()
         self.state.mkdir()
         self.settings = self.home / ".gemini/antigravity-cli/settings.json"
+        self.keychain = self.enterContext(patch.object(profile, "configure_keychain"))
 
     def prepare(self, stage=1):
         base_env = {"HOME": "/unexpected/home", "XDG_DATA_HOME": "/unexpected/data", "TMPDIR": str(self.state),
@@ -84,6 +85,30 @@ class AntigravityProfileTests(unittest.TestCase):
             profile.initialize_profile(self.home)
         self.assertEqual(seed.read_text(), "preserve this file")
         self.assertFalse(self.settings.exists())
+        self.keychain.assert_not_called()
+
+    def test_profile_setup_refresh_and_prepare_check_the_keychain(self):
+        profile.initialize_profile(self.home)
+        self.keychain.assert_called_with(self.home, create=True)
+        self.keychain.reset_mock()
+        with patch.object(profile, "_write_refresh_file") as write:
+            profile.refresh_profile(self.home)
+        write.assert_not_called()
+        self.keychain.assert_called_with(self.home, create=True)
+        self.keychain.reset_mock()
+        self.prepare()
+        self.keychain.assert_called_with(self.home, create=False)
+
+    def test_keychain_failure_stops_preparation_and_cli_login(self):
+        profile.initialize_profile(self.home)
+        self.keychain.side_effect = RouteError("Keychain fixture failure.")
+        with self.assertRaisesRegex(RouteError, "Keychain fixture failure"):
+            self.prepare()
+        with patch("council_runtime.antigravity._copy_verified_probe"), \
+                patch.object(profile.subprocess, "run") as cli:
+            with self.assertRaisesRegex(RouteError, "Keychain fixture failure"):
+                profile.login(self.home, sys.executable, list_models=True)
+        cli.assert_not_called()
 
     def test_rejects_profile_overrides_and_altered_customizations(self):
         profile.initialize_profile(self.home)

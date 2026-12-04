@@ -27,6 +27,9 @@ OTHER_SESSION = "fixture-unrelated-policy-session"
 
 @unittest.skipUnless(NATIVE_COMMAND, "Set COUNCIL_NATIVE_AGY_COMMAND to test the pinned Antigravity executable")
 class NativeAntigravityTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("council_runtime.antigravity_profile.configure_keychain"))
+
     def test_managed_policy_with_the_real_cli_and_loopback_provider(self):
         with tempfile.TemporaryDirectory(prefix="council-native-agy-") as directory:
             root = Path(directory).resolve()

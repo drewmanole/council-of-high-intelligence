@@ -121,7 +121,8 @@ After interactive sign-in, `agy-login` checks the profile and uses `agy usage`
 to check account access. This check sends no prompt. The account can still lack
 access to the selected model.
 
-If the managed policy or its Python interpreter needs an update, run:
+To update an existing profile, refresh its policy files, or reconnect the
+default keychain on macOS, run:
 
 ```bash
 python3 scripts/council.py agy-profile refresh \
@@ -134,9 +135,17 @@ If the profile is busy, finish those sessions before you refresh it. Repeat the
 refresh if an interruption left the last update incomplete. The command updates
 Council's managed files and retains the existing account and settings.
 
-The local `preflight` checks the executable and managed profile. It cannot
-confirm account access to a model. The CLI reports account and quota failures
-in collection. Council sets `useG1Credits` to `false` and uses account sign-in.
+On macOS, `agy-login` and `agy-profile refresh` link the profile's
+`Library/Keychains/login.keychain-db` to the user's default keychain.
+Credentials stay in the existing keychain. Council checks that macOS can
+find that keychain from the isolated profile. It checks this during
+`preflight` and before a model call. If the check fails, the Antigravity
+route is unavailable. Other participants can still run. Linux uses the
+existing profile setup.
+
+The local `preflight` checks the executable and managed profile. The CLI
+reports model access and quota failures during collection. Council sets
+`useG1Credits` to `false` and uses account sign-in.
 
 In the first round the adapter permits file reads inside the copied snapshot.
 In peer review it uses a fresh session and blocks all tool calls before

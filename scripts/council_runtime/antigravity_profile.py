@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .antigravity_hook import NONCE_ENV, POLICY_ENV, TOOL_DENIED_REASON
+from .antigravity_keychain import configure_keychain
 from .common import RouteError, fcntl, resolve_command, run_process, write_private
 
 
@@ -330,6 +331,7 @@ def _initialized_profile(profile_home: Path):
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         with _profile_lock(home, exclusive=True) as fd:
             _initialize_locked(home)
+            configure_keychain(home, create=True)
             yield home, fd
     except (OSError, ValueError, RuntimeError):
         raise RouteError("Cannot set up the private Antigravity profile.") from None
@@ -380,6 +382,7 @@ def refresh_profile(profile_home: Path) -> Path:
             _recognize_snapshot(home, previous)
             _discard_staged_refresh(home)
             target = _managed_files(home, _current_python())
+            configure_keychain(home, create=True)
             if all(_fingerprint(path, previous[path]) == _fingerprint(path, target[path]) for path in target):
                 return home
             journal = {name: {str(path): value for path, value in files.items()}
@@ -406,6 +409,7 @@ def profile_run_guard(profile_home: Path):
     home = _profile_path(profile_home)
     with _profile_lock(home, exclusive=False) as fd:
         _check_profile(home)
+        configure_keychain(home, create=False)
         yield fd
 
 
