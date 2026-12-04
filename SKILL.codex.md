@@ -234,8 +234,8 @@ include these items:
 - Important dismissed/unverified claims with evidence and remaining disagreements.
 - Aggregate ranks and valid ballot counts as advisory information.
 - For architecture or a comparison, the assumptions that affect the recommendation
-  and one concrete next step. For architecture decisions, include the conditions
-  that would rule out the recommended option.
+  and one concrete next step. For architecture decisions, state the
+  acceptable compromises and kill criteria. Explain which conditions rule out the option.
 - A link to the transcript showing each answer, critique, ranking and error.
 
 Write the synthesis and verification data to a new private input directory
