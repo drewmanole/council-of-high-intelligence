@@ -32,15 +32,23 @@ class AntigravityProfileTests(unittest.TestCase):
         self.settings = self.home / ".gemini/antigravity-cli/settings.json"
         self.keychain = self.enterContext(patch.object(profile, "configure_keychain"))
 
-    def prepare(self, stage=1):
+    def prepare(self, stage=1, *, source_files=None):
         base_env = {"HOME": "/unexpected/home", "XDG_DATA_HOME": "/unexpected/data", "TMPDIR": str(self.state),
                     "GOOGLE_GEMINI_BASE_URL": "https://unexpected.invalid", "GEMINI_API_KEY": "test-key", "AGY_ADC_AUTH": "true"}
-        return profile.prepare_profile(self.home, base_env, stage=stage, workspace=self.workspace, state=self.state)
+        return profile.prepare_profile(self.home, base_env, stage=stage, workspace=self.workspace, state=self.state,
+                                       source_files=source_files)
 
-    def legacy_profile(self):
+    def legacy_profile(self, version=1):
         self.home.mkdir(mode=0o700)
         files = profile._managed_files(self.home, "/usr/bin/python3")
-        files[profile._MARKER] = '{"version":1}\n'
+        files[profile._HOOK] = (Path(__file__).parent / "fixtures/antigravity_hook_v2.txt").read_text()
+        if version == 1:
+            files[profile._MARKER] = '{"version":1}\n'
+        else:
+            marker = json.loads(files[profile._MARKER])
+            marker["version"] = version
+            marker["managed"][str(profile._HOOK)] = profile._fingerprint(profile._HOOK, files[profile._HOOK])
+            files[profile._MARKER] = profile._document(marker)
         for path, value in files.items():
             write_private(self.home / path, value)
         write_private(self.settings, '{ "trustedWorkspaces": ["/some/workspace"], "useG1Credits": false }\n')
@@ -155,13 +163,70 @@ class AntigravityProfileTests(unittest.TestCase):
         self.assertEqual(profile.refresh_profile(self.home), self.home)
         marker_path = self.home / profile._MARKER
         marker = json.loads(marker_path.read_text())
-        self.assertEqual(marker["version"], 2)
+        self.assertEqual(marker["version"], profile.PROFILE_VERSION)
         self.assertEqual(marker["python"], str(Path(sys.executable).resolve()))
         self.assertEqual({path: path.read_bytes() for path in protected}, protected)
         self.prepare()
         with patch.object(profile, "_write_refresh_file") as write:
             self.assertEqual(profile.refresh_profile(self.home), self.home)
         write.assert_not_called()
+
+    def test_refresh_enables_selected_reads_for_a_version_two_profile(self):
+        self.legacy_profile(2)
+        credential = self.home / ".gemini/antigravity-cli/oauth_creds.json"
+        credential.write_bytes(b'{"fixture_account":"keep"}\n')
+        keychain = self.root / "fixture.keychain"
+        keychain.touch()
+        link = self.home / "Library/Keychains/login.keychain-db"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(keychain)
+        (self.workspace / "selected.md").touch()
+        sources = {"M001": "selected.md"}
+        protected = {path: path.read_bytes() for path in (self.settings, credential)}
+        old_env, _ = self.prepare()
+        self.assertEqual(self.hook(old_env, self.event("PreInvocation")), {})
+        with self.assertRaisesRegex(RouteError, "selected file reads.*refresh"):
+            self.prepare(2, source_files=sources)
+        self.keychain.reset_mock()
+        profile.refresh_profile(self.home)
+        self.keychain.assert_called_once_with(self.home, create=True)
+        self.assertEqual({path: path.read_bytes() for path in protected}, protected)
+        self.assertEqual(link.readlink(), keychain)
+        env, verify = self.prepare(2, source_files=sources)
+        self.assertEqual(self.hook(env, self.event("PreInvocation")), {})
+        self.assertEqual(verify(), "session-id")
+
+    def test_selected_sources_bind_both_rounds_to_the_exact_file_list(self):
+        profile.initialize_profile(self.home)
+        selected = self.workspace / "selected.md"
+        unselected = self.workspace / "unselected.md"
+        alias = self.workspace / "alias.md"
+        selected.touch()
+        unselected.touch()
+        alias.symlink_to(selected)
+        denied = {"decision": "deny", "reason": profile.TOOL_DENIED_REASON}
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                env, verify = self.prepare(stage, source_files={"M001": selected.name})
+                self.assertEqual(self.hook(env, self.event("PreInvocation")), {})
+                self.assertEqual(verify(), "session-id")
+                self.assertEqual(self.hook(env, self.event("PreToolUse", path=selected.name)),
+                                 {"decision": "allow", "overwrite": {"Path": str(selected)}})
+                for event in (
+                    self.event("PreToolUse", path=unselected.name),
+                    self.event("PreToolUse", path=alias.name),
+                    self.event("PreToolUse", path=selected.name, session="other-session"),
+                    self.event("PreToolUse", path=selected.name, tool="write_file"),
+                    self.event("PreToolUse", path=selected.name, tool="command"),
+                ):
+                    self.assertEqual(self.hook(env, event), denied)
+                policy = Path(env[profile.POLICY_ENV])
+                changed = json.loads(policy.read_text())
+                changed["source_files"]["M001"] = unselected.name
+                policy.write_text(json.dumps(changed))
+                self.assertEqual(self.hook(env, self.event("PreToolUse", path=unselected)), denied)
+                policy.with_name("invocation.json").unlink()
+                self.assertEqual(self.hook(env, self.event("PreInvocation"))["terminationBehavior"], "terminate")
 
     def test_profile_uses_recorded_interpreter_and_can_refresh_a_missing_path(self):
         old_python = self.root / "old" / "python3"

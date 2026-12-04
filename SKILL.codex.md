@@ -103,8 +103,16 @@ needed by context-only seats, including direct API and Codex CLI. These seats
 receive the supplied text and cannot explore the repository. CLI seats with
 snapshot access may read and search the frozen tracked files.
 
+For a task about explicitly selected local text files outside Git, use
+`--mode architecture` and one `--source-file` per file. Supply the original
+paths to the launcher. Council copies those files, then provides a shared list
+of source IDs and snapshot paths. Use this mode with OpenCode, Antigravity, and
+Codex CLI. Require all selected routes to pass local preparation in this mode.
+If one route fails, report its reason and stop before any model receives a
+request. Follow the user-selected route and file scope.
+
 If the selected materials are large, prepare one compact package from the
-materials the user selected. Keep the question, criteria, and all required
+materials the user selected when they use inline input. Keep the question, criteria, and all required
 items. Use excerpts or a selection with source identifiers for large
 supporting files. Tell the user what you included, shortened, or omitted.
 If the user requires the full materials, supply them in full. See
@@ -137,6 +145,16 @@ For architecture use `--mode architecture`, omit `--diff`, and provide requireme
 with `--material`. `--repo` is optional for architecture. Omit nonexistent optional
 material arguments. The output directory must be new; never overwrite a prior run.
 
+For selected files, use a launch like this:
+
+```bash
+python3 "$SKILL_DIR/scripts/council.py" start \
+  --config "$COUNCIL_CONFIG" --mode architecture \
+  --question-file "$RUN_PARENT/question.txt" \
+  --source-file "$FIRST_FILE" --source-file "$SECOND_FILE" \
+  --output "$RUN_PARENT/results"
+```
+
 Inspect a saved run without contacting providers:
 
 ```bash
@@ -167,9 +185,13 @@ The runner performs these stages:
    receive the supplied text. Council denies shell, editing, delegation, MCP
    and plugins.
 2. Start fresh processes/requests for the successful seats only. Supply the same
-   question and initial materials plus anonymized, shuffled answers. All tools
-   are denied and the repository snapshot is absent. Keep the private label map
-   out of peer prompts. Accept only complete, valid rankings and full critiques.
+   question and initial materials plus anonymized, shuffled answers. In file
+   mode, allow read access to the same selected files. Other peer review runs
+   deny all tools. Keep the repository snapshot and private label map
+   out of peer prompts. For `ranked_critiques`, the order of the critiques
+   gives the ranking. A legacy ballot has a separate `ranking` field.
+   Use the ranking saved by the runner. Accept only complete, valid rankings
+   and full critiques.
    If the peer prompt exceeds the context limit, retain the independent answers
    and report the reason. Publish aggregate ranks only with two or more valid
    ballots.
@@ -187,8 +209,8 @@ requests it.
 
 Antigravity uses a dedicated CLI profile. If a user selects this route, use the
 explicit model and profile in the configuration. Report a missing login or a
-quota error with the other seat results. The scope of the first round is the
-prepared snapshot. A managed hook blocks tool execution in peer review. See
+quota error with the other seat results. A managed hook restricts reads to the
+snapshot. It allows reads in the second round only in selected-file mode. See
 [Antigravity setup](docs/local-codex.md#antigravity-cli).
 
 ## 3. Inspect evidence and synthesize as chairman
@@ -225,7 +247,9 @@ and appropriate for the user's review task.
 Start the synthesis with the saved collection status and the number of
 independent answers and valid reviews. State when fewer than two valid ballots
 leave the run without an aggregate rank. For each skipped or incomplete input,
-name the participant, round, and saved reason. Answer in the user's language and
+name the participant, round, and saved reason. For selected files, use the saved
+read records to state which ranges were confirmed. If no range is saved, do not
+claim full coverage. Answer in the user's language and
 include these items:
 
 - Actual participants and routes.

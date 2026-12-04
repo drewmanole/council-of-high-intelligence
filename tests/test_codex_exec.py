@@ -98,3 +98,43 @@ class CodexExecTests(unittest.TestCase):
         self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 1).text, "Fixture answer.")
         with self.assertRaisesRegex(RouteError, "different model"):
             codex_exec.parse(json.dumps({**result, "reasoning_effort": "medium"}), codex_exec.MODEL, 2)
+
+    def test_file_mode_stages_only_the_selected_source_manifest(self):
+        original = json.dumps(self.login())
+        write_private(self.auth, original)
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        (workspace / "one.md").write_text("Fixture\n", encoding="utf-8")
+        files = {"M001": "one.md"}
+        for stage in (1, 2):
+            state = self.root / f"stage-{stage}"
+            state.mkdir()
+            with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
+                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}")),
+                  patch.object(codex_exec, "_write_tool_policy")):
+                prepared = codex_exec.prepare(self.participant, stage, workspace, state, {}, {}, source_files=files)
+            manifest = Path(prepared.argv[-1])
+            self.assertEqual(manifest.parent, state)
+            self.assertEqual(json.loads(manifest.read_text()), files)
+            self.assertEqual(prepared.metadata["context_scope"], "selected_sources")
+            self.assertEqual(prepared.metadata["environment_access"], "disabled")
+            with prepared.execution_guard():
+                self.assertTrue((Path(prepared.env["CODEX_HOME"]) / "auth.json").is_file())
+            self.assertFalse((Path(prepared.env["CODEX_HOME"]) / "auth.json").exists())
+        (workspace / "unselected.md").write_text("Outside\n", encoding="utf-8")
+        with patch.object(codex_exec, "_copy_binary") as copy_cli:
+            with self.assertRaisesRegex(RouteError, "does not match the selected sources"):
+                codex_exec.prepare(self.participant, 1, workspace, state, {}, {}, source_files=files)
+            copy_cli.assert_not_called()
+        self.assertEqual(self.auth.read_text(), original)
+
+    def test_file_mode_parses_safe_read_events_only(self):
+        files = {"M001": "one.md"}
+        event = {"source_id": "M001", "status": "completed", "start_line": 2, "end_line": 3}
+        result = {"model": codex_exec.MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer.",
+                  "source_reads": [event]}
+        self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 2, source_files=files).tools, [event])
+        for changes in ({"source_id": "outside"}, {"start_line": 4}, {"end_line": True}, {"path": "private"}):
+            with self.subTest(changes=changes), self.assertRaises(RouteError):
+                codex_exec.parse(json.dumps({**result, "source_reads": [{**event, **changes}]}),
+                                 codex_exec.MODEL, 1, source_files=files)

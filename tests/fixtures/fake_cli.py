@@ -51,15 +51,21 @@ else:
     ranking = list(reversed(labels)) if kind == "gemini" else list(labels)
     if behavior == "invalid_review":
         ranking = [labels[0]] * len(labels)
-    ballot = {"critiques": [{"label": label, "assessment": "Check the claim against code."} for label in labels],
-              "ranking": ranking,
+    ballot = {"ranked_critiques": [{"label": label, "assessment": "Check the claim against code."} for label in ranking],
               "disagreements": [{"labels": [labels[0]], "issue": "Minority overflow claim remains unresolved",
                                  "evidence_needed": "Read src/helper.py:1 and its callers"}]}
     if behavior == "extra_fields":
         ballot.update(ranking_note="Preserve this note in the transcript.", extra={"count": 3})
     if behavior == "quoted_input":
-        ballot["critiques"][0]["assessment"] = "The example quotes COUNCIL_INPUT_INCOMPLETE."
+        ballot["ranked_critiques"][0]["assessment"] = "The example quotes COUNCIL_INPUT_INCOMPLETE."
+    if behavior == "legacy_ranking_repeat":
+        ballot["critiques"] = ballot.pop("ranked_critiques")
+        ballot["ranking"] = ranking
     text = json.dumps(ballot)
+    if behavior == "legacy_ranking_repeat":
+        text = text[:-1] + ', "ranking": ' + json.dumps(ranking) + '}'
+    if behavior == "conflicting_ranked_critiques":
+        text = text[:-1] + ', "ranked_critiques": ' + json.dumps(list(reversed(ballot["ranked_critiques"]))) + '}'
 if behavior == f"incomplete_{stage}":
     text = "COUNCIL_INPUT_INCOMPLETE\nThe final line is missing."
 elif behavior == "quoted_input" and stage == 1:

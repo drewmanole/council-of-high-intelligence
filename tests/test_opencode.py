@@ -152,6 +152,37 @@ class OpenCodeTests(unittest.TestCase):
             opencode.parse(response({"type": "tool_use", "part": {"tool": "read", "state": {"status": "completed"}}})
                            + "\n" + valid_tail, "venice/kimi-k3-1-pro", 2)
 
+    def test_source_log_confirms_only_complete_lines_in_returned_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            (workspace / "selected.txt").write_text("One\nTwo\nThree\n", encoding="utf-8")
+            model = participant()["model"]
+            read = {"status": "completed", "input": {"path": "selected.txt", "offset": 2, "limit": 10}}
+            for output, evidence in (
+                ("Read file selected.txt, lines 2-3\n2: Two\n3: Three", {"start_line": 2, "end_line": 3}),
+                ("Read file selected.txt, lines 2-3\n2: Two", {}),
+                ("Read file selected.txt, line 2\n2: [line is too long]", {}),
+            ):
+                with self.subTest(output=output):
+                    parsed = opencode.parse(response(
+                        {"type": "tool_use", "part": {"tool": "read", "state": {**read, "output": output}}},
+                        {"type": "text", "part": {"text": "answer"}},
+                        {"type": "step_finish", "part": {"reason": "stop"}},
+                    ), model, 2, workspace=workspace, source_paths={"selected.txt": "M001"})
+                    self.assertEqual(parsed.tools, [{"source_id": "M001", "status": "completed", **evidence}])
+
+    def test_source_log_rejects_a_successful_read_outside_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            (workspace / "other.txt").write_text("Unselected text\n", encoding="utf-8")
+            state = {"status": "completed", "input": {"path": "other.txt"}, "output": "Unselected text"}
+            with self.assertRaisesRegex(RouteError, "outside the selected source files"):
+                opencode.parse(response(
+                    {"type": "tool_use", "part": {"tool": "read", "state": state}},
+                    {"type": "text", "part": {"text": "answer"}},
+                    {"type": "step_finish", "part": {"reason": "stop"}},
+                ), participant()["model"], 1, workspace=workspace, source_paths={"selected.txt": "M001"})
+
     def test_managed_config_rejected_before_any_request(self):
         with patch.object(opencode.sys, "platform", "darwin"), patch.object(opencode.Path, "exists", return_value=True):
             with self.assertRaisesRegex(RouteError, "managed OpenCode configuration"):

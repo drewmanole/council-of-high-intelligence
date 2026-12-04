@@ -28,9 +28,10 @@ third-party Python dependencies. The checked CLI versions are OpenCode 2.4.4,
 Gemini CLI 0.72.0, and Antigravity CLI 1.5.23.
 
 The [Antigravity adapter](docs/antigravity-contract.md) runs both Council
-rounds with a dedicated Google account profile. In the first round it limits
-file reads to the repository snapshot. In peer review it denies all tool
-calls. Run `agy-login` to check the profile and sign-in before collection.
+rounds with a dedicated Google account profile. In a normal run, repository
+reads are available in the first round. Selected-file mode allows reads of
+the listed snapshots in both rounds. Run `agy-login` to check the profile and
+sign-in before collection.
 See [validation results](docs/durable-council-validation.md) for test coverage
 and the remaining installation and host limitations.
 

@@ -99,8 +99,8 @@ class NativeAntigravityTests(unittest.TestCase):
             labels = ["Response A", "Response B"]
             ballot = [{"label": label, "text": "Check the evidence."} for label in labels]
             review = json.dumps({
-                "critiques": [{"label": label, "assessment": "Compare the examples."} for label in labels],
-                "ranking": labels, "disagreements": [],
+                "ranked_critiques": [{"label": label, "assessment": "Compare the examples."} for label in labels],
+                "disagreements": [],
             })
             question = "Compare the supplied examples."
             manifest = {"files": []}
@@ -140,6 +140,9 @@ class NativeAntigravityTests(unittest.TestCase):
                             self.assertFalse(state.exists())
                             continue
                         self.assertEqual(record["status"], "ok", record.get("error"))
+                        if stage == 2:
+                            self.assertEqual(record["review_format"], "ranked_critiques")
+                            self.assertEqual(record["review"]["ranking"], labels)
                         self.assertEqual(len(requests), 1)
                         contents = requests[0]["contents"]
                         user_text = "\n".join(
@@ -150,9 +153,58 @@ class NativeAntigravityTests(unittest.TestCase):
                         self.assertIn(INPUT_END, user_text.splitlines())
                         self.assertNotIn("<truncated ", user_text)
 
+    def test_reads_both_selected_sources_in_each_round(self):
+        with tempfile.TemporaryDirectory(prefix="council-native-sources-") as directory:
+            root = Path(directory).resolve()
+            profile = initialize_profile(root / "profile")
+            seat = {
+                "id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
+                "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                "auth": {"mode": "google_subscription", "profile_home": str(profile)},
+            }
+            sources = {"M001": "sources/first.md", "M002": "sources/second.md"}
+            for stage in (1, 2):
+                with self.subTest(stage=stage):
+                    workspace = root / f"workspace-{stage}"
+                    (workspace / "sources").mkdir(parents=True)
+                    (workspace / sources["M001"]).write_text("OUTSIDE_RANGE\nSELECTED_FIRST\nOUTSIDE_RANGE\n")
+                    (workspace / sources["M002"]).write_text("SELECTED_SECOND\n")
+                    (workspace / "sources/unselected.md").write_text("UNSELECTED_SOURCE\n")
+                    manifest = {"files": [
+                        {"path": path.relative_to(workspace).as_posix(), "sha256": digest(path.read_bytes())}
+                        for path in (workspace / "sources").iterdir()
+                    ]}
+                    prepared = antigravity.prepare(seat, stage, workspace, root / f"state-{stage}", {}, {},
+                                                   source_files=sources)
+                    record = {"stage": stage}
+                    labels = ["Response A", "Response B"] if stage == 2 else None
+                    reply = FIXTURE_REPLY if labels is None else json.dumps({
+                        "ranked_critiques": [{"label": label, "assessment": "Compare evidence."} for label in labels],
+                        "disagreements": [],
+                    })
+                    requests = self.run_fixture(prepared, seat, record, "Read the supplied evidence.", manifest, [
+                        {"name": "read_file", "args": {"Path": sources["M001"], "StartLine": 2, "EndLine": 2}},
+                        {"name": "read_file", "args": {"Path": sources["M002"]}},
+                        {"name": "read_file", "args": {"Path": "sources/unselected.md"}},
+                    ], labels=labels, response_text=reply)
+                    self.assertEqual(record["status"], "ok", record.get("error"))
+                    self.assertEqual(record["tool_events"], [
+                        {"name": "read_file", "source_id": "M001", "status": "completed"},
+                        {"name": "read_file", "source_id": "M002", "status": "completed"},
+                        {"name": "read_file", "status": "denied"},
+                    ])
+                    self.assertIn("SELECTED_FIRST", json.dumps(requests[1]))
+                    self.assertIn("SELECTED_SECOND", json.dumps(requests[2]))
+                    self.assertNotIn("OUTSIDE_RANGE", json.dumps(requests))
+                    self.assertNotIn("UNSELECTED_SOURCE", json.dumps(requests))
+                    self.assertIn("denied by pre-tool hook", json.dumps(requests[-1]))
+                    if stage == 2:
+                        self.assertEqual(record["review"]["ranking"], labels)
+
     def run_fixture(self, prepared, seat, record, prompt, manifest, tool, *, mismatch=False, labels=None,
                     response_text=FIXTURE_REPLY):
         requests = []
+        tool_calls = tool if isinstance(tool, list) else [tool] if tool else []
 
         class Fixture(BaseHTTPRequestHandler):
             def log_message(self, *_args):
@@ -166,8 +218,8 @@ class NativeAntigravityTests(unittest.TestCase):
                     self.send_error(403)
                     return
                 requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-                first_request = len(requests) == 1
-                reply = {"functionCall": tool} if tool and first_request else {"text": response_text}
+                index = len(requests) - 1
+                reply = {"functionCall": tool_calls[index]} if index < len(tool_calls) else {"text": response_text}
                 candidate = {"content": {"role": "model", "parts": [reply]}, "finishReason": "STOP"}
                 response = b"data: " + json.dumps({"candidates": [candidate]}).encode() + b"\n\n"
                 self.send_response(200)

@@ -21,7 +21,7 @@ except ImportError:
 
 from .common import RouteError, state_lock, write_private
 from .config import load_config, validate_config
-from .context import digest, repository_root, resolve_diff_ref
+from .context import absolute_source, digest, repository_root, resolve_diff_ref
 from .runner import interrupt_result, run_council, utc_now
 
 
@@ -148,7 +148,7 @@ def _discard_unlaunched(output: Path) -> None:
 def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
               materials: list[Path], diff_ref: str | None, include: list[str],
               output: Path, source_env: dict[str, str] | None = None,
-              startup_timeout: float = 5.0) -> dict:
+              startup_timeout: float = 5.0, source_paths: list[Path] | None = None) -> dict:
     """Return after a bounded worker acknowledgement. Never wait for providers."""
     if fcntl is None or os.name != "posix":
         raise RouteError("Detached Council jobs require POSIX process sessions and advisory file locks")
@@ -165,6 +165,8 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
     request = {"schema_version": 1, "run_id": run_id, "config_sha256": digest(config_text),
                "question": question, "mode": mode, "repo": repo_path, "materials": material_paths,
                "diff_ref": revision, "include": include}
+    if source_paths:
+        request["source_paths"] = [str(absolute_source(path)) for path in source_paths]
     request_text = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
     job = {"schema_version": 1, "run_id": run_id, "job_status": "starting", "pid": None,
            "started_at": utc_now(), "launch_acknowledged": False, "exit_code": None}
@@ -291,6 +293,7 @@ def run_worker(output: Path, lock_fd: int, launch_sha256: str) -> int:
             config, question=request["question"], mode=request["mode"],
             repo=Path(request["repo"]) if request["repo"] else None,
             materials=[Path(path) for path in request["materials"]], diff_ref=request["diff_ref"],
+            source_paths=[Path(path) for path in request.get("source_paths", [])],
             include=request["include"], output=output, reserved_output=True, cancel_event=cancelled,
         )
         _finish_from_result(job, result)
@@ -406,6 +409,7 @@ def read_status(output: Path) -> dict:
             "chairman": chairman,
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
             "input_issues": input_issues,
+            "stage2_skip_reason": (result or {}).get("stage2_skip_reason"),
             "context_ready_at": (result or {}).get("context_ready_at"),
             "context_sha256": (result or {}).get("context_sha256"),
             "cancellation_requested": _cancellation_requested(output, job.get("run_id")),

@@ -25,18 +25,18 @@ account state and updates only Council's managed files.
 ## Run a round
 
 The adapter starts a new process for each round. It writes one JSON message
-on standard input and reads the result from the event stream. The first round
-can read regular files inside the copied repository snapshot. The second
-round has an empty workspace and receives only the prepared prompt and the
-anonymous answers. Council retains the selected model, its answer and safe
+on standard input and reads the result from the event stream. In a normal run,
+the first round can read regular files inside the copied repository snapshot.
+The second round has an empty workspace and receives the prepared prompt and
+the anonymous answers. Council retains the selected model, its answer and safe
 status details. It does not save the raw Antigravity stream or error output.
 See [headless mode](https://antigravity.google/docs/cli/headless/).
 
 The managed profile contains Council's agents and hooks. Council excludes
 project rules, hooks, MCP configuration and plugins from the snapshot. It
-checks the managed profile files before it sends data. In the first round the
-`PreToolUse` hook permits only reads inside the snapshot. In the second round
-it denies all tool calls, including `manage_task`. Antigravity 1.5.23 can
+checks the managed profile files before it sends data. In a normal run, the
+`PreToolUse` hook permits snapshot reads in the first round. In the second
+round it denies all tool calls, including `manage_task`. Antigravity 1.5.23 can
 still declare that built-in tool to the model even with an empty tool list.
 The hook blocks execution. Council checks that the policy receipt and CLI
 events belong to the same conversation before it saves a result.
@@ -65,11 +65,17 @@ an unknown build fails before Council sends a prompt.
 
 ## Validation limits
 
+In selected-file mode, Council permits reads of the listed snapshot files in
+both rounds. The invocation policy ties that list to the current session.
+This mode requires managed profile version 3. Use `agy-profile refresh` to
+update the hook and keep the existing Google sign-in and Keychain access.
+
 Council limits the complete prompt to 180,000 UTF-8 bytes in both rounds.
 This leaves space for the text that the verified 1.5.23 build adds to the
 request. Local tests found that the CLI can cut the end of a larger request
-before it sends it and still report success. Council skips this route for
-the affected round when the prompt exceeds the limit.
+before it sends it and still report success. In a normal run, Council skips
+this route for the affected round when the prompt exceeds the limit. In
+selected-file mode, the limit applies to the whole group.
 
 An Apple Silicon test used the real 1.5.23 executable with a local provider
 fixture. The second-round agent still declared `manage_task`. The managed

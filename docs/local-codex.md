@@ -148,9 +148,10 @@ The local `preflight` checks the executable and managed profile. The CLI
 reports model access and quota failures during collection. Council sets
 `useG1Credits` to `false` and uses account sign-in.
 
-In the first round the adapter permits file reads inside the copied snapshot.
-In peer review it uses a fresh session and blocks all tool calls before
-execution. Antigravity can still show built-in tools to the model. See
+The adapter permits reads inside the copied snapshot. In a normal run, peer
+review blocks all tool calls. In selected-file mode, both rounds allow reads
+of the listed snapshot files. Antigravity can still show other built-in tools
+to the model. See
 [the Antigravity contract](antigravity-contract.md) for the checks and limits.
 
 ### Codex CLI participant
@@ -180,9 +181,10 @@ temporary copy of the required login data without a refresh token. It removes
 the copy when the call ends. Refresh the sign-in in Codex if it expires.
 
 Both rounds use a new app-server session with environment access disabled.
-Supply any required source excerpt with `--material`. The participant receives
-the prompt text and cannot open the repository snapshot. Council verifies the
-session model and effort and rejects responses that contain tool events.
+Supply inline source excerpts with `--material`. In selected-file mode,
+Council exposes only `read_material` to this participant. The function reads
+bounded ranges from the private snapshot. Council verifies the session model,
+effort, and permitted read events.
 Preflight checks local readiness. The model request checks account access.
 
 ### Direct API participant
@@ -387,6 +389,26 @@ When only this route exceeds its limit, Council skips it for that round and
 continues with the other routes. A usable Stage 1 answer remains in the ballot
 if only the review exceeds the limit. Council keeps the complete answers.
 
+### Selected local files
+
+Use `--source-file PATH` once per local UTF-8 file in architecture mode without
+a repository. Use the original file paths. Council copies the selected files
+once and keeps their IDs and SHA-256 values in the run. Models use the private
+snapshot in both rounds. OpenCode and Antigravity use their read tools. Codex
+CLI uses Council's read function through app-server.
+
+In this mode, every selected route must pass local preparation before
+`context_ready_at` and the first provider request. A route that cannot read
+selected files stops preparation. If a round fails its size or preparation
+check, Council records the reason and keeps the prior results. Peer reviews
+can read the selected files and receive the complete anonymous answers as
+text. They use fresh sessions with no repository or author map.
+
+Reports distinguish successful reads with confirmed ranges from reads for
+which the CLI does not confirm the range. Council removes the temporary
+copies when the worker finishes. Run artifacts can contain excerpts in
+answers. The selected files still go to the selected providers when read.
+
 ## Evidence, isolation and statuses
 
 Stage 1 uses the exact same question/context bytes for all participants, with
@@ -394,9 +416,9 @@ SHA-256 hashes in the transcript. Preflights run concurrently; after preflight,
 all requests are submitted concurrently. CLI seats each receive their own frozen
 copy of the same tracked working-tree sources. A diff prompt lists paths changed
 since the selected base. The full snapshot inventory stays in the run directory.
-Stage 2 starts fresh sessions in empty working directories and uses the saved
-context. All successful answers, including a reviewer's own, appear in the
-shuffled anonymous ballot.
+Stage 2 starts fresh sessions and uses the saved context. Working directories
+are empty unless the run supplies selected local files. All successful answers,
+including a reviewer's own, appear in the shuffled anonymous ballot.
 
 Question, context and anonymous answers use lossless JSON data encoding. The
 at-sign is escaped as `\u0040` for every route because Gemini otherwise expands
@@ -444,10 +466,18 @@ partial collections. Run outputs include:
   dismissed and unverified findings and supporting code locations. A finding
   from the current Codex chat can use `chairman` in its `sources` array.
 
-The runner checks each ballot for unknown or duplicate labels and missing
-positions. It calculates aggregate ranks when it has at least two valid ballots.
-Council ignores extra top-level fields when it reads a ballot. The original
-response in the transcript retains these fields.
+Council asks for `ranked_critiques` and `disagreements` in each new ballot. The critiques
+must list every anonymous response once, in order of preference, best first.
+Council uses that order for the ranking. A complete ballot with separate
+`critiques` and `ranking` fields is also valid. A ballot that mixes the two
+formats fails validation.
+
+Council can use one copy of a repeated top-level `ranked_critiques` or
+`ranking` field if every copy is valid and the copies are identical. The
+transcript retains the original response and records the format and any
+identical copies. Conflicting copies and other duplicate keys fail validation.
+Council ignores extra top-level fields. It calculates aggregate ranks when it
+has at least two valid ballots.
 It keeps individual results when a limit or failure prevents aggregate ranking.
 The runner removes explicit self-identification and assigns shuffled labels.
 It keeps technology names that form part of an argument. Models can still use

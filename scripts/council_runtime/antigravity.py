@@ -11,6 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 
+from .antigravity_hook import source_fingerprint
 from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile, profile_run_guard
 from .common import (
     CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled,
@@ -137,17 +138,19 @@ def _profile_path(policy: dict, source_env: dict) -> Path:
     return Path(path)
 
 
-def _settings(stage: int) -> dict:
+def _settings(stage: int, *, source_mode: bool = False) -> dict:
     denied = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]
-    if stage == 2:
+    can_read = stage == 1 or source_mode
+    if not can_read:
         denied.append("read_file(*)")
-    return {"agentMode": "", "toolPermission": "request-review" if stage == 1 else "strict",
+    return {"agentMode": "", "toolPermission": "request-review" if can_read else "strict",
             "allowNonWorkspaceAccess": False, "useG1Credits": False,
             "permissions": {"allow": [], "ask": [], "deny": denied}}
 
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
+            base_env: dict, source_env: dict, *, cancel_event=None,
+            source_files: dict[str, str] | None = None) -> PreparedCommand:
     validate(participant)
     check_cancelled(cancel_event)
     if stage not in AGENT_BY_STAGE:
@@ -155,8 +158,20 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     profile = _profile_path(participant["auth"], source_env)
     if any((parent / ".git").exists() for parent in [workspace, *workspace.parents]):
         raise RouteError("Antigravity needs a private snapshot outside any Git worktree.")
-    if stage == 2 and any(workspace.iterdir()):
+    source_mode = source_files is not None
+    if stage == 2 and not source_mode and any(workspace.iterdir()):
         raise RouteError("Antigravity peer review needs an empty workspace.")
+    if source_files is not None:
+        source_files = dict(source_files)
+        try:
+            source_fingerprint(source_files)
+            canonical_workspace = workspace.resolve(strict=True)
+            for relative in source_files.values():
+                path = canonical_workspace / relative
+                if path != path.resolve(strict=True) or not path.is_file():
+                    raise ValueError("Not a regular source file")
+        except (OSError, RuntimeError, ValueError):
+            raise RouteError("Cannot verify the selected Antigravity files.") from None
     execution_dir = state / "agy-runtime"
     execution_dir.mkdir(parents=True, mode=0o700)
     binary = execution_dir / "agy"
@@ -167,23 +182,29 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         check_cancelled(cancel_event)
         raise
     check_cancelled(cancel_event)
-    env, read_receipt = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state)
+    env, read_receipt = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state,
+                                        source_files=source_files)
     managed_home = Path(env["HOME"])
 
     def parse_managed(stdout: str, model: str, phase: int) -> ParsedResponse:
-        return parse(stdout, model, phase, expected_conversation=read_receipt(), expected_workspace=workspace)
+        return parse(stdout, model, phase, expected_conversation=read_receipt(), expected_workspace=workspace,
+                     source_files=source_files)
 
+    tool_policy = "snapshot reads only" if stage == 1 else "deny all tool execution"
+    if source_mode:
+        tool_policy = "selected source reads only"
     return PreparedCommand(
         argv=[str(binary), "--input-format", "stream-json", "--output-format", "stream-json",
-              "--disable-slash-commands", "--agent", AGENT_BY_STAGE[stage], "--model", participant["model"],
-              "--settings", json.dumps(_settings(stage), separators=(",", ":"))],
+              "--disable-slash-commands", "--agent", AGENT_BY_STAGE[1 if source_mode else stage],
+              "--model", participant["model"],
+              "--settings", json.dumps(_settings(stage, source_mode=source_mode), separators=(",", ":"))],
         env=env, cwd=workspace,
         metadata={"adapter": "antigravity", "version": VERSION, "binary_sha256": digest,
                   "model": participant["model"], "model_evidence": "CLI init model",
                   "auth_mode": "google_subscription", "useG1Credits": False,
-                  "tool_policy": "snapshot reads only" if stage == 1 else "deny all tool execution"},
+                  "tool_policy": tool_policy},
         stdin_format="antigravity_ndjson", keep_raw_output=False,
-        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home),
+        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home, require_file_mode=source_mode),
     )
 
 
@@ -239,7 +260,8 @@ def _tool_path(info: dict, workspace: Path) -> Path | None:
         return None
 
 
-def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set) -> dict | None:
+def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
+               sources_by_path: dict[Path, str] | None) -> dict | None:
     name, index, state = step.get("tool_name"), step.get("step_index"), step.get("state")
     info = step.get("tool_info")
     if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,127}", name)
@@ -256,18 +278,23 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set)
         raise RouteError("Antigravity reported an incomplete tool event.")
     completed.add(index)
     error = info.get("error")
+    source_id = sources_by_path.get(path) if sources_by_path is not None else None
+    record = {"name": name}
+    if source_id is not None:
+        record["source_id"] = source_id
     if state == "ERROR" and isinstance(error, dict) and error.get("type") == "TOOL_ERROR" and \
             error.get("message") == DENIED_TOOL_MESSAGE and "output" not in info:
-        return {"name": name, "status": "denied"}
-    if stage != 1 or name not in READ_TOOLS or path is None or not path.is_relative_to(workspace):
+        return {**record, "status": "denied"}
+    permitted = source_id is not None if sources_by_path is not None else stage == 1
+    if not permitted or name not in READ_TOOLS or path is None or not path.is_relative_to(workspace):
         raise RouteError("Antigravity reported a tool outside the allowed snapshot reads.")
     if state == "DONE" and error:
         raise RouteError("Antigravity reported conflicting tool results.")
-    return {"name": name, "status": "completed" if state == "DONE" else "failed"}
+    return {**record, "status": "completed" if state == "DONE" else "failed"}
 
 
 def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation: str,
-          expected_workspace: Path | None = None) -> ParsedResponse:
+          expected_workspace: Path | None = None, source_files: dict[str, str] | None = None) -> ParsedResponse:
     if stage not in AGENT_BY_STAGE:
         raise RouteError("Antigravity supports the first opinion and peer review stages.")
     if not isinstance(expected_conversation, str) or not expected_conversation.strip():
@@ -276,6 +303,7 @@ def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation
     workspace = None
     result = None
     pending, completed, tools = {}, set(), []
+    sources_by_path = None
     for line in stdout.splitlines():
         if not line.strip():
             continue
@@ -295,11 +323,14 @@ def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation
                 raise RouteError("Antigravity returned an invalid session start.")
             if event["conversation_id"] != expected_conversation:
                 raise RouteError("The Antigravity response does not match the Council policy receipt.")
-            if data.get("agent") != AGENT_BY_STAGE[stage] or data.get("model") != expected_model:
+            expected_agent = AGENT_BY_STAGE[1 if source_files is not None else stage]
+            if data.get("agent") != expected_agent or data.get("model") != expected_model:
                 raise RouteError("Antigravity did not confirm the selected Council agent and model.")
             workspace = _session_workspace(data.get("cwd"), expected_workspace)
             if workspace is None:
                 raise RouteError("Antigravity did not confirm the assigned workspace.")
+            if source_files is not None:
+                sources_by_path = {workspace / relative: source_id for source_id, relative in source_files.items()}
             conversation = event["conversation_id"]
         elif kind == "step_update":
             if conversation is None or data.get("conversation_id") != conversation:
@@ -307,7 +338,7 @@ def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation
             if data.get("subagent_info"):
                 raise RouteError("Antigravity reported subagent activity outside the Council policy.")
             if data.get("step_type") == "tool":
-                record = _tool_step(data, workspace, stage, pending, completed)
+                record = _tool_step(data, workspace, stage, pending, completed, sources_by_path)
                 if record is not None:
                     tools.append(record)
             elif data.get("tool_name") or data.get("tool_info"):

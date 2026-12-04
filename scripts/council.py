@@ -9,6 +9,7 @@ from pathlib import Path
 
 from council_runtime.common import RouteError
 from council_runtime.config import load_config
+from council_runtime.context import absolute_source
 from council_runtime.preflight import preflight
 from council_runtime.jobs import collection_exit_code, read_results, read_status, request_stop, run_worker, start_job
 from council_runtime.runner import finalize, run_council
@@ -29,6 +30,8 @@ def main() -> int:
         run.add_argument("--repo", type=Path)
         run.add_argument("--diff", metavar="BASE", help="review tracked working-tree differences from this commit")
         run.add_argument("--material", type=Path, action="append", default=[], help="UTF-8 context file; repeatable")
+        run.add_argument("--source-file", type=Path, action="append", default=[],
+                         help="selected UTF-8 file for read-only access in both rounds; repeatable")
         run.add_argument("--include", action="append", default=[], help="add an untracked file to CLI snapshots; repeatable")
         run.add_argument("--output", type=Path, required=True, help="new private run directory; must not already exist")
     for name, help_text in (("status", "read saved status without provider calls"),
@@ -63,10 +66,10 @@ def main() -> int:
 
             return agy_login(args.profile, args.agy_command, list_models=args.list_models)
         if args.command == "agy-profile":
-            from council_runtime.antigravity_profile import refresh_profile
+            from council_runtime.antigravity_profile import PROFILE_VERSION, refresh_profile
 
             home = refresh_profile(args.profile)
-            print(json.dumps({"status": "ready", "profile": str(home), "version": 2}))
+            print(json.dumps({"status": "ready", "profile": str(home), "version": PROFILE_VERSION}))
             return 0
         if args.command == "_worker":
             return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
@@ -95,6 +98,7 @@ def main() -> int:
             result = collect(
                 config, question=args.question_file.read_text(encoding="utf-8"), mode=args.mode,
                 repo=args.repo.resolve() if args.repo else None, materials=[p.resolve() for p in args.material],
+                source_paths=[absolute_source(path) for path in args.source_file],
                 diff_ref=args.diff, include=args.include, output=args.output.resolve(),
             )
         if args.command == "start":

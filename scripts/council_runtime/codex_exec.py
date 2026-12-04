@@ -1,4 +1,4 @@
-"""Run text-only Council calls through the verified Codex CLI."""
+"""Run restricted Council calls through the verified Codex CLI."""
 
 from __future__ import annotations
 
@@ -7,13 +7,15 @@ import hashlib
 import json
 import os
 import platform
+import re
 import stat
 import sys
 import time
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
+from .context import exclusion_reason
 
 
 VERSION = "0.173.0"
@@ -153,11 +155,37 @@ def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
     write_private(codex_home / "config.toml", f"model_catalog_json = {json.dumps(str(catalog))}\n")
 
 
+def _verify_source_workspace(workspace: Path, source_files: dict[str, str], cancel_event=None) -> None:
+    if not source_files:
+        raise RouteError("Select at least one source for Codex file access.")
+    for source_id, relative in source_files.items():
+        if (not isinstance(source_id, str) or not re.fullmatch(r"M[0-9]{3,}", source_id)
+                or not isinstance(relative, str) or not relative or "\x00" in relative
+                or relative != PurePosixPath(relative).as_posix() or exclusion_reason(relative)):
+            raise RouteError("The Codex source list contains an invalid entry.")
+    expected = set(source_files.values())
+    observed = set()
+    for entry in workspace.rglob("*"):
+        check_cancelled(cancel_event)
+        if entry.is_symlink() or not (entry.is_dir() or entry.is_file()):
+            raise RouteError("Codex needs a snapshot with regular source files.")
+        if entry.is_file():
+            observed.add(entry.relative_to(workspace).as_posix())
+    if len(expected) != len(source_files) or observed != expected:
+        raise RouteError("The Codex workspace does not match the selected sources.")
+
+
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict[str, str], source_env: dict[str, str], *, cancel_event=None) -> PreparedCommand:
+            base_env: dict[str, str], source_env: dict[str, str], *, cancel_event=None,
+            source_files: dict[str, str] | None = None) -> PreparedCommand:
     validate(participant)
-    if stage not in (1, 2) or any(workspace.iterdir()):
-        raise RouteError("Codex requires an empty Council workspace in both rounds.")
+    if stage not in (1, 2):
+        raise RouteError("Codex supports the first opinion and peer review stages.")
+    if source_files is None:
+        if any(workspace.iterdir()):
+            raise RouteError("Codex requires an empty Council workspace in text mode.")
+    else:
+        _verify_source_workspace(workspace, source_files, cancel_event)
     check_cancelled(cancel_event)
     codex_home = state / "codex-home"
     codex_home.mkdir(mode=0o700)
@@ -183,26 +211,56 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         finally:
             auth_file.unlink(missing_ok=True)
 
+    argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")),
+            str(executable), MODEL, EFFORT, str(stage)]
+    parse_response = None
+    if source_files is not None:
+        manifest = state / "codex-source-files.json"
+        write_private(manifest, json.dumps(source_files))
+        argv.append(str(manifest))
+
+        def parse_response(stdout: str, expected_model: str, response_stage: int) -> ParsedResponse:
+            return parse(stdout, expected_model, response_stage, source_files=source_files)
+
     return PreparedCommand(
-        [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")), str(executable), MODEL, EFFORT, str(stage)],
+        argv,
         env, workspace, {"adapter": "codex_exec", "version": version, "binary_sha256": _DIGESTS[version],
                          "model": MODEL, "model_evidence": "app-server thread configuration",
                          "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
-                         "context_scope": "supplied_materials_only", "environment_access": "disabled"},
-        secrets, keep_raw_output=False, execution_guard=use_login,
+                         "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",
+                         "environment_access": "disabled"},
+        secrets, keep_raw_output=False, execution_guard=use_login, parse_response=parse_response,
     )
 
 
-def parse(stdout: str, expected_model: str, stage: int) -> ParsedResponse:
+def parse(stdout: str, expected_model: str, stage: int, *,
+          source_files: dict[str, str] | None = None) -> ParsedResponse:
     try:
         result = json.loads(stdout)
-        if (stage not in (1, 2) or set(result) != {"model", "reasoning_effort", "text"}
+        fields = {"model", "reasoning_effort", "text"}
+        if source_files is not None:
+            fields.add("source_reads")
+        if (stage not in (1, 2) or set(result) != fields
                 or result["model"] != expected_model or result["reasoning_effort"] != EFFORT
                 or not isinstance(result["text"], str) or not result["text"].strip()):
             raise ValueError
+        reads = result.get("source_reads", [])
+        if not isinstance(reads, list):
+            raise ValueError
+        for event in reads:
+            keys = {"source_id", "status"}
+            if (not isinstance(event, dict) or not keys <= set(event) or source_files is None
+                    or event["source_id"] not in source_files or event["status"] not in {"completed", "failed"}):
+                raise ValueError
+            if set(event) == keys:
+                continue
+            if (set(event) != keys | {"start_line", "end_line"} or event["status"] != "completed"
+                    or type(event["start_line"]) is not int or type(event["end_line"]) is not int
+                    or not 1 <= event["start_line"] <= event["end_line"]):
+                raise ValueError
     except (ValueError, TypeError, KeyError):
         raise RouteError("Codex returned an invalid response or different model settings.") from None
-    return ParsedResponse(result["text"].strip(), observed_models=[expected_model],
+    return ParsedResponse(result["text"].strip(), observed_models=[expected_model], tools=reads,
                           warnings=["The app server confirms the selected model and effort. The output does not attest the served model."])
 
 

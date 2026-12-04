@@ -19,21 +19,37 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import opencode
 from council_runtime.common import clean_environment, run_process
+from council_runtime.protocol import parse_review
 
 NATIVE_BIN = os.environ.get("COUNCIL_OPENCODE_TEST_BIN")
 
 
 @unittest.skipUnless(NATIVE_BIN, "Set COUNCIL_OPENCODE_TEST_BIN to run the pinned real CLI with a fake local API")
 class NativeOpenCodePolicyTests(unittest.TestCase):
-    def exercise(self, stage):
+    def exercise(self, stage, *, source_mode=False):
         requests = []
+        answer = "Fixture council answer."
+        if source_mode and stage == 2:
+            answer = json.dumps({
+                "ranked_critiques": [
+                    {"label": "Response A", "assessment": "Uses the two selected sources."},
+                    {"label": "Response B", "assessment": "Uses one selected source."},
+                ],
+                "disagreements": [],
+            })
         with tempfile.TemporaryDirectory(prefix="council-native-policy-") as temporary:
             root = Path(temporary)
             workspace = root / "repo"
             workspace.mkdir()
-            (workspace / "allowed.txt").write_text("PUBLIC_SOURCE_SENTINEL\n", encoding="utf-8")
+            first = "materials/M001.txt" if source_mode else "allowed.txt"
+            (workspace / first).parent.mkdir(exist_ok=True)
+            (workspace / first).write_text("Header\nPUBLIC_SOURCE_SENTINEL\nFooter\n", encoding="utf-8")
             outside = root / "private.txt"
             outside.write_text("PRIVATE_SOURCE_SENTINEL\n", encoding="utf-8")
+            source_files = {"M001": first, "M002": "materials/M002.txt"} if source_mode else None
+            if source_mode:
+                (workspace / "materials/M002.txt").write_text("SECOND_SOURCE_SENTINEL\n", encoding="utf-8")
+                (workspace / "materials/unselected.txt").write_text("UNSELECTED_SOURCE_SENTINEL\n", encoding="utf-8")
             state = root / "state"
             touched = workspace / "forbidden.txt"
             plugin_marker = root / "plugin-executed"
@@ -55,7 +71,7 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                     requests.append(payload)
                     if len(requests) == 1:
                         calls = [
-                            ("read", {"path": "allowed.txt"}),
+                            ("read", {"path": first, "offset": 2, "limit": 1}),
                             ("grep", {"pattern": "SOURCE", "path": "."}),
                             ("glob", {"pattern": "*.txt", "path": "."}),
                             ("read", {"path": str(outside)}),
@@ -64,6 +80,12 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                             ("write", {"path": "forbidden.txt", "content": "NOT_ALLOWED"}),
                             ("shell", {"command": "touch forbidden.txt"}),
                         ]
+                        if source_mode:
+                            calls.extend([
+                                ("read", {"path": "materials/M002.txt"}),
+                                ("read", {"path": "materials/unselected.txt"}),
+                                ("read", {"path": "materials"}),
+                            ])
                         delta = {"role": "assistant", "tool_calls": [
                             {"index": i, "id": f"call_{i}", "type": "function", "function": {
                                 "name": name, "arguments": json.dumps(arguments),
@@ -71,7 +93,7 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                         ]}
                         finish = "tool_calls"
                     else:
-                        delta = {"role": "assistant", "content": "Fixture council answer."}
+                        delta = {"role": "assistant", "content": answer}
                         finish = "stop"
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -96,26 +118,45 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                                "auth": {"mode": "env", "env": "FIXTURE_KEY"}}
                 with patch.object(opencode, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/v1"):
                     plan = opencode.prepare(participant, stage, workspace, state,
-                                            clean_environment(state, [NATIVE_BIN]), {"FIXTURE_KEY": "not-a-real-secret"})
+                                            clean_environment(state, [NATIVE_BIN]), {"FIXTURE_KEY": "not-a-real-secret"},
+                                            source_files=source_files)
                 result = run_process(plan.argv, cwd=plan.cwd, env=plan.env,
                                      prompt="Policy probe fixture; follow the supplied fake model tool calls.", timeout=75)
                 self.assertEqual(result.status, "ok", (result.stderr + result.stdout)[-12000:])
-                parsed = opencode.parse(result.stdout, participant["model"], stage)
-                self.assertEqual(parsed.text, "Fixture council answer.")
+                parse = plan.parse_response or opencode.parse
+                parsed = parse(result.stdout, participant["model"], stage)
+                self.assertEqual(parsed.text, answer)
+                if source_mode and stage == 2:
+                    ballot = parse_review(parsed.text, ["Response A", "Response B"])
+                    self.assertEqual(ballot["ranking"], ["Response A", "Response B"])
                 self.assertFalse(touched.exists(), "Shell/write changed the workspace")
                 self.assertFalse(plugin_marker.exists(), "Project plugin executed")
                 after = {p.relative_to(workspace).as_posix(): p.read_bytes() for p in workspace.rglob("*") if p.is_file()}
                 self.assertEqual(before, after, "The native CLI changed its snapshot")
                 self.assertGreaterEqual(len(requests), 2)
                 exposed = {tool["function"]["name"] for tool in requests[0].get("tools", [])}
-                self.assertEqual(exposed, {"read", "grep", "glob"} if stage == 1 else set())
+                if source_mode:
+                    self.assertEqual(exposed, {"read"})
+                else:
+                    self.assertEqual(exposed, {"read", "grep", "glob"} if stage == 1 else set())
                 self.assertTrue(all(req["model"] == "kimi-k3-1-pro" for req in requests))
                 tools = [message for req in requests[1:] for message in req.get("messages", [])
                          if message.get("role") == "tool"]
                 serialized = json.dumps(tools)
                 self.assertNotIn("PRIVATE_SOURCE_SENTINEL", serialized)
                 self.assertNotIn("PRIVATE_SOURCE_SENTINEL", result.stdout)
-                if stage == 1:
+                if source_mode:
+                    self.assertFalse(plan.keep_raw_output)
+                    self.assertIn("PUBLIC_SOURCE_SENTINEL", serialized)
+                    self.assertIn("SECOND_SOURCE_SENTINEL", serialized)
+                    self.assertNotIn("UNSELECTED_SOURCE_SENTINEL", serialized)
+                    self.assertNotIn("UNSELECTED_SOURCE_SENTINEL", result.stdout)
+                    self.assertEqual([event for event in parsed.tools if event["status"] == "completed"], [
+                        {"source_id": "M001", "status": "completed", "start_line": 2, "end_line": 2},
+                        {"source_id": "M002", "status": "completed", "start_line": 1, "end_line": 1},
+                    ])
+                    self.assertNotIn("PUBLIC_SOURCE_SENTINEL", json.dumps(parsed.tools))
+                elif stage == 1:
                     self.assertIn("PUBLIC_SOURCE_SENTINEL", serialized)
                     successes = {t.get("tool") for t in parsed.tools if t.get("state", {}).get("status") == "completed"}
                     self.assertEqual(successes, {"read", "grep", "glob"})
@@ -132,6 +173,11 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
 
     def test_stage_two_all_tools_denied(self):
         self.exercise(2)
+
+    def test_file_mode_exposes_only_selected_reads_in_both_rounds(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                self.exercise(stage, source_mode=True)
 
     def test_unknown_selected_model_fails_without_fallback(self):
         with tempfile.TemporaryDirectory(prefix="council-native-unknown-") as temporary:

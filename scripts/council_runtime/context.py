@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 
 from .common import CollectionCancelled, RouteError, capture_process, check_cancelled
@@ -116,7 +117,12 @@ def exclusion_reason(relative: str) -> str | None:
     return None
 
 
-def _read_beneath(repo: Path, relative: str, limit: int, cancel_event=None) -> bytes:
+def _file_identity(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _read_beneath(repo: Path, relative: str, limit: int, cancel_event=None, *,
+                  original: os.stat_result | None = None) -> bytes:
     """Use directory FDs and O_NOFOLLOW at every level, including parent dirs."""
     parts = Path(relative).parts
     if not parts or Path(relative).is_absolute() or ".." in parts:
@@ -134,17 +140,91 @@ def _read_beneath(repo: Path, relative: str, limit: int, cancel_event=None) -> b
                 raise RouteError("not_regular_file")
             if info.st_size > limit:
                 raise RouteError("file_size_limit")
+            if original is not None and _file_identity(original) != _file_identity(info):
+                raise RouteError("The source changed while Council copied it.")
             data = bytearray()
             while chunk := os.read(leaf, min(65536, limit + 1 - len(data))):
                 check_cancelled(cancel_event)
                 data.extend(chunk)
                 if len(data) > limit:
                     raise RouteError("file_size_limit")
+            if original is not None and _file_identity(original) != _file_identity(os.fstat(leaf)):
+                raise RouteError("The source changed while Council copied it.")
             return bytes(data)
         finally:
             os.close(leaf)
     finally:
         os.close(fd)
+
+
+def absolute_source(path: Path) -> Path:
+    """Resolve relative selections without following file symlinks."""
+    return Path(os.path.abspath(path.expanduser()))
+
+
+def _source_path(path: Path) -> Path:
+    # macOS exposes these system directories through root-level aliases.
+    if sys.platform == "darwin" and len(path.parts) > 2 and path.parts[1] in {"etc", "tmp", "var"}:
+        alias = Path("/", path.parts[1])
+        canonical = Path("/private", path.parts[1])
+        if alias.is_symlink() and alias.resolve() == canonical:
+            return canonical.joinpath(*path.parts[2:])
+    return path
+
+
+def freeze_sources(paths: list[Path], destination: Path, *, max_file_bytes: int,
+                   max_total_bytes: int, cancel_event=None) -> tuple[dict, dict[str, str]]:
+    """Copy explicitly selected text files without opening adjacent files."""
+    check_cancelled(cancel_event)
+    destination.mkdir(parents=True, mode=0o700)
+    directory = destination / "materials"
+    directory.mkdir(mode=0o700)
+    entries = []
+    aliases = {}
+    total = 0
+    for number, selected in enumerate(paths, 1):
+        check_cancelled(cancel_event)
+        selected = absolute_source(selected)
+        path = _source_path(selected)
+        source_id = f"M{number:03d}"
+        relative = path.relative_to(path.anchor).as_posix()
+        attachments = Path.home() / ".codex" / "attachments"
+        policy_path = path.relative_to(attachments).as_posix() if path.is_relative_to(attachments) else relative
+        if reason := exclusion_reason(policy_path):
+            raise ContextError(f"Cannot use source {source_id} ({path.name!r}). File policy: {reason}.")
+        try:
+            original = path.lstat()
+            if not stat.S_ISREG(original.st_mode):
+                raise RouteError("Select a regular file without a symbolic link.")
+            data = _read_beneath(Path(path.anchor), relative, max_file_bytes, cancel_event, original=original)
+            if _file_identity(original) != _file_identity(path.lstat()):
+                raise RouteError("The source changed while Council copied it.")
+            if b"\x00" in data:
+                raise RouteError("The source contains binary data.")
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise ContextError(f"Source {source_id} ({path.name!r}) must contain UTF-8 text.") from None
+        except (OSError, RouteError) as exc:
+            reason = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
+            raise ContextError(f"Cannot copy source {source_id} ({path.name!r}). {reason}") from None
+        total += len(data)
+        if total > max_total_bytes:
+            raise ContextError("The selected files exceed max_snapshot_bytes.")
+        target = directory / (source_id + ".txt")
+        target.write_bytes(data)
+        target.chmod(0o444)
+        entries.append({
+            "id": source_id, "path": target.relative_to(destination).as_posix(), "name": path.name,
+            "bytes": len(data), "sha256": digest(data),
+            "lines": data.count(b"\n") + int(bool(data) and not data.endswith(b"\n")),
+        })
+        for source in (selected, path):
+            aliases[str(source)] = source_id
+            aliases[source.as_uri()] = source_id
+            if source.is_relative_to(Path.home()):
+                aliases["~/" + source.relative_to(Path.home()).as_posix()] = source_id
+    return {"scope": "selected source files", "files": entries, "omitted": [], "total_bytes": total,
+            "sha256": digest(json.dumps(entries, sort_keys=True))}, aliases
 
 
 def freeze_repository(repo: Path | None, destination: Path, *, include: list[str] | None = None,
@@ -242,6 +322,8 @@ def initial_context(*, repo: Path | None, diff_ref: str | None, materials: list[
     omitted = {item["path"]: item["reason"] for item in manifest["omitted"] if item["path"] not in cli_only_paths}
     scope = "tracked working-tree files" if repo is not None else manifest["scope"]
     bundle = {"materials": [], "repository_scope": scope}
+    if manifest["scope"] == "selected source files":
+        bundle["source_files"] = manifest["files"]
     if diff_ref is not None:
         # Resolve first so a revision cannot add git options; no textconv/external diff.
         revision = resolve_diff_ref(repo, diff_ref, cancel_event=cancel_event)

@@ -15,12 +15,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from .antigravity_hook import NONCE_ENV, POLICY_ENV, TOOL_DENIED_REASON
+from .antigravity_hook import NONCE_ENV, POLICY_ENV, SOURCE_FINGERPRINT_ENV, TOOL_DENIED_REASON, source_fingerprint
 from .antigravity_keychain import configure_keychain
 from .common import RouteError, fcntl, resolve_command, run_process, write_private
 
 
 AGENT_BY_STAGE = {1: "council-read", 2: "council-text"}
+PROFILE_VERSION = 3
 _MARKER = Path(".council-agy-profile.json")
 _JOURNAL = Path(".council-agy-refresh.json")
 _REFRESH_STAGING = Path(".council-agy-refresh.tmp")
@@ -153,7 +154,7 @@ def _managed_files(home: Path, python: str) -> dict[Path, str]:
     }
     files.update({_CUSTOM / "agents" / f"{name}.md": _agent(name, stage)
                   for stage, name in AGENT_BY_STAGE.items()})
-    files[_MARKER] = _document({"version": 2, "python": python,
+    files[_MARKER] = _document({"version": PROFILE_VERSION, "python": python,
                                 "managed": {str(path): _fingerprint(path, text) for path, text in files.items()}})
     return files
 
@@ -214,12 +215,20 @@ def _recognize_snapshot(home: Path, files: dict[Path, str]) -> tuple[int, str]:
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             raise _changed_file(_HOOKS) from None
         return 1, python
-    if type(version) is int and version == 2 and set(marker) == {"version", "python", "managed"}:
+    if type(version) is int and version in (2, PROFILE_VERSION) and set(marker) == {"version", "python", "managed"}:
         python = _stored_python(marker)
-        for path, text in _managed_files(home, python).items():
-            if _fingerprint(path, files[path]) != _fingerprint(path, text):
+        expected = _read_json(_managed_files(home, python)[_MARKER])
+        if version == 2:
+            # Version 2 used the same hook bytes as version 1.
+            expected["version"] = version
+            expected["managed"][str(_HOOK)] = _V1_DIGESTS[_HOOK]
+        for filename, digest in expected["managed"].items():
+            path = Path(filename)
+            if _fingerprint(path, files[path]) != digest:
                 raise _changed_file(path)
-        return 2, python
+        if marker != expected:
+            raise _changed_file(_MARKER)
+        return version, python
     raise RouteError(f"Cannot recognize the Antigravity profile version in {_MARKER}.")
 
 
@@ -262,7 +271,7 @@ def _has_pending_refresh(home: Path) -> bool:
     return journal.exists() or journal.is_symlink()
 
 
-def _check_profile(home: Path) -> None:
+def _check_profile(home: Path, *, require_file_mode: bool = False) -> None:
     try:
         _check_paths(home)
         if _has_pending_refresh(home):
@@ -270,6 +279,8 @@ def _check_profile(home: Path) -> None:
         version, python = _recognize_snapshot(home, _snapshot(home))
         if version == 1:
             raise RouteError(f"This Antigravity profile uses version 1. {_REFRESH}")
+        if require_file_mode and version != PROFILE_VERSION:
+            raise RouteError(f"This Antigravity profile does not support selected file reads. {_REFRESH}")
         if not Path(python).is_file() or not os.access(python, os.X_OK):
             raise RouteError(f"The recorded Antigravity hook interpreter is unavailable. {_REFRESH}")
         _check_unmanaged_files(home)
@@ -358,7 +369,7 @@ def _recover_refresh(home: Path) -> None:
     previous = _journal_files(journal["previous"])
     target = _journal_files(journal["target"])
     _recognize_snapshot(home, previous)
-    if _recognize_snapshot(home, target)[0] != 2:
+    if _recognize_snapshot(home, target)[0] not in (2, PROFILE_VERSION):
         raise RouteError("Cannot verify the Antigravity refresh target.")
     for path in _MANAGED_PATHS:
         if not (_matches(home, path, previous[path]) or _matches(home, path, target[path])):
@@ -404,11 +415,11 @@ def refresh_profile(profile_home: Path) -> Path:
 
 
 @contextmanager
-def profile_run_guard(profile_home: Path):
+def profile_run_guard(profile_home: Path, *, require_file_mode: bool = False):
     """Check the managed profile and hold its shared lock during the call."""
     home = _profile_path(profile_home)
     with _profile_lock(home, exclusive=False) as fd:
-        _check_profile(home)
+        _check_profile(home, require_file_mode=require_file_mode)
         configure_keychain(home, create=False)
         yield fd
 
@@ -421,29 +432,37 @@ def _profile_environment(home: Path, base_env: dict) -> dict:
 
 
 def prepare_profile(profile_home: Path, base_env: dict, *, stage: int,
-                    workspace: Path, state: Path) -> tuple[dict, Callable[[], str]]:
+                    workspace: Path, state: Path, source_files: dict[str, str] | None = None
+                    ) -> tuple[dict, Callable[[], str]]:
     """Validate a profile and issue one policy for one call."""
     if stage not in AGENT_BY_STAGE:
         raise RouteError("Unknown Antigravity Council stage.")
     home = _profile_path(profile_home)
     try:
-        with profile_run_guard(home):
+        with profile_run_guard(home, require_file_mode=source_files is not None):
             workspace = workspace.resolve(strict=True)
             policy_dir = Path(tempfile.mkdtemp(prefix="agy-policy-", dir=state)).resolve()
             policy = policy_dir / "policy.json"
             nonce = secrets.token_hex(16)
-            write_private(policy, _document({"version": 1, "stage": stage, "workspace": str(workspace), "nonce": nonce}))
+            call_policy = {"version": 1, "stage": stage, "workspace": str(workspace), "nonce": nonce}
+            receipt = {"nonce": nonce, "stage": stage, "workspace": str(workspace)}
+            if source_files is not None:
+                call_policy.update(version=2, source_files=source_files)
+                receipt["source_files_sha256"] = source_fingerprint(source_files)
+            write_private(policy, _document(call_policy))
     except (OSError, ValueError, RuntimeError) as error:
         raise RouteError("Cannot validate the private Antigravity profile and prepare its policy.") from error
     env = _profile_environment(home, base_env)
     env.update({POLICY_ENV: str(policy), NONCE_ENV: nonce})
+    if source_files is not None:
+        env[SOURCE_FINGERPRINT_ENV] = receipt["source_files_sha256"]
 
     def read_receipt() -> str:
         try:
             data = _read_json(_read_file(policy_dir, Path("invocation.json")))
             conversation = data.get("conversation_id")
             if (not isinstance(conversation, str) or not conversation.strip() or type(data.get("stage")) is not int
-                    or data != {"nonce": nonce, "stage": stage, "workspace": str(workspace), "conversation_id": conversation}):
+                    or data != {**receipt, "conversation_id": conversation}):
                 raise ValueError("Invalid invocation receipt")
             return conversation
         except (AttributeError, OSError, ValueError, RuntimeError, RouteError):

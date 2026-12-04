@@ -2,25 +2,55 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 
 POLICY_ENV = "COUNCIL_AGY_POLICY"
 NONCE_ENV = "COUNCIL_AGY_POLICY_NONCE"
+SOURCE_FINGERPRINT_ENV = "COUNCIL_AGY_SOURCE_FINGERPRINT"
 TOOL_DENIED_REASON = "Council denied this tool call."
 _MAX_HOOK_INPUT = 4 * 1024 * 1024
+
+
+def source_fingerprint(files: dict[str, str]) -> str:
+    if not isinstance(files, dict) or not files:
+        raise ValueError("The source list is empty")
+    paths = set()
+    for source_id, name in files.items():
+        if not isinstance(source_id, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", source_id):
+            raise ValueError("Invalid source ID")
+        if not isinstance(name, str) or not name or any(ord(char) < 32 or ord(char) == 127 for char in name):
+            raise ValueError("Invalid source path")
+        path = PurePosixPath(name)
+        if path.is_absolute() or not path.parts or ".." in path.parts or path.as_posix() != name or name in paths:
+            raise ValueError("Invalid source path")
+        paths.add(name)
+    return hashlib.sha256(json.dumps(files, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def _policy(event: dict) -> tuple[dict, Path, dict]:
     policy_file = Path(os.environ[POLICY_ENV])
     policy = json.loads(policy_file.read_text(encoding="utf-8"))
-    if (policy["version"] != 1 or policy["stage"] not in (1, 2)
+    if (type(policy["version"]) is not int or policy["version"] not in (1, 2)
+            or type(policy["stage"]) is not int or policy["stage"] not in (1, 2)
             or not policy["nonce"] or policy["nonce"] != os.environ[NONCE_ENV]):
         raise ValueError("Invalid policy")
+    expected = {"version", "stage", "workspace", "nonce"}
+    source_hash = os.environ.get(SOURCE_FINGERPRINT_ENV)
+    if policy["version"] == 2:
+        expected.add("source_files")
+        if not source_hash or source_fingerprint(policy["source_files"]) != source_hash:
+            raise ValueError("Invalid source fingerprint")
+    elif source_hash is not None:
+        raise ValueError("Missing source policy")
+    if set(policy) != expected:
+        raise ValueError("Invalid policy fields")
     workspace = Path(policy["workspace"]).resolve(strict=True)
     if (Path(event["cwd"]).resolve(strict=True) != workspace
             or {Path(path).resolve(strict=True) for path in event["workspacePaths"]} != {workspace}):
@@ -30,6 +60,8 @@ def _policy(event: dict) -> tuple[dict, Path, dict]:
         raise ValueError("Invalid conversation ID")
     receipt = {"nonce": policy["nonce"], "stage": policy["stage"],
                "workspace": str(workspace), "conversation_id": session}
+    if source_hash is not None:
+        receipt["source_files_sha256"] = source_hash
     return policy, policy_file.with_name("invocation.json"), receipt
 
 
@@ -45,15 +77,19 @@ def _confirm_invocation(path: Path, receipt: dict) -> None:
 
 
 def _read_path(policy: dict, call: dict) -> Path:
-    if policy["stage"] != 1 or call["name"] != "read_file":
+    files = policy.get("source_files")
+    if (policy["stage"] != 1 and files is None) or call["name"] != "read_file":
         raise ValueError("Tool is unavailable in this stage")
     arguments = call["args"]
     supplied = arguments["Path"]
     if not isinstance(supplied, str) or not supplied:
         raise ValueError("Invalid file path")
     workspace = Path(policy["workspace"])
-    path = (workspace / supplied).resolve(strict=True)
-    path.relative_to(workspace)
+    requested = workspace / supplied
+    path = requested.resolve(strict=True)
+    relative = path.relative_to(workspace)
+    if files is not None and (requested != path or relative.as_posix() not in files.values()):
+        raise ValueError("File is outside the selected sources")
     if not stat.S_ISREG(path.stat().st_mode):
         raise ValueError("File is not in the snapshot")
     return path

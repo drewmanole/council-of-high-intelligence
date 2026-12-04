@@ -43,9 +43,10 @@ class HeldAPI(http.server.BaseHTTPRequestHandler):
             data = prompt.split("Anonymous answers (JSON data):\n", 1)[1]
             ballot, _ = json.JSONDecoder().raw_decode(data)
             labels = [answer["label"] for answer in ballot]
-            text = json.dumps({"ranking": labels,
-                               "critiques": [{"label": label, "assessment": "Check the supplied code."} for label in labels],
-                               "disagreements": []})
+            text = json.dumps({
+                "ranked_critiques": [{"label": label, "assessment": "Check the supplied code."} for label in labels],
+                "disagreements": [],
+            })
         result = {"model": body["model"], "choices": [{"finish_reason": "stop", "message": {"content": text}}]}
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -367,6 +368,25 @@ class JobTests(unittest.TestCase):
             self.assertEqual(result["counts"], {"configured": 3, "answers": 2, "valid_reviews": 2})
             self.assertEqual(result["status"], "partial")
             self.assertEqual(result["stage1"][1]["attempts"], 0)
+
+    def test_source_file_cli_preserves_selection_and_stops_before_provider_requests(self):
+        with held_api() as server:
+            config = self.config(server)
+            source = self.root / "selected.md"
+            source.write_text("Selected source.\n", encoding="utf-8")
+            command = [sys.executable, str(SCRIPT), "start", "--config", str(config), "--mode", "architecture",
+                       "--question-file", str(self.question), "--output", str(self.output),
+                       "--source-file", source.name]
+            launched = subprocess.run(command, cwd=self.root, env=self.env, capture_output=True, text=True, timeout=7)
+            self.assertIn(launched.returncode, (0, 1), launched.stderr)
+            self.wait_until(lambda: read_status(self.output)["job_status"] == "failed")
+            status = read_status(self.output)
+            self.assertIsNone(status["context_ready_at"])
+            self.assertIn("seat-api", status["error"])
+            self.assertEqual(server.requests, [])
+            launch = json.loads((self.output / "launch.json").read_bytes())
+            self.assertEqual([Path(path).resolve() for path in launch["source_paths"]], [source.resolve()])
+            self.assertEqual(read_results(self.output)["source_files"][0]["name"], "selected.md")
 
     def test_status_reads_legacy_synchronous_artifacts_without_claiming_liveness(self):
         self.output.mkdir()

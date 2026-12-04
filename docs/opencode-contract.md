@@ -107,9 +107,11 @@ internal, the adapter rejects a snapshot with `.git` in it or any ancestor.
 The runner supplies a fresh copy without symlinks, Git metadata or executable
 project configuration. The source repository is not the CLI working directory.
 
-Stage 2 uses a new empty working directory and fresh private state; all tool
-permissions and `tool.use` are denied. The model receives the prepared prompt
-and anonymous candidate answers through stdin, with no previous session.
+In a normal run, Stage 2 uses an empty working directory and denies all tools.
+In selected-file mode, both rounds allow `read` only for the listed snapshot
+paths. Council checks the observed read paths and records confirmed line
+ranges. It discards the raw OpenCode stream in this mode. The second round
+uses a fresh session and receives the prompt and anonymous answers on stdin.
 
 Hidden `title`, `summary`, and `compaction` agents are disabled; the title is
 provided explicitly. Automatic and background compaction and warming are off.

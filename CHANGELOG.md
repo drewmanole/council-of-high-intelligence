@@ -7,10 +7,13 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- Use the order of the peer critiques to rank each answer.
 - Wait for the Council synthesis in the current Codex turn by default.
   Request background mode to return after the launch check.
 
 ### Added
+- Read selected local text files in both rounds through OpenCode, Antigravity,
+  and Codex CLI.
 - Run a context-only Astra High participant through the verified Codex CLI
   with a current ChatGPT sign-in.
 - Delegate Council collection to one Codex subagent. Read saved progress between
@@ -22,6 +25,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Roster validation drift guard** — `scripts/validate-roster.py`, wired into CI. Runs 166 structural checks that `SKILL.md` prose and `agents/*.md` frontmatter describe the same council: profile sizes and enumerated member lists against `profiles:` tags, polarity pairs resolvable/mutual/mirrored in the Polarity Pairs list, `reasoning_method` uniqueness (DMAD), triad references, and roster-table parity. Panel selection reads the frontmatter while the coordinator reads the prose, so drift silently seats the wrong members with no visible error. Complements `council-simulation-checklist.sh`, which greps for protocol features rather than checking roster consistency.
 
 ### Fixed
+- Count a ballot once when it repeats an identical ranking field.
 - Check the complete prompt size before each Antigravity request and report
   inputs that are too large or incomplete.
 - Accept valid peer review ballots with extra top-level fields.

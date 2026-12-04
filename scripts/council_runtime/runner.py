@@ -19,11 +19,15 @@ from .common import (
     resolve_command, run_process, state_lock, write_private,
 )
 from .config import adapter_for
-from .context import ContextError, digest, freeze_repository, initial_context
-from .protocol import INPUT_INCOMPLETE, aggregate_rankings, anonymous_ballot, parse_review, review_prompt, stage1_prompt
+from .context import ContextError, digest, freeze_repository, freeze_sources, initial_context
+from .protocol import (
+    INPUT_INCOMPLETE, ReviewConflict, aggregate_rankings, anonymous_ballot,
+    parse_ballot, review_prompt, stage1_prompt,
+)
 
 
 CONTEXT_ONLY_ROUTES = {"openai-compatible", "codex_exec"}
+FILE_ROUTES = {"opencode", "antigravity", "codex_exec"}
 
 
 def utc_now() -> str:
@@ -51,7 +55,7 @@ def _error_text(exc: Exception) -> str:
 
 def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
              source_env: dict, input_sha256: str, cancel_event=None, *,
-             prompt_bytes: int) -> tuple[dict, PreparedCommand | None]:
+             prompt_bytes: int, source_files: dict[str, str] | None = None) -> tuple[dict, PreparedCommand | None]:
     started = time.monotonic()
     record = {"participant_id": participant["id"], "model": participant["model"],
               "stage": stage, "route": _public_route(participant), "input_sha256": input_sha256,
@@ -59,6 +63,8 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
               "exit_code": None, "started_at": utc_now(), "attempts": 0}
     try:
         check_cancelled(cancel_event)
+        if source_files is not None and participant["type"] not in FILE_ROUTES:
+            raise RouteError("This route does not support reading selected source files.")
         if participant["type"] == "antigravity":
             record.update(prompt_bytes=prompt_bytes, prompt_limit_bytes=PROMPT_LIMIT_BYTES)
             if prompt_bytes > PROMPT_LIMIT_BYTES:
@@ -71,7 +77,7 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
         root.mkdir(parents=True, mode=0o700)
         workspace, state = root / "workspace", root / "private"
         state.mkdir(mode=0o700)
-        if stage == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES:
+        if source_files is not None or (stage == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES):
             def copy_checked(source, destination):
                 check_cancelled(cancel_event)
                 return shutil.copy2(source, destination)
@@ -86,6 +92,8 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
             selected["command"] = command
         env = clean_environment(state, command)
         options = {"cancel_event": cancel_event} if cancel_event is not None else {}
+        if source_files is not None:
+            options["source_files"] = source_files
         prepared = adapter_for(participant).prepare(selected, stage, workspace, state, env, source_env, **options)
         record["route"]["resolved_command"] = prepared.argv
         record["route"]["contract"] = prepared.metadata
@@ -127,6 +135,7 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
         record.update(status="interrupted", error="Collection stopped before this request.", finished_at=utc_now())
         return redact(record, prepared.secrets)
     record["started_at"] = utc_now()
+    file_mode = manifest.get("scope") == "selected source files"
     try:
         guard = prepared.execution_guard or nullcontext
         with guard() as lock_fd:
@@ -143,7 +152,7 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
             record.update(stdout=process.stdout, stderr=process.stderr)
         if process.cleanup_error:
             record["cleanup_error"] = process.cleanup_error
-        if record["stage"] == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES:
+        if file_mode or (record["stage"] == 1 and participant["type"] not in CONTEXT_ONLY_ROUTES):
             try:
                 unchanged = _snapshot_unchanged(
                     prepared.cwd, manifest, prepared.metadata.get("owned_workspace_files")
@@ -162,14 +171,22 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
                       "tool_events": parsed.tools, "warnings": parsed.warnings}
             _require_utf8(fields)
             record.update(fields)
+            if file_mode:
+                record["source_reads"] = _source_reads(parsed.tools, manifest)
             first_line = parsed.text.partition("\n")[0].removesuffix("\r")
             if participant["type"] == "antigravity" and first_line == INPUT_INCOMPLETE:
                 record.update(status="input_incomplete", error="Antigravity reported incomplete input.")
             elif labels is not None:
                 try:
-                    review = parse_review(parsed.text, labels)
-                    _require_utf8(review)
-                    record["review"] = review
+                    ballot = parse_ballot(parsed.text, labels)
+                    _require_utf8(ballot.review)
+                    record.update(review=ballot.review, review_format=ballot.format)
+                    if ballot.order_copies > 1:
+                        record["review_normalization"] = {
+                            "field": ballot.order_field, "copies": ballot.order_copies,
+                        }
+                except ReviewConflict as exc:
+                    record.update(status="invalid_review", error=str(exc))
                 except ValueError as exc:
                     error = _error_text(exc) if prepared.keep_raw_output else "The anonymous review is not a valid ballot."
                     record.update(status="invalid_review", error=error)
@@ -194,16 +211,31 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
 
 def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path,
               snapshot: Path, source_env: dict, limits: dict, manifest: dict,
-              labels: list[str] | None = None, *, checkpoint=None, cancel_event=None) -> list[dict]:
+              labels: list[str] | None = None, *, checkpoint=None, cancel_event=None,
+              source_files: dict[str, str] | None = None, on_ready=None) -> list[dict]:
     """Finish all preflights before submitting all paid calls concurrently."""
     payload = prompt.encode("utf-8")
     input_sha256 = digest(payload)
     prompt_bytes = len(payload)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(participants)) as pool:
         futures = [pool.submit(_prepare, p, stage, temporary, snapshot, source_env, input_sha256,
-                               cancel_event, prompt_bytes=prompt_bytes)
+                               cancel_event, prompt_bytes=prompt_bytes, source_files=source_files)
                    for p in participants]
         prepared = [future.result() for future in futures]
+        if source_files is not None:
+            check_cancelled(cancel_event)
+            failures = [record for record, command in prepared if command is None]
+            if failures:
+                for record, command in prepared:
+                    if command is not None:
+                        record.update(status="skipped", finished_at=utc_now(),
+                                      error="Council stopped the round because another route was not ready.")
+                if checkpoint is not None:
+                    checkpoint([record for record, _ in prepared])
+                detail = " ".join(f"{row['participant_id']}: {row['error']}" for row in failures)
+                raise ContextError(f"Council could not start stage {stage} in file mode. {detail}")
+        if on_ready is not None:
+            on_ready()
         records = [record if command is None else None for record, command in prepared]
         if checkpoint is not None and any(record is not None for record in records):
             checkpoint([record for record in records if record is not None])
@@ -216,6 +248,39 @@ def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path
             if checkpoint is not None:
                 checkpoint([record for record in records if record is not None])
         return records
+
+
+def _source_reads(tools: list[dict], manifest: dict) -> list[dict]:
+    known = {entry["id"]: entry["lines"] for entry in manifest["files"]}
+    reads = []
+    for tool in tools:
+        source_id, status = tool.get("source_id"), tool.get("status")
+        if not isinstance(source_id, str) or source_id not in known or status not in ("completed", "failed", "denied"):
+            continue
+        read = {"source_id": source_id, "status": status}
+        start, end = tool.get("start_line"), tool.get("end_line")
+        if status == "completed" and type(start) is int and type(end) is int and 1 <= start <= end <= known[source_id]:
+            read.update(start_line=start, end_line=end)
+        reads.append(read)
+    return reads
+
+
+def _source_coverage(entry: dict, reads: list[dict]) -> str:
+    completed = [row for row in reads if row["source_id"] == entry["id"] and row["status"] == "completed"]
+    if not completed:
+        return "No confirmed read."
+    ranges = sorted((row["start_line"], row["end_line"]) for row in completed if "start_line" in row)
+    if not ranges:
+        return "Read. Line range not confirmed."
+    covered = 0
+    for start, end in ranges:
+        if start > covered + 1:
+            break
+        covered = max(covered, end)
+    spans = ", ".join(f"{start}-{end}" for start, end in ranges)
+    if covered == entry["lines"]:
+        return f"Full line coverage. Confirmed ranges: {spans}."
+    return f"Partial line coverage. Confirmed ranges: {spans}."
 
 
 def _report(result: dict) -> str:
@@ -235,10 +300,24 @@ def _report(result: dict) -> str:
     if result.get("collection_error"):
         lines.extend(["", "## Collection error", "", result["collection_error"]])
     if result.get("stage2_skip_reason"):
-        label = "incomplete" if result["stage2"] else "skipped"
+        label = "incomplete" if any(row.get("attempts", 1) for row in result["stage2"]) else "skipped"
         reason = result["stage2_skip_reason"]
         lines.extend(["", f"Stage 2 {label}." if reason == result.get("collection_error") else
                       f"Stage 2 {label}. {reason}"])
+    if sources := result.get("source_files"):
+        lines.extend(["", "## Source files", ""])
+        for source in sources:
+            name = json.dumps(source["name"], ensure_ascii=False)
+            lines.append(f"- {source['id']} {name}. {source['bytes']} bytes. SHA-256: {source['sha256']}.")
+        for stage in (1, 2):
+            for row in result[f"stage{stage}"]:
+                reads = row.get("source_reads", [])
+                lines.extend(["", f"### Stage {stage} reads by {row['participant_id']}", ""])
+                for source in sources:
+                    lines.append(f"- {source['id']}. {_source_coverage(source, reads)}")
+                for read in reads:
+                    if read["status"] != "completed":
+                        lines.append(f"- {read['source_id']}. Read {read['status']}.")
     lines.extend(["", "## Ranking", "", f"Valid ballots: {result['counts']['valid_reviews']}.", ""])
     if result["ranking"]:
         lines.extend(["| Participant | Mean rank (lower is better) | Ballots | Range |", "| --- | ---: | ---: | --- |"])
@@ -258,6 +337,11 @@ def _report(result: dict) -> str:
         lines.extend(["", f"## {heading}", ""])
         for record in records:
             lines.extend([f"### {record['participant_id']}", "", f"Status: {record['status']}", "", record.get("text") or "No usable answer.", ""])
+            if record.get("review_format"):
+                lines.append(f"Review format: {record['review_format']}.")
+            if normalization := record.get("review_normalization"):
+                lines.append(f"Counted {normalization['copies']} identical copies of "
+                             f"`{normalization['field']}` as one field.")
             if record.get("error"):
                 lines.append("Error: " + record["error"])
             if record.get("cleanup_error"):
@@ -321,7 +405,8 @@ def _refresh_counts(result: dict) -> None:
 
 
 def _skipped_reviews(result: dict) -> list[str]:
-    recorded = {record["participant_id"] for record in result["stage2"] if record["status"] != "input_too_large"}
+    recorded = {record["participant_id"] for record in result["stage2"]
+                if record["status"] not in {"input_too_large", "skipped"}}
     return [participant_id for participant_id in result.get("configured_participants", [])
             if participant_id not in recorded]
 
@@ -355,7 +440,7 @@ def _fail_context(output: Path, result: dict, reason: str) -> None:
 def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                 materials: list[Path], diff_ref: str | None, include: list[str],
                 output: Path, source_env: dict | None = None, cancel_event=None,
-                reserved_output: bool = False) -> dict:
+                reserved_output: bool = False, source_paths: list[Path] | None = None) -> dict:
     if not question.strip():
         raise RouteError("The question must not be empty")
     if mode == "review" and repo is None:
@@ -366,6 +451,7 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
     else:
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
     source_env = dict(os.environ if source_env is None else source_env)
+    file_mode = bool(source_paths)
     result = {"schema_version": 1, "runtime_version": VERSION, "protocol": "karpathy", "mode": mode,
               "source": {"upstream_commit": UPSTREAM_COMMIT, "reference_commit": REFERENCE_COMMIT},
               "started_at": utc_now(), "question": question, "status": "running",
@@ -393,26 +479,44 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
             snapshot = temporary / "snapshot"
             limits = config["limits"]
             limit = limits["max_context_bytes"]
-            manifest = freeze_repository(repo, snapshot, include=include, max_file_bytes=limits["max_file_bytes"],
-                                         max_total_bytes=limits["max_snapshot_bytes"], cancel_event=cancel_event)
+            snapshot_limits = {"max_file_bytes": limits["max_file_bytes"], "max_total_bytes": limits["max_snapshot_bytes"]}
+            prompt_question = question
+            stage_options = {}
+            if file_mode:
+                if mode != "architecture" or repo is not None or diff_ref is not None or include:
+                    raise ContextError("Selected source files require architecture mode without a repository or diff.")
+                manifest, aliases = freeze_sources(source_paths, snapshot, **snapshot_limits, cancel_event=cancel_event)
+                for path in sorted(aliases, key=len, reverse=True):
+                    prompt_question = prompt_question.replace(path, aliases[path])
+                result["source_files"] = manifest["files"]
+                stage_options["source_files"] = {item["id"]: item["path"] for item in manifest["files"]}
+            else:
+                manifest = freeze_repository(repo, snapshot, include=include, **snapshot_limits, cancel_event=cancel_event)
             context = initial_context(repo=repo, diff_ref=diff_ref, materials=materials, manifest=manifest,
                                       max_bytes=limit, cancel_event=cancel_event)
             check_cancelled(cancel_event)
             write_private(output / "initial-context.txt", context)
             write_private(output / "chairman.md", CHAIRMAN_INSTRUCTIONS)
-            prompt = stage1_prompt(question, context, mode)
+            prompt = stage1_prompt(prompt_question, context, mode, file_mode=file_mode)
             size = len(prompt.encode("utf-8"))
             if size > limit:
                 raise ContextError(f"The Stage 1 prompt is {size} bytes. The limit is {limit} bytes.")
             write_private(output / "stage1-prompt.txt", prompt)
-            ready_at = utc_now()
-            result.update(phase="stage1", context_ready_at=ready_at, updated_at=ready_at,
-                          context_sha256=digest(context), snapshot=manifest)
-            write_results(output, result)
+            result.update(context_sha256=digest(context), snapshot=manifest)
+
+            def ready():
+                check_cancelled(cancel_event)
+                ready_at = utc_now()
+                result.update(phase="stage1", context_ready_at=ready_at, updated_at=ready_at)
+                write_results(output, result)
+
+            if not file_mode:
+                ready()
             if interrupted():
                 return interrupt_result(output, result, "Collection was interrupted before provider calls.")
             records = run_stage(config["participants"], 1, prompt, temporary, snapshot, source_env, limits, manifest,
-                                checkpoint=lambda rows: checkpoint(1, rows), cancel_event=cancel_event)
+                                checkpoint=lambda rows: checkpoint(1, rows), cancel_event=cancel_event,
+                                **({"on_ready": ready, **stage_options} if file_mode else {}))
             checkpoint(1, records)
             if interrupted():
                 return interrupt_result(output, result, "Collection was interrupted during independent answers.")
@@ -427,10 +531,16 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                             "identity_aliases": participant.get("identity_aliases", [])}
                            for record, participant in zip(good, reviewers)]
                 ballot, label_map = anonymous_ballot(answers)
-                prompt = review_prompt(question, context, ballot)
+                prompt = review_prompt(prompt_question, context, ballot, file_mode=file_mode)
                 size = len(prompt.encode("utf-8"))
                 result["status"] = "partial"
-                if size > limit:
+                agy_reviewers = [p["id"] for p in reviewers if p["type"] == "antigravity"]
+                if file_mode and agy_reviewers and size > PROMPT_LIMIT_BYTES:
+                    result["stage2_skip_reason"] = (
+                        f"The Stage 2 prompt is {size} bytes. The Antigravity limit for "
+                        f"{', '.join(agy_reviewers)} is {PROMPT_LIMIT_BYTES} bytes."
+                    )
+                elif size > limit:
                     result["stage2_skip_reason"] = f"The Stage 2 prompt is {size} bytes. The limit is {limit} bytes."
                 else:
                     write_private(output / "stage2-prompt.txt", prompt)
@@ -440,9 +550,17 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                     if interrupted():
                         return interrupt_result(output, result, "Collection was interrupted before peer review.")
                     labels = [entry["label"] for entry in ballot]
-                    records = run_stage(reviewers, 2, prompt, temporary, snapshot, source_env, limits, manifest, labels,
-                                        checkpoint=lambda rows: checkpoint(2, rows), cancel_event=cancel_event)
-                    checkpoint(2, records)
+                    try:
+                        records = run_stage(
+                            reviewers, 2, prompt, temporary, snapshot, source_env, limits, manifest, labels,
+                            checkpoint=lambda rows: checkpoint(2, rows), cancel_event=cancel_event, **stage_options,
+                        )
+                    except ContextError as exc:
+                        if not file_mode:
+                            raise
+                        result["stage2_skip_reason"] = str(exc)
+                    else:
+                        checkpoint(2, records)
                     if interrupted():
                         return interrupt_result(output, result, "Collection was interrupted during peer review.")
                     if result["counts"]["valid_reviews"] == len(config["participants"]):
@@ -457,7 +575,9 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
         write_results(output, result)
         return result
     except CollectionCancelled:
-        return interrupt_result(output, result, "Collection stopped during context preparation.")
+        reason = ("Collection stopped during context preparation." if result["phase"] == "preparing_context"
+                  else "Collection stopped before the next request.")
+        return interrupt_result(output, result, reason)
     except Exception as exc:
         # Do not record exception values. They can contain provider credentials.
         if result["phase"] == "preparing_context":

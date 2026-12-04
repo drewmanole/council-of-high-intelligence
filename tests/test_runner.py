@@ -40,10 +40,10 @@ class APIFixture(http.server.BaseHTTPRequestHandler):
         if prompt.startswith("Council stage 2:"):
             ballot, _ = json.JSONDecoder().raw_decode(prompt.split("Anonymous answers (JSON data):\n")[1])
             labels = [x["label"] for x in ballot]
-            text = json.dumps({"critiques": [{"label": x, "assessment": "Plausible; verify."} for x in labels],
-                               "ranking": labels, "disagreements": []})
+            text = json.dumps({"ranked_critiques": [{"label": x, "assessment": "Plausible. Check the evidence."}
+                                                   for x in labels], "disagreements": []})
             if self.server.behavior == "invalid_review_encoding":
-                text = text.replace("Plausible; verify.", r"\ud800")
+                text = text.replace("Plausible. Check the evidence.", r"\ud800")
         else:
             text = "Finding: inspect src/service.py:2. I have only the supplied materials."
             if self.server.behavior == "invalid_answer_encoding":
@@ -205,6 +205,24 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(set(record["review"]), {"critiques", "ranking", "disagreements"})
         self.assertEqual(json.loads(record["text"])["extra"], {"count": 3})
         self.assertIn("Preserve this note in the transcript.", (self.root / "run" / "report.md").read_text())
+
+    def test_both_ballot_formats_count_and_record_identical_copies(self):
+        with api_fixture() as server:
+            endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            result = self.run_council(self.config(endpoint, "legacy_ranking_repeat"))
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["counts"]["valid_reviews"], 3)
+        self.assertTrue(all(record["attempts"] == 1 for record in result["stage2"]))
+        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(len({record["input_sha256"] for record in result["stage2"]}), 1)
+        legacy, *ranked = result["stage2"]
+        self.assertEqual(legacy["review_format"], "legacy")
+        self.assertEqual(legacy["review_normalization"], {"field": "ranking", "copies": 2})
+        self.assertEqual(legacy["text"].count('"ranking"'), 2)
+        self.assertTrue(all(record["review_format"] == "ranked_critiques" for record in ranked))
+        self.assertTrue(all(row["ballots"] == 3 for row in result["ranking"]))
+        transcript = (self.root / "run" / "report.md").read_text()
+        self.assertIn("Counted 2 identical copies of `ranking` as one field.", transcript)
 
     def test_one_valid_ballot_remains_visible_without_a_ranking(self):
         with api_fixture("invalid_review_encoding") as server:
@@ -423,6 +441,18 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(issue["status"], "input_incomplete")
         result, _, _ = self._antigravity_and_opencode(behavior="quoted_input", name="quoted-input")
         self.assertEqual(result["status"], "complete")
+
+    def test_antigravity_reports_a_conflicting_ballot_without_counting_it(self):
+        result, verified, transcript = self._antigravity_and_opencode(behavior="conflicting_ranked_critiques")
+        rejected = result["stage2"][0]
+        self.assertEqual(verified, [1, 2])
+        self.assertEqual(rejected["status"], "invalid_review")
+        self.assertEqual(rejected["attempts"], 1)
+        self.assertIn("conflicting copies of ranked_critiques", rejected["error"])
+        self.assertNotIn("review", rejected)
+        self.assertEqual(result["counts"]["valid_reviews"], 1)
+        self.assertEqual(result["ranking"], [])
+        self.assertIn(rejected["error"], (transcript.parent / "report.md").read_text())
 
     def test_execution_guard_spans_the_subprocess_and_closes_on_error(self):
         calls = []

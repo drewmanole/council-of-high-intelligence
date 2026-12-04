@@ -252,8 +252,8 @@ class AntigravityTests(unittest.TestCase):
             with patch.object(antigravity, "profile_run_guard") as guard:
                 with prepared.execution_guard():
                     pass
-            guard.assert_called_once_with(managed_home)
-            setup.assert_called_once_with(profile, {}, stage=2, workspace=workspace, state=state)
+            guard.assert_called_once_with(managed_home, require_file_mode=False)
+            setup.assert_called_once_with(profile, {}, stage=2, workspace=workspace, state=state, source_files=None)
 
     def test_pre_cancelled_runtime_stops_collection(self):
         cancelled = threading.Event()
@@ -280,6 +280,20 @@ class AntigravityTests(unittest.TestCase):
         stages = [tool("manage_task", "ACTIVE"), tool("manage_task", "ERROR", error=error)]
         parsed = antigravity.parse(stream(2, stages), seat()["model"], 2, expected_conversation="fixture-session")
         self.assertEqual(parsed.tools, [{"name": "manage_task", "status": "denied"}])
+
+    def test_selected_source_reads_record_only_the_source_id_and_result(self):
+        parameters = {"Path": "materials/M001.md", "StartLine": 2, "EndLine": 2}
+        steps = [tool("read_file", "ACTIVE", parameters=parameters),
+                 tool("read_file", "DONE", parameters=parameters, output="3 lines, 29 bytes")]
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                output = stream(stage, steps, init={"agent": "council-read"})
+                parsed = antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
+                                           source_files={"M001": "materials/M001.md"})
+                self.assertEqual(parsed.tools, [{"name": "read_file", "source_id": "M001", "status": "completed"}])
+                with self.assertRaisesRegex(RouteError, "outside"):
+                    antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
+                                      source_files={"M002": "materials/M002.md"})
 
     def test_parser_rejects_unapproved_activity_and_unverified_denials(self):
         error = {"type": "TOOL_ERROR", "message": antigravity.DENIED_TOOL_MESSAGE}
