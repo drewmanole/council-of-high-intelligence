@@ -6,6 +6,22 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2026.12.15-beta] - 2026-12-05
+
+### Fixed
+- Ignore extra Codex compaction metadata and retain passive lifecycle observations.
+- Read event journals through macOS path aliases without following links below
+  the run root or adding Codex evidence to other routes.
+- Separate OpenCode final answers from intermediate commentary.
+- Extract one unambiguous ballot object and merge adjacent repeated labels while
+  retaining each distinct assessment and strict validation of the effective vote.
+
+### Added
+- Permit one optional, recorded format repair by the same reviewer without tools,
+  new research, another model, or another selected credential.
+- Publish deterministic Codex ZIP packages with commit provenance and checksums
+  through one tag workflow. Verify existing assets before an exact release rerun.
+
 ## [2026.12.14-beta] - 2026-12-05
 
 ### Fixed

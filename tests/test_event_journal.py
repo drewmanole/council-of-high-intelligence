@@ -193,6 +193,40 @@ os.kill(os.getpid(), signal.SIGKILL)
         self.assertIsNone(issue)
         self.assertEqual([event["kind"] for event in events], ["web", "read"])
 
+    def test_run_root_alias_is_resolved_but_journal_links_are_not(self):
+        self.writer().append("web", self.web)
+        alias = self.root.parent / (self.root.name + "-alias")
+        alias.symlink_to(self.root, target_is_directory=True)
+        try:
+            merged = merge_event_journals(alias, self.result())
+            self.assertEqual(merged["stage1"][0]["tool_events"], [self.web])
+            self.assertNotIn("journal_issue", merged["stage1"][0])
+            self.path.unlink()
+            target = self.root / "external.jsonl"
+            target.write_text("untrusted")
+            self.path.symlink_to(target)
+            merged = merge_event_journals(alias, self.result())
+            self.assertEqual(merged["stage1"][0]["journal_issue"]["error_code"], "journal_corrupt")
+        finally:
+            alias.unlink()
+
+    def test_explicit_journal_participants_exclude_other_routes(self):
+        self.writer().append("web", self.web)
+        result = self.result()
+        result["configured_participants"].append("seat-http")
+        result["event_journal_participants"] = ["seat-astra"]
+        other = self.path.with_name("seat-http.jsonl")
+        other.write_text("corrupt")
+        merged = merge_event_journals(self.root, result)
+        self.assertEqual([row["participant_id"] for row in merged["stage1"]], ["seat-astra"])
+        self.assertEqual(merged["stage2"], [])
+
+    def test_legacy_other_route_rows_do_not_receive_codex_evidence(self):
+        self.writer().append("web", self.web)
+        result = self.result()
+        result["stage1"] = [{"participant_id": "seat-astra", "route": {"type": "opencode"}, "status": "ok"}]
+        self.assertEqual(merge_event_journals(self.root, result), result)
+
     def test_old_artifacts_without_journals_remain_unchanged(self):
         original = self.result()
         original.pop("event_journal_limit_bytes")

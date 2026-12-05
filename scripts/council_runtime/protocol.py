@@ -13,7 +13,7 @@ import json
 import random
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -263,10 +263,23 @@ class ParsedBallot:
     format: str
     order_field: str
     order_copies: int
+    processing: dict[str, Any] = field(default_factory=dict)
 
 
-class ReviewConflict(ValueError):
+class ReviewError(ValueError):
+    """Report a fixed validation code without response text in diagnostics."""
+
+    def __init__(self, code: str, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+class ReviewConflict(ReviewError):
     """Report a fixed reason for conflicting ballot fields."""
+
+    def __init__(self, message: str, code: str = "order_conflict", **details: Any) -> None:
+        super().__init__(code, message, **details)
 
 
 def _unique_members(members: _ObjectMembers, repeatable: str | None = None) -> tuple[dict[str, Any], list[Any]]:
@@ -276,7 +289,7 @@ def _unique_members(members: _ObjectMembers, repeatable: str | None = None) -> t
         if key == repeatable:
             repeated.append(_json_value(value))
         elif key in fields:
-            raise ValueError(f"duplicate JSON object key: {key}")
+            raise ReviewError("duplicate_key", "The review contains a duplicate JSON object key.")
         else:
             fields[key] = _json_value(value)
     return fields, repeated
@@ -291,7 +304,7 @@ def _json_value(value: Any) -> Any:
 
 
 def _reject_constant(value: str) -> None:
-    raise ValueError(f"nonstandard JSON constant: {value}")
+    raise ReviewError("json_invalid", "The review contains a nonstandard JSON constant.")
 
 
 def _labels(labels: Sequence[str]) -> set[str]:
@@ -349,47 +362,177 @@ def _validate_disagreements(disagreements: Any, expected: set[str]) -> None:
         _nonempty_string(disagreement["evidence_needed"], "evidence_needed")
 
 
-def parse_ballot(text: str, labels: Sequence[str]) -> ParsedBallot:
-    """Read a complete review and record any identical copies of its order field."""
-    expected = _labels(labels)
-    text = _nonempty_string(text, "review").strip()
-    if text.startswith("```"):
-        fenced = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL | re.IGNORECASE)
-        if not fenced:
-            raise ValueError("review must be JSON or one complete JSON code fence")
-        text = fenced.group(1)
+# These bounds apply before JSON decoding, independently of route output limits.
+_MAX_REVIEW_CHARACTERS = 16 * 1024 * 1024
+_MAX_REVIEW_DEPTH = 128
+
+
+def _review_object(text: str) -> tuple[_ObjectMembers, dict[str, Any]]:
+    """Find one complete outer JSON object without selecting nested objects."""
+    if not isinstance(text, str) or not text.strip():
+        raise ReviewError("review_empty", "The review is empty.")
+    if len(text) > _MAX_REVIEW_CHARACTERS:
+        raise ReviewError("review_size_limit", "The review exceeds the parser size limit.")
     try:
-        value = json.loads(text, object_pairs_hook=_ObjectMembers, parse_constant=_reject_constant)
-        if not isinstance(value, _ObjectMembers):
-            raise ValueError("The review must be one JSON object.")
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ReviewError("text_invalid", "The review must contain valid UTF-8 text.") from None
+    stack: list[str] = []
+    quoted = False
+    escaped = False
+    ranges: list[tuple[int, int]] = []
+    start = 0
+    for index, character in enumerate(text):
+        if not stack:
+            if character in "{[":
+                start = index
+                stack.append(character)
+            continue
+        if quoted:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                quoted = False
+            continue
+        if character == '"':
+            quoted = True
+        elif character in "{[":
+            stack.append(character)
+            if len(stack) > _MAX_REVIEW_DEPTH:
+                raise ReviewError("json_depth_limit", "The review JSON is nested too deeply.")
+        elif character in "}]":
+            if stack[-1] != ("{" if character == "}" else "["):
+                raise ReviewError("json_invalid", "The review JSON has mismatched delimiters.")
+            stack.pop()
+            if not stack:
+                ranges.append((start, index + 1))
+                if len(ranges) > 1:
+                    raise ReviewError("ballot_ambiguous", "The review contains multiple JSON containers.")
+    if stack or not ranges:
+        raise ReviewError("json_invalid", "The review does not contain one complete JSON object.")
+    start, end = ranges[0]
+    try:
+        value = json.loads(text[start:end], object_pairs_hook=_ObjectMembers, parse_constant=_reject_constant)
+    except RecursionError:
+        raise ReviewError("json_depth_limit", "The review JSON is nested too deeply.") from None
+    except json.JSONDecodeError:
+        raise ReviewError("json_invalid", "The review JSON is not valid.") from None
+    if not isinstance(value, _ObjectMembers):
+        raise ReviewError("ballot_shape", "The review must be one outer JSON object.")
+    processing: dict[str, Any] = {}
+    if text[:start].strip() or text[end:].strip():
+        processing["extraction"] = {"start": start, "end": end, "unit": "character"}
+    return value, processing
+
+
+def _review_text(value: Any, field_name: str, code: str) -> str:
+    try:
+        return _nonempty_string(value, field_name)
+    except ValueError:
+        raise ReviewError(code, "A required review text field is empty or invalid.", field=field_name) from None
+
+
+def _review_permutation(order: Any, expected: set[str], field_name: str) -> None:
+    try:
+        _permutation(order, expected)
+    except ValueError:
+        details: dict[str, Any] = {"field": field_name}
+        if isinstance(order, list):
+            known = [item for item in order if isinstance(item, str) and item in expected]
+            details["missing_labels"] = sorted(expected - set(known))
+            details["duplicate_labels"] = sorted(label for label in set(known) if known.count(label) > 1)
+        raise ReviewError("ranking_invalid", "The ranking must contain each supplied label once.", **details) from None
+
+
+def _collapse_adjacent(order: Any, expected: set[str], field_name: str) -> tuple[list[str], list[dict[str, Any]]]:
+    if not isinstance(order, list) or any(not isinstance(label, str) for label in order):
+        _review_permutation(order, expected, field_name)
+    collapsed: list[str] = []
+    groups: list[dict[str, Any]] = []
+    for index, label in enumerate(order):
+        if collapsed and collapsed[-1] == label:
+            groups[-1]["positions"].append(index)
+        else:
+            collapsed.append(label)
+            groups.append({"label": label, "positions": [index]})
+    _review_permutation(collapsed, expected, field_name)
+    return collapsed, [group for group in groups if len(group["positions"]) > 1]
+
+
+def _review_critiques(critiques: Any, expected: set[str], *, ranked: bool) -> tuple[list[dict[str, str]], list[str], list[dict[str, Any]]]:
+    if not isinstance(critiques, list):
+        raise ReviewError("critiques_invalid", "The critiques must be a list.")
+    labels: list[str] = []
+    assessments: dict[str, list[str]] = {}
+    seen_assessments: dict[str, set[str]] = {}
+    positions: dict[str, list[int]] = {}
+    for index, critique in enumerate(critiques):
+        if not isinstance(critique, dict) or set(critique) != {"label", "assessment"}:
+            raise ReviewError("critiques_invalid", "Each critique must contain label and assessment only.")
+        label = _review_text(critique["label"], "critique label", "critiques_invalid")
+        if label not in expected:
+            raise ReviewError("critiques_invalid", "A critique references an unknown label.")
+        assessment = _review_text(critique["assessment"], "assessment", "critiques_invalid")
+        labels.append(label)
+        positions.setdefault(label, []).append(index)
+        if assessment not in seen_assessments.setdefault(label, set()):
+            seen_assessments[label].add(assessment)
+            assessments.setdefault(label, []).append(assessment)
+    if ranked:
+        order, _ = _collapse_adjacent(labels, expected, "ranked_critiques")
+    else:
+        order = list(assessments)
+        _review_permutation(order, expected, "critiques")
+    merged = [{"label": label, "assessment": "\n\n".join(assessments[label])} for label in order]
+    groups = [{"label": label, "positions": indexes} for label, indexes in positions.items() if len(indexes) > 1]
+    return merged, labels, groups
+
+
+def parse_ballot(text: str, labels: Sequence[str]) -> ParsedBallot:
+    """Read one ballot and apply only unambiguous, recorded format changes."""
+    expected = _labels(labels)
+    value, processing = _review_object(text)
+    try:
         keys = {key for key, _ in value.pairs}
         ranked = "ranked_critiques" in keys
         if ranked and keys & {"ranking", "critiques"}:
-            raise ReviewConflict("The review contains both ballot formats.")
+            raise ReviewConflict("The review contains both ballot formats.", "ballot_formats_conflict")
         order_field = "ranked_critiques" if ranked else "ranking"
         required = {order_field, "disagreements"} if ranked else {"ranking", "critiques", "disagreements"}
         if not required <= keys:
-            raise ValueError("The review is missing required ballot fields.")
+            raise ReviewError("ballot_fields", "The review is missing required ballot fields.",
+                              missing_fields=sorted(required - keys))
         fields, copies = _unique_members(value, order_field)
     except RecursionError:
-        raise ValueError("review JSON is nested too deeply") from None
-
-    if ranked:
-        rankings = [_critique_order(copy, expected) for copy in copies]
-        critiques = copies[0]
-        ranking = rankings[0]
-    else:
-        for copy in copies:
-            _permutation(copy, expected)
-        critiques = fields["critiques"]
-        _critique_order(critiques, expected)
-        ranking = copies[0]
+        raise ReviewError("json_depth_limit", "The review JSON is nested too deeply.") from None
+    # Compare complete raw copies before changes. Different evidence must not disappear.
     if any(copy != copies[0] for copy in copies[1:]):
-        raise ReviewConflict(f"The review contains conflicting copies of {order_field}.")
+        raise ReviewConflict(f"The review contains conflicting copies of {order_field}.", field=order_field)
+    operations = []
+    if ranked:
+        critiques, original_order, groups = _review_critiques(copies[0], expected, ranked=True)
+        ranking = [critique["label"] for critique in critiques]
+        if groups:
+            operations.append({"operation": "merge_adjacent_critiques", "field": order_field, "groups": groups})
+    else:
+        original_order = copies[0]
+        ranking, repeated = _collapse_adjacent(original_order, expected, "ranking")
+        critiques, _, groups = _review_critiques(fields["critiques"], expected, ranked=False)
+        if repeated:
+            operations.append({"operation": "collapse_adjacent_labels", "field": "ranking", "groups": repeated})
+        if groups:
+            operations.append({"operation": "merge_assessments", "field": "critiques", "groups": groups})
     disagreements = fields["disagreements"]
-    _validate_disagreements(disagreements, expected)
+    try:
+        _validate_disagreements(disagreements, expected)
+    except ValueError:
+        raise ReviewError("disagreements_invalid", "The disagreements have invalid fields, labels, or text.") from None
+    if operations:
+        processing.update(operations=operations, source_order=original_order, effective_order=ranking)
     return ParsedBallot({"critiques": critiques, "ranking": ranking, "disagreements": disagreements},
-                        "ranked_critiques" if ranked else "legacy", order_field, len(copies))
+                        "ranked_critiques" if ranked else "legacy", order_field, len(copies), processing)
 
 
 def parse_review(text: str, labels: Sequence[str]) -> dict[str, Any]:

@@ -79,12 +79,16 @@ def load_config(path: Path) -> dict:
 
 def validate_config(config: dict) -> dict:
     """Validate programmatic input and return a configuration with limits."""
-    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits"}:
+    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair"}:
         raise RouteError("Unknown configuration fields")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise RouteError("schema_version must be 1")
     if config.get("chairman", {"type": "codex-chat"}) != {"type": "codex-chat"}:
         raise RouteError("This minimal runtime supports chairman.type=codex-chat only")
+    repair = config.get("review_repair", {"max_requests": 0})
+    if (not isinstance(repair, dict) or set(repair) != {"max_requests"}
+            or type(repair["max_requests"]) is not int or repair["max_requests"] not in (0, 1)):
+        raise RouteError("review_repair must contain max_requests with the integer 0 or 1")
     participants = config.get("participants")
     if not isinstance(participants, list) or not 2 <= len(participants) <= 12:
         raise RouteError("Configure between 2 and 12 explicit participants")
@@ -153,4 +157,4 @@ def validate_config(config: dict) -> dict:
         value = normalized_limits.setdefault(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 100_000_000:
             raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
-    return dict(config, limits=normalized_limits)
+    return dict(config, limits=normalized_limits, review_repair=dict(repair))

@@ -7,8 +7,8 @@ This source package extends upstream commit
 The original MIT license and attribution are retained; see [NOTICE.md](NOTICE.md).
 
 The Codex path runs explicitly configured OpenCode/Venice, Gemini CLI and
-Antigravity models. It also supports context-only Codex CLI and
-OpenAI-compatible API participants.
+Antigravity models. It also supports Codex CLI and OpenAI-compatible API
+participants. Codex can read selected-file snapshots in both rounds.
 Independent answers run in parallel; fresh anonymous peer reviews produce validated
 rankings; the current Codex chat verifies code findings and writes the synthesis.
 Failures remain visible and are excluded from rankings. There is no simulation,

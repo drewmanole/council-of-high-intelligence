@@ -10,6 +10,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.protocol import (  # noqa: E402
     ReviewConflict,
+    ReviewError,
     aggregate_rankings,
     anonymous_ballot,
     parse_ballot,
@@ -286,12 +287,90 @@ class ReviewValidationTests(unittest.TestCase):
             with self.subTest(ranking=ranking), self.assertRaises(ValueError):
                 parse_review(json.dumps(review), self.labels)
 
-    def test_prose_is_not_interpreted_as_a_vote(self):
-        payload = json.dumps(valid_review())
-        for text in ["FINAL RANKING:\n1. Response B\n2. Response A", "Here is my review:\n" + payload,
-                     payload + "\nAnother thought.", "```json\n" + payload + "\n```\nExtra", "{broken}"]:
-            with self.subTest(text=text), self.assertRaises(ValueError):
+    def test_prose_without_a_complete_ballot_is_not_a_vote(self):
+        for text in ["FINAL RANKING:\n1. Response B\n2. Response A", "{broken}"]:
+            with self.subTest(text=text), self.assertRaises(ReviewError):
                 parse_review(text, self.labels)
+
+    def test_one_ballot_can_be_extracted_from_commentary_or_a_fence(self):
+        review = valid_review()
+        review["critiques"][0]["assessment"] += ' Keep the quoted text "{value}" unchanged.'
+        payload = json.dumps(review)
+        for prefix, suffix in [("Here is my review:\n", ""), ("", "\nAnother thought."),
+                               ("```json\n", "\n```\nExtra"), ("Evidence α.\n", "\nComplete.")]:
+            with self.subTest(prefix=prefix, suffix=suffix):
+                parsed = parse_ballot(prefix + payload + suffix, self.labels)
+                self.assertEqual(parsed.review, review)
+                span = parsed.processing["extraction"]
+                self.assertEqual(span, {"start": len(prefix), "end": len(prefix) + len(payload), "unit": "character"})
+                self.assertEqual((prefix + payload + suffix)[span["start"]:span["end"]], payload)
+
+    def test_extraction_does_not_choose_between_multiple_objects(self):
+        payload = json.dumps(valid_review())
+        for text in [payload + "\n" + payload, '{"ranking": []}\n' + payload,
+                     payload + '\n{"critiques": []}', '{broken}\n' + payload]:
+            with self.subTest(text=text), self.assertRaises(ReviewError) as caught:
+                parse_ballot(text, self.labels)
+            self.assertEqual(caught.exception.code, "ballot_ambiguous")
+
+    def test_extraction_does_not_select_a_nested_ballot(self):
+        payload = json.dumps(valid_review())
+        for text, code in [("[" + payload + "]", "ballot_shape"),
+                           ('{"outer": ' + payload + "}", "ballot_fields"),
+                           ('{"outer": ' + payload, "json_invalid")]:
+            with self.subTest(code=code), self.assertRaises(ReviewError) as caught:
+                parse_ballot(text, self.labels)
+            self.assertEqual(caught.exception.code, code)
+
+    def test_adjacent_ranked_critiques_preserve_all_distinct_assessments(self):
+        labels = ["Response A", "Response B", "Response C"]
+        ranked = {"ranked_critiques": [
+            {"label": label, "assessment": assessment} for label, assessment in [
+                ("Response B", "Evidence for B."), ("Response A", "Evidence for A."),
+                ("Response C", "The source supports C."), ("Response C", "The source contradicts C."),
+                ("Response C", "The source supports C."),
+            ]], "disagreements": []}
+        parsed = parse_ballot(json.dumps(ranked), labels)
+        self.assertEqual(parsed.review["ranking"], ["Response B", "Response A", "Response C"])
+        self.assertEqual(parsed.review["critiques"][-1]["assessment"],
+                         "The source supports C.\n\nThe source contradicts C.")
+        self.assertEqual(parsed.processing["operations"][0]["groups"],
+                         [{"label": "Response C", "positions": [2, 3, 4]}])
+        self.assertEqual(parsed.processing["effective_order"], parsed.review["ranking"])
+
+    def test_legacy_adjacent_ranking_and_unordered_critique_groups_are_separate(self):
+        review = valid_review()
+        review["ranking"] = ["Response B", "Response B", "Response A"]
+        review["critiques"].append({"label": "Response A", "assessment": "An additional distinct concern."})
+        parsed = parse_ballot(json.dumps(review), self.labels)
+        self.assertEqual(parsed.review["ranking"], ["Response B", "Response A"])
+        self.assertEqual(parsed.review["critiques"][0]["assessment"],
+                         review["critiques"][0]["assessment"] + "\n\nAn additional distinct concern.")
+        self.assertEqual([item["operation"] for item in parsed.processing["operations"]],
+                         ["collapse_adjacent_labels", "merge_assessments"])
+
+    def test_nonadjacent_duplicate_ranks_still_require_author_decision(self):
+        for ranked in (True, False):
+            source = ranked_review() if ranked else valid_review()
+            field = "ranked_critiques" if ranked else "ranking"
+            source[field].append(copy.deepcopy(source[field][0]))
+            with self.subTest(ranked=ranked), self.assertRaises(ReviewError) as caught:
+                parse_ballot(json.dumps(source), self.labels)
+            self.assertEqual(caught.exception.code, "ranking_invalid")
+            self.assertEqual(caught.exception.details["duplicate_labels"], ["Response B"])
+
+    def test_different_raw_order_copies_do_not_become_equal_after_normalization(self):
+        for source, field in [(valid_review(), "ranking"), (ranked_review(), "ranked_critiques")]:
+            repeated = [copy.deepcopy(source[field][0]), *source[field]]
+            with self.subTest(field=field), self.assertRaises(ReviewConflict):
+                parse_ballot(repeat_key(source, field, repeated), self.labels)
+
+    def test_typed_diagnostics_do_not_include_untrusted_keys_or_values(self):
+        text = json.dumps({**valid_review(), "private-secret-key": 1})[:-1] + ', "private-secret-key": 2}'
+        with self.assertRaises(ReviewError) as caught:
+            parse_ballot(text, self.labels)
+        self.assertEqual(caught.exception.code, "duplicate_key")
+        self.assertNotIn("private-secret", str(caught.exception) + json.dumps(caught.exception.details))
 
     def test_critique_coverage_and_nonempty_assessment_are_required(self):
         invalid = [[], [{"label": "Response A", "assessment": "Good."}] * 2,

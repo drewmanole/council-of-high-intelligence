@@ -208,3 +208,12 @@ a local HTTP page. In both rounds it confirms that `websearch` and `webfetch`
 are exposed, page fetch succeeds, selected files can be read, and outside file
 reads, write and shell calls fail. Search event parsing has fixture checks.
 The public Exa search endpoint was not called in these checks.
+
+## Final answer selection
+
+The adapter groups visible text by assistant message ID. It uses only the message
+that ends with `step_finish.reason = "stop"` as the final answer. Intermediate
+visible messages remain in `commentary`. Reasoning text is not added to the answer.
+All observed tool events still pass policy checks, including events before the
+final message. Message IDs and session IDs must remain consistent. Identifierless
+local fixtures use step boundaries and cannot mix with identified messages.

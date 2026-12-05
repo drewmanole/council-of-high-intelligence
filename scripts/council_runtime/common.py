@@ -76,6 +76,7 @@ class ParsedResponse:
     observed_models: list[str] = field(default_factory=list)
     tools: list[dict] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    commentary: list[str] = field(default_factory=list)
 
 
 @dataclass

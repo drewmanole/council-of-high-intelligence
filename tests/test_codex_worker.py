@@ -254,22 +254,33 @@ class CodexWorkerTests(unittest.TestCase):
                 records = [json.loads(line) for line in path.read_text().splitlines()]
                 self.assertEqual([record["data"] for record in records],
                                  [{"id": "compact-1", "status": "completed", "method": "turn/completed"}])
-        for item in ({"type": "contextCompaction"}, {**compact, "command": "forbidden"}, {**compact, "id": 3}):
+        for item in ({"type": "contextCompaction"}, {**compact, "id": ""}, {**compact, "id": 3}):
             with self.subTest(item=item), self.assertRaises(worker.WorkerError) as caught:
                 self.exchange(reply(3, {"turn": turn_result("inProgress")}),
                               event("item/completed", turnId=TURN, item=item))
             self.assertEqual(caught.exception.error_code, "protocol_error")
 
-    def test_compaction_rejects_invalid_order_and_missing_completion(self):
-        compact = {"id": "compact-1", "type": "contextCompaction"}
+    def test_passive_compaction_tolerates_extensions_and_repeated_notifications(self):
+        compact = {"id": "compact-1", "type": "contextCompaction", "futureMetadata": {"command": "private"}}
+        self.assertEqual(worker._check_item(compact), {"id": "compact-1", "type": "contextCompaction"})
         start = event("item/started", turnId=TURN, item=compact)
         end = event("item/completed", turnId=TURN, item=compact)
-        for events in ((start, start), (end, end), (end, start),
-                       (start, event("item/completed", turnId=TURN, item=ANSWER),
-                        event("turn/completed", turn=turn_result("completed", [ANSWER])))):
-            with self.subTest(events=events), self.assertRaises(worker.WorkerError) as caught:
-                self.exchange(reply(3, {"turn": turn_result("inProgress")}), *events)
-            self.assertEqual(caught.exception.error_code, "protocol_error")
+        for stage in (1, 2):
+            for observations in ((start, start, end, end), (end, start),
+                                 (start, event("thread/compacted", turnId=TURN)), (start,)):
+                with self.subTest(stage=stage, observations=observations), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory).resolve() / "events.jsonl"
+                    journal = EventJournal(path, 65536, "seat-codex", stage)
+                    result, _ = self.exchange(reply(3, {"turn": turn_result("inProgress")}), *observations,
+                                              event("item/completed", turnId=TURN, item=ANSWER),
+                                              event("turn/completed", turn=turn_result("completed", [ANSWER])),
+                                              stage=stage, journal=journal)
+                    self.assertEqual(result["text"], "Answer.")
+                    records = [json.loads(line)["data"] for line in path.read_text().splitlines()]
+                    self.assertEqual(len(records), len({json.dumps(record, sort_keys=True) for record in records}))
+                    self.assertNotIn("private", path.read_text())
+                    incomplete = [record for record in records if record["status"] == "incomplete"]
+                    self.assertEqual(bool(incomplete), observations == (start,))
 
     def test_selected_sources_are_read_by_id_in_both_rounds(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "cwd", return_value=Path(directory)):

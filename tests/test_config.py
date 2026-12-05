@@ -59,6 +59,19 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["limits"]["max_snapshot_bytes"], 50_000_000)
         self.assertEqual(config["participants"][0]["auth"], {"mode": "env", "env": "ALPHA_KEY"})
 
+    def test_review_repair_is_opt_in_and_accepts_one_request_only(self):
+        self.assertEqual(self.load(valid_config())["review_repair"], {"max_requests": 0})
+        for count in (0, 1):
+            config = valid_config()
+            config["review_repair"] = {"max_requests": count}
+            self.assertEqual(self.load(config)["review_repair"], {"max_requests": count})
+        for value in (None, [], {}, {"max_requests": True}, {"max_requests": 2},
+                      {"max_requests": -1}, {"max_requests": 1, "model": "other"}):
+            config = valid_config()
+            config["review_repair"] = value
+            with self.subTest(value=value), self.assertRaises(RouteError):
+                self.load(config)
+
     def test_valid_cli_config_does_not_require_binary_or_credentials_yet(self):
         config = valid_config()
         config["participants"] = [cli_seat("gemini"), cli_seat("opencode")]

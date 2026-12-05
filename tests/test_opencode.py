@@ -135,6 +135,70 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(result.observed_models, [])
         self.assertTrue(result.warnings)
 
+    def test_final_message_is_separate_from_commentary(self):
+        path = Path(__file__).parent / "fixtures" / "opencode-review-commentary.ndjson"
+        parsed = opencode.parse(path.read_text(), participant()["model"], 2, web_search=True)
+        self.assertEqual(parsed.commentary, ["I will check the source evidence."])
+        self.assertEqual(json.loads(parsed.text)["ranked_critiques"][-1]["label"], "Response C")
+        self.assertEqual(len(parsed.tools), 1)
+        self.assertEqual(parsed.tools[0]["tool"], "websearch")
+
+    def test_unidentified_stream_uses_step_boundaries_for_final_text(self):
+        parsed = opencode.parse(response(
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "I will inspect the source."}},
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "Final "}},
+            {"type": "text", "part": {"text": "answer."}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ), participant()["model"], 1)
+        self.assertEqual(parsed.text, "Final answer.")
+        self.assertEqual(parsed.commentary, ["I will inspect the source."])
+
+    def test_identified_stream_rejects_mixed_sessions_and_message_shapes(self):
+        def event(kind, message="message-1", session="session-1", **part):
+            return {"type": kind, "sessionID": session,
+                    "part": {"sessionID": session, "messageID": message, **part}}
+        valid = [event("step_start"), event("text", text="Final answer."), event("step_finish", reason="stop")]
+        streams = [
+            [valid[0], event("text", session="session-2", text="Wrong session."), valid[2]],
+            [valid[0], event("text", message="message-2", text="Wrong message."), valid[2]],
+            [{"type": "retry", "sessionID": "session-2", "part": {}}, *valid],
+            [valid[0], {"type": "text", "part": {"text": "Missing identity."}}, valid[2]],
+            [{"type": "text", "part": {"text": "Missing identity."}}, *valid],
+            [valid[0], {**event("text", text="Mismatch."), "sessionID": "session-2"}, valid[2]],
+            [*valid, event("text", text="After stop.")],
+            [valid[0], event("step_finish", reason="tool-calls"), event("step_start"),
+             event("text", text="Reused message."), valid[2]],
+        ]
+        for events in streams:
+            with self.subTest(events=events), self.assertRaises(RouteError):
+                opencode.parse(response(*events), participant()["model"], 1)
+
+    def test_intermediate_forbidden_tool_is_not_hidden_by_final_message_selection(self):
+        events = [
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "I will run a command."}},
+            {"type": "tool_use", "part": {"tool": "shell", "state": {"status": "completed"}}},
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "Final answer."}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ]
+        with self.assertRaisesRegex(RouteError, "forbidden tool completed"):
+            opencode.parse(response(*events), participant()["model"], 1)
+
+    def test_empty_final_message_cannot_use_earlier_commentary_as_answer(self):
+        with self.assertRaisesRegex(RouteError, "empty"):
+            opencode.parse(response(
+                {"type": "step_start", "part": {}},
+                {"type": "text", "part": {"text": "An intermediate remark."}},
+                {"type": "step_finish", "part": {"reason": "tool-calls"}},
+                {"type": "step_start", "part": {}},
+                {"type": "step_finish", "part": {"reason": "stop"}},
+            ), participant()["model"], 2)
+
     def test_errors_invalid_json_incomplete_and_forbidden_tool_fail(self):
         valid_tail = response({"type": "text", "part": {"text": "answer"}},
                               {"type": "step_finish", "part": {"reason": "stop"}})

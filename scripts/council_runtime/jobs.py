@@ -381,6 +381,20 @@ def _read_saved_run(output: Path) -> tuple[dict, dict | None, bool | None, str |
                 "Cannot write recovery state. Saved status is shown.")
 
 
+def _participant_progress(row: dict) -> dict:
+    fields = ("participant_id", "stage", "status", "error", "error_code", "error_details",
+              "tool_events", "source_reads", "compaction_events", "journal_issue", "journal_events",
+              "review_error_code", "review_error_details", "review_processing", "effective_review_attempt")
+    progress = {key: row[key] for key in fields if key in row}
+    if "review_attempts" in row:
+        attempt_fields = ("attempt", "kind", "status", "attempts", "reserved_at", "started_at", "finished_at",
+                          "error", "error_code", "review_error_code", "review_error_details", "request_outcome",
+                          "prompt_bytes", "prompt_limit_bytes", "artifact_path")
+        progress["review_attempts"] = [{key: attempt[key] for key in attempt_fields if key in attempt}
+                                       for attempt in row["review_attempts"]]
+    return progress
+
+
 def read_status(output: Path) -> dict:
     """Inspect a saved run and recover abandoned checkpoints without provider calls."""
     output = output.resolve()
@@ -413,9 +427,7 @@ def read_status(output: Path) -> dict:
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
             "input_issues": input_issues,
             "participant_progress": [
-                {key: row[key] for key in ("participant_id", "stage", "status", "error", "error_code",
-                                          "error_details", "tool_events", "source_reads", "compaction_events",
-                                          "journal_issue", "journal_events") if key in row}
+                _participant_progress(row)
                 for stage in ("stage1", "stage2") for row in (result or {}).get(stage, [])
             ],
             "stage2_skip_reason": (result or {}).get("stage2_skip_reason"),

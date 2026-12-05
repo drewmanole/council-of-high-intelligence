@@ -344,9 +344,16 @@ def parse(stdout: str, expected_model: str, stage: int, *, workspace: Path | Non
           source_paths: dict[str, str] | None = None, web_search: bool = False) -> ParsedResponse:
     if source_paths is not None and workspace is None:
         raise RouteError("OpenCode needs the source snapshot to verify reads.")
-    text_parts: list[str] = []
+    messages: dict[str, list[str]] = {}
     tool_events: list[dict] = []
     completed = False
+    final_message: str | None = None
+    identified: bool | None = None
+    session_id: str | None = None
+    active_message: str | None = None
+    closed_messages: set[str] = set()
+    fallback_step = 0
+    fallback_started = False
     known = {"step_start", "step_finish", "text", "reasoning", "tool_use", "retry", "background_wait"}
     for line in stdout.splitlines():
         if not line.strip():
@@ -365,12 +372,53 @@ def parse(stdout: str, expected_model: str, stage: int, *, workspace: Path | Non
         part = event.get("part", {})
         if not isinstance(part, dict):
             raise RouteError("OpenCode event part is malformed")
-        if kind in {"step_start", "tool_use", "retry"}:
+        message_id: str | None = None
+        if kind in {"step_start", "step_finish", "text", "reasoning", "tool_use"}:
+            has_identity = any(key in part for key in ("messageID", "sessionID")) or "sessionID" in event
+            if identified is None:
+                identified = has_identity
+            elif identified != has_identity:
+                raise RouteError("OpenCode mixed identified and unidentified message events")
+            if identified:
+                message_id = part.get("messageID")
+                sessions = [value for value in (event.get("sessionID"), part.get("sessionID")) if value is not None]
+                if (not isinstance(message_id, str) or not message_id
+                        or not sessions or any(not isinstance(value, str) or not value for value in sessions)
+                        or any(value != sessions[0] for value in sessions)):
+                    raise RouteError("OpenCode message or session identity is malformed")
+                if session_id is None:
+                    session_id = sessions[0]
+                elif session_id != sessions[0]:
+                    raise RouteError("OpenCode emitted events from another session")
+            else:
+                if kind == "step_start":
+                    if fallback_started:
+                        fallback_step += 1
+                    fallback_started = True
+                message_id = f"step-{fallback_step}"
+            if completed:
+                raise RouteError("OpenCode emitted message events after its terminal stop")
+            if message_id in closed_messages:
+                raise RouteError("OpenCode emitted events for a finished message")
+            if active_message is not None and active_message != message_id:
+                raise RouteError("OpenCode mixed messages before finishing a step")
+            active_message = message_id
+            messages.setdefault(message_id, [])
+        elif "sessionID" in event:
+            if identified is False:
+                raise RouteError("OpenCode mixed identified and unidentified message events")
+            identified = True
+            if not isinstance(event["sessionID"], str) or not event["sessionID"] or (
+                session_id is not None and event["sessionID"] != session_id
+            ):
+                raise RouteError("OpenCode emitted an event from another session")
+            session_id = event["sessionID"]
+        if kind == "retry":
             completed = False
         if kind == "text":
             if not isinstance(part.get("text"), str):
                 raise RouteError("OpenCode text event is malformed")
-            text_parts.append(part["text"])
+            messages[message_id].append(part["text"])
         elif kind == "tool_use":
             tool = part.get("tool")
             state = part.get("state")
@@ -395,13 +443,24 @@ def parse(stdout: str, expected_model: str, stage: int, *, workspace: Path | Non
                     raise RouteError("OpenCode tool policy violation: a forbidden tool completed")
                 tool_events.append(part)
         elif kind == "step_finish":
-            completed = part.get("reason") == "stop"
+            reason = part.get("reason")
+            if not isinstance(reason, str) or not reason:
+                raise RouteError("OpenCode step completion reason is malformed")
+            completed = reason == "stop"
+            closed_messages.add(message_id)
+            active_message = None
+            if completed:
+                final_message = message_id
+            if not identified:
+                fallback_started = True
         elif kind == "background_wait":
             raise RouteError("OpenCode unexpectedly started background work")
-    text = "".join(text_parts).strip()
+    text = "".join(messages.get(final_message, [])).strip()
     if not text or not completed:
         raise RouteError("OpenCode response is empty or lacks a successful terminal stop")
     return ParsedResponse(
         text=text, tools=tool_events,
+        commentary=["".join(parts).strip() for message, parts in messages.items()
+                    if message != final_message and "".join(parts).strip()],
         warnings=["OpenCode 2.4.4 NDJSON does not attest the provider-served model; route is fixed by explicit selection and isolated configuration."],
     )

@@ -338,10 +338,12 @@ def _check_item(value, file_mode: bool = False, web_search: bool = False) -> dic
     item = _object(value)
     kind = item.get("type")
     if kind == "contextCompaction":
-        _identifier(item.get("id"))
-        if set(item) != {"id", "type"}:
-            raise WorkerError("protocol", item_type=kind, check="compaction_shape")
-        return item
+        try:
+            item_id = _identifier(item.get("id"))
+        except WorkerError:
+            raise WorkerError("protocol", item_type=kind, check="compaction_id") from None
+        # This passive item can have new metadata. It grants no tool access.
+        return {"id": item_id, "type": kind}
     if web_search and kind == "webSearch":
         try:
             _web_event(item)
@@ -393,7 +395,10 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
     requests: set[int | str] = set()
     reads: list[dict] = []
     web_events: dict[str, dict] = {}
-    compactions: dict[str, str] = {}
+    compactions: set[tuple[str, str, str]] = set()
+    pending_compactions: set[str] = set()
+    completed_compactions: set[str] = set()
+    legacy_compaction = False
     rpc.phase = "collect"
     while True:
         message = rpc.turn_events.popleft() if rpc.turn_events else rpc.receive()
@@ -425,7 +430,10 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
         if method == "thread/compacted":
             if params.get("turnId") != turn_id:
                 raise WorkerError("protocol", phase="collect", method=method, check="turn_id")
-            rpc.record("compaction", {"status": "completed", "method": method})
+            if not legacy_compaction:
+                rpc.record("compaction", {"status": "completed", "method": method})
+                legacy_compaction = True
+            pending_compactions.clear()
             continue
         if method == "serverRequest/resolved":
             request_id = params.get("requestId")
@@ -445,9 +453,11 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 raise WorkerError("protocol")
             final_id, text = final
             for item in items:
-                if item["type"] == "contextCompaction" and compactions.get(item["id"]) != "completed":
-                    rpc.record("compaction", {"id": item["id"], "status": "completed", "method": method})
-                    compactions[item["id"]] = "completed"
+                if item["type"] == "contextCompaction":
+                    if item["id"] not in completed_compactions:
+                        rpc.record("compaction", {"id": item["id"], "status": "completed", "method": method})
+                        completed_compactions.add(item["id"])
+                    pending_compactions.discard(item["id"])
                 if item["type"] == "webSearch":
                     observed = _web_event(item)
                     if web_events.get(observed["id"]) != observed:
@@ -457,8 +467,8 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 if (item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer")
                         and (item.get("id"), item.get("text")) != (final_id, text)):
                     raise WorkerError("protocol")
-            if "started" in compactions.values():
-                raise WorkerError("protocol", phase="collect", method=method, check="compaction_completion")
+            for item_id in sorted(pending_compactions):
+                rpc.record("compaction", {"id": item_id, "status": "incomplete", "method": method})
             return text.strip(), reads, list(web_events.values())
         if params.get("turnId") != turn_id:
             raise WorkerError("protocol", phase="collect", method=method, check="turn_id")
@@ -466,12 +476,15 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
             item = _check_item(params["item"], file_mode, web_search)
             if item["type"] == "contextCompaction":
                 status = "started" if method == "item/started" else "completed"
-                if item["id"] in compactions and (status == "started" or compactions[item["id"]] == "completed"):
-                    raise WorkerError("protocol", phase="collect", method=method, item_type="contextCompaction",
-                                      check="compaction_order")
-                rpc.record("compaction", {"id": item["id"], "method": method,
-                                         "status": status})
-                compactions[item["id"]] = status
+                observation = (item["id"], status, method)
+                if observation not in compactions:
+                    rpc.record("compaction", {"id": item["id"], "method": method, "status": status})
+                    compactions.add(observation)
+                if status == "completed":
+                    completed_compactions.add(item["id"])
+                    pending_compactions.discard(item["id"])
+                elif item["id"] not in completed_compactions:
+                    pending_compactions.add(item["id"])
                 continue
             if item["type"] == "dynamicToolCall":
                 call_id = _identifier(item.get("id"))

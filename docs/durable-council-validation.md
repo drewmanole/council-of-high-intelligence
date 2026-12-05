@@ -4,7 +4,35 @@ This document records validation for PR 2. The base is
 `dd34b33587e538d00c9519316b6456bdedde1442` in
 `drewmanole/council-of-high-intelligence`.
 
-## Current macOS arm64 validation for `2026.12.4-beta`
+## Current macOS arm64 validation for `2026.12.15-beta`
+
+On 2026-12-05, targeted checks covered the Codex collector, private event
+journals, OpenCode message selection, ballot normalization, optional author
+repair, configuration, saved jobs, and release packaging. Local process tests
+covered cancellation and worker loss. Release fixtures covered immutable
+reruns and interrupted uploads. Skill metadata and instruction validation used
+an isolated Python environment. Markdown checks ran separately.
+
+Two live Codex requests used the verified 0.173.0 executable and the configured
+model and login. Each request completed three real compactions, two selected
+source reads, and one public web operation. The second request returned a valid
+ballot. A private acceptance process used a lower compaction threshold; it did
+not change installed settings. The candidate answers and source files were
+synthetic fixtures.
+
+One live OpenCode 2.4.4 review used the configured Venice model. It returned a
+valid ballot on its first request. No live author repair was required. Local
+process and adapter fixtures cover repair success, failure, account changes,
+input limits, cancellation, and dispatch errors. A replay of the saved DeepSeek
+stream selected its final message and accepted its adjacent repeated label,
+while retaining both assessments. The replay did not change the saved run.
+
+These checks did not establish a new three-participant Council quorum. The
+Google route and managed profile were not changed. Antigravity author repair
+is skipped because the adapter cannot confirm its selected Keychain identity.
+The exact event payload from the original compaction failure remains unavailable.
+
+## Historical macOS arm64 validation for `2026.12.4-beta`
 
 On 2026-12-04, 138 selected tests passed. The tests used the verified
 `agy 1.5.23` and OpenCode `2.4.4` executables with local test servers. The

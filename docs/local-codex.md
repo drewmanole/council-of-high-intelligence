@@ -481,6 +481,53 @@ transcript retains the original response and records the format and any
 identical copies. Conflicting copies and other duplicate keys fail validation.
 Council ignores extra top-level fields. It calculates aggregate ranks when it
 has at least two valid ballots.
+
+OpenCode keeps the final assistant message separate from intermediate commentary.
+The parser can extract one complete JSON object from surrounding text. It rejects
+multiple JSON containers, an incomplete object, and a ballot nested in an array.
+The original text remains in the transcript. `review_processing` records the
+extracted character range and each normalization operation.
+
+Adjacent repeated labels can have one unambiguous order. For example,
+`B, A, C, C` becomes `B, A, C` if these are all supplied labels. Council keeps
+all distinct assessment text for C in its original order. It does not rewrite
+or reconcile conflicting remarks. A nonadjacent repeat such as `B, A, B, C`
+still fails validation. A legacy ballot can merge assessments for the same label
+because its separate `ranking` field defines the order. Missing or unknown labels
+still fail. Identical repeated JSON fields must match before normalization.
+
+### One optional author repair
+
+The root configuration can contain:
+
+```json
+"review_repair": {"max_requests": 1}
+```
+
+The default is `0`. Set `1` to permit one extra format request for each reviewer
+whose successful response remains invalid after local parsing. This request uses
+the same configured model, route, and selected credential in a fresh session.
+It receives only the expected labels, its own review, and the validation issues.
+File reads, web search, and all other tools are disabled. It can correct its own
+order but must not invent a preference that its review does not establish.
+
+The coordinator saves the invalid review and repair reservation before dispatch.
+`review_attempts` retains both records. `effective_review_attempt` identifies the
+accepted record. A participant still supplies at most one vote. A failed repair
+leaves the original invalid review available. Protocol errors, tool violations,
+provider failures, timeouts, and output limits do not trigger repair. If the full
+repair prompt exceeds an input limit, Council skips it without truncation.
+
+A repair has the same timeout as the original request. It can add one full timeout
+to collection. It can also use more provider quota. Council must confirm the same
+selected credential before dispatch. If it cannot, it skips repair with an explicit
+reason. The current Antigravity Keychain route does not expose this identity and
+therefore skips author repair. This does not affect its normal two-round calls.
+
+Repair artifacts are under `review-repairs/PARTICIPANT/attempt-1/`. A worker loss
+after reservation leaves the request outcome unknown. Reading or recovering that
+run never dispatches another repair. Old saved runs retain their original counts
+and results; reading them does not apply the new ballot parser.
 It keeps individual results when a limit or failure prevents aggregate ranking.
 The runner removes explicit self-identification and assigns shuffled labels.
 It keeps technology names that form part of an argument. Models can still use
@@ -491,7 +538,8 @@ The runner reports separately if the operating system prevents it from
 confirming cleanup.
 No failed request is replaced by a simulation, another model or a paid API.
 CLIs may retry the same model internally according to their pinned implementation;
-the runner adds no retry. Google overage billing is disabled explicitly.
+the runner adds no transport retry. An enabled author repair is a separate, recorded request.
+Google overage billing is disabled explicitly.
 
 Run transcripts contain the submitted question, code and provider output. Store
 them outside public repositories. The source ZIP contains no actual run transcript,
@@ -543,13 +591,24 @@ lack these optional fields and journals.
 
 Context compaction can occur during a long turn. Council accepts the current
 compaction item and the older compaction notification from the pinned CLI.
-It keeps the same turn and the evidence collected before compaction. It does
-not count compaction or partial progress as a completed answer or ballot.
+It checks the required compaction ID and type and ignores additional metadata.
+Repeated and mixed legacy notifications are passive observations. A missing end
+notification is recorded as `incomplete`; it does not reject a valid final answer.
+Session checks and tool checks remain strict. Council keeps the same turn and the
+evidence collected before compaction. It does not count compaction or partial
+progress as a completed answer or ballot.
 
-The 2026-12-05 native adapter check used two fresh Astra High requests through
-Codex CLI 0.173.0. Both requests read two synthetic Markdown sources and
-completed one public web operation. The second request returned a valid ballot
-for two synthetic answer fixtures. This check did not call other participants
-or establish a Council quorum. Compaction and forced termination were tested
-with local event and process fixtures, not forced in a paid request. The exact
-event that caused the earlier saved failure remains unconfirmed.
+Journal readers resolve the trusted run root before they open the protected
+`events` directory. This supports macOS `/var` and `/tmp` aliases. Symbolic links
+below the run root remain blocked. New runs list only Codex routes in
+`event_journal_participants`; other routes do not receive Codex evidence rows.
+
+The 2026-12-05 native acceptance used two fresh configured Codex requests through
+Codex CLI 0.173.0. A private test process used a 16,384-token compaction threshold
+and synthetic input; the installed configuration was not changed. Each round
+completed three real compactions, two selected-file reads, and one public web
+operation. The second round returned a valid ballot for two synthetic answer
+fixtures. Both rounds retained their evidence and final answers. This check did
+not call the Google route or establish a Council quorum. The exact payload from
+the earlier reported failure remains unavailable. Local fixtures also cover
+extra compaction fields, repeated notifications, and process termination.

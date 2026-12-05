@@ -119,10 +119,11 @@ Create a private run directory outside the reviewed repository. Use a new
 subdirectory under `~/.local/share/council/runs/` or another private path
 that Codex can write to. Write the question
 to `question.txt` and any compact requirements or supplied patch to UTF-8 material
-files. Use the same prepared context for every participant. Include source excerpts
-needed by context-only seats, including direct API and Codex CLI. These seats
-receive the supplied text and cannot explore the repository. CLI seats with
-snapshot access may read and search the frozen tracked files.
+files. Use the same prepared context for every participant. In Git review mode,
+include source excerpts for context-only routes, including direct API and Codex
+CLI. These routes receive the supplied text and cannot explore the Git snapshot.
+Selected-file mode below gives Codex CLI read access to the selected sources.
+Other CLI seats with snapshot access can read and search the frozen tracked files.
 
 For a task about explicitly selected local text files outside Git, use
 `--mode architecture` and one `--source-file` per file. Supply the original
@@ -213,7 +214,12 @@ The runner performs these stages:
    out of peer prompts. For `ranked_critiques`, the order of the critiques
    gives the ranking. A legacy ballot has a separate `ranking` field.
    Use the ranking saved by the runner. Accept only complete, valid rankings
-   and full critiques.
+   and full critiques. The runner can separate commentary from the final ballot
+   and merge adjacent repeated labels when the order is unambiguous. It retains
+   all distinct assessments. If configured, it can ask the same author once to
+   repair an invalid ballot. This request has no tools or new research. Wait
+   for this request to finish before synthesis. Never count two votes from one
+   participant. Explain any recorded normalization or author repair.
    If the peer prompt exceeds the context limit, retain the independent answers
    and report the reason. Publish aggregate ranks only with two or more valid
    ballots.

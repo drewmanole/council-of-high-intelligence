@@ -79,7 +79,7 @@ def _data(kind, data):
             raise ValueError("Invalid read journal range.")
         return result
     if kind == "compaction":
-        if set(data) - {"id", "status", "method"} or data.get("status") not in {"started", "completed"}:
+        if set(data) - {"id", "status", "method"} or data.get("status") not in {"started", "completed", "incomplete"}:
             raise ValueError("Invalid compaction journal event.")
         if data.get("method") not in {"item/started", "item/completed", "thread/compacted", "turn/completed"}:
             raise ValueError("Invalid compaction journal method.")
@@ -247,10 +247,22 @@ def merge_event_journals(output: Path, result: dict, *, active: bool | None = No
     if type(limit) is not int or not 1 <= limit <= 100_000_000:
         merged["journal_error"] = "Invalid event journal size limit."
         return merged
+    # Resolve the trusted run root, including macOS /var and /tmp aliases.
+    # Keep no-follow checks on every component below this root.
+    output = Path(output).resolve()
+    participants = merged.get("event_journal_participants", merged.get("configured_participants", []))
+    if not isinstance(participants, list):
+        merged["journal_error"] = "Invalid event journal participants."
+        return merged
+    known_other_routes = {row.get("participant_id") for stage in (1, 2)
+                          for row in merged.get(f"stage{stage}", [])
+                          if row.get("route", {}).get("type") not in (None, "codex_exec")}
     for stage in (1, 2):
         records = merged.setdefault(f"stage{stage}", [])
         by_id = {row["participant_id"]: row for row in records}
-        for pid in merged.get("configured_participants", []):
+        for pid in participants:
+            if pid in known_other_routes:
+                continue
             try:
                 _scope(pid, stage)
             except ValueError:

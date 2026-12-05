@@ -1,0 +1,7 @@
+{"type": "step_start", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "commentary-1"}}
+{"type": "text", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "commentary-1", "text": "I will check the source evidence."}}
+{"type": "tool_use", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "commentary-1", "tool": "websearch", "state": {"status": "completed", "input": {"query": "public example evidence"}, "output": "Example source."}}}
+{"type": "step_finish", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "commentary-1", "reason": "tool-calls"}}
+{"type": "step_start", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "final-2"}}
+{"type": "text", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "final-2", "text": "{\"ranked_critiques\": [{\"label\": \"Response B\", \"assessment\": \"The source supports B.\"}, {\"label\": \"Response A\", \"assessment\": \"A needs a failure example.\"}, {\"label\": \"Response C\", \"assessment\": \"The first C remark.\"}, {\"label\": \"Response C\", \"assessment\": \"The second C remark.\"}], \"disagreements\": []}"}}
+{"type": "step_finish", "sessionID": "fixture-session", "part": {"sessionID": "fixture-session", "messageID": "final-2", "reason": "stop"}}
