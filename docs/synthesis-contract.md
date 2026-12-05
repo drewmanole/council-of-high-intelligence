@@ -137,7 +137,9 @@ Do not use an empty inventory to avoid reporting useful results.
 
 ## Independent fidelity review
 
-Give the separate reviewer the question, materials, source export, saved run,
+Start the separate reviewer with a fresh context. Use `fork_turns="none"` when
+the host supports it. Do not copy the chairman discussion into that context.
+Give the reviewer the question, materials, source export, saved run,
 and three candidate files. Ask it to derive material results from the raw
 sources before it reads the candidate report or coverage. Do not supply an
 expected answer or a list of findings that should pass.

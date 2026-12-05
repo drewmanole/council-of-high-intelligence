@@ -19,8 +19,8 @@ native Codex subagent. Use that subagent to launch a new collection or inspect
 an existing run. The runner calls the configured external models. The subagent
 is not a participant or chairman. Do not create one subagent per model.
 
-Before any new finalization, use one separate native Codex subagent to check
-the fidelity of the complete synthesis. This reviewer is not the runner
+Before any new finalization, use one separate native Codex subagent with a fresh
+context to check the fidelity of the complete synthesis. This reviewer is not the runner
 subagent, a Council participant, or a paid chairman. It does not call provider
 models. Keep the current chat as chairman. Reuse the reviewer for corrections.
 See [the synthesis contract](docs/synthesis-contract.md) for its inputs and files.
@@ -343,13 +343,14 @@ with their limits. The array can be empty only if no important findings exist.
 Use exact source references and report quotes in coverage. Follow the schemas
 in the synthesis contract; do not invent new fields.
 
+Use `fork_turns="none"` when available. Do not copy the chairman discussion.
 Give the separate fidelity reviewer the question, materials, exported sources,
 saved run, and the three candidate files. Ask it to read the raw sources and
 identify material results before it evaluates the candidate report. Do not give
 it an expected answer or tell it which findings should pass. It must check
 omissions, lost conditions, unsupported certainty, unequal criteria, and
 recommendations without evidence. The reviewer writes `fidelity.json` with its
-own chat ID, exact input hashes, reviewed source IDs, and issues. It can pass only
+native agent identifier, exact input hashes, reviewed source IDs, and issues. It can pass only
 when no material issue remains unresolved.
 
 Correct material issues and ask the same reviewer to check the exact changed

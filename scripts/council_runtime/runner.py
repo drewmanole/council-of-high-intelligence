@@ -599,7 +599,9 @@ Read docs/synthesis-contract.md before you prepare the finalization files.
 5. In a new private directory outside the saved run, export synthesis sources
    with council.py synthesis-sources. Prepare synthesis.md, verification.json
    and coverage.json as specified in docs/synthesis-contract.md.
-6. Delegate a read-only fidelity check to a separate native Codex subagent. It
+6. Delegate a read-only fidelity check to a separate native Codex subagent with
+   a fresh context (fork_turns="none" when available). Do not copy the chairman
+   discussion. It
    must read the original task, materials and all sources, then inspect the
    proposed report and coverage. It writes fidelity.json bound to exact input
    hashes. It is not a Council participant and makes no provider calls. Fix
