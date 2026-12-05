@@ -64,6 +64,23 @@ class ConfigTests(unittest.TestCase):
                 patch("council_runtime.opencode.prepare", side_effect=AssertionError("no invocation")):
             self.assertEqual(len(self.load(config)["participants"]), 2)
 
+    def test_web_search_requires_a_boolean_and_a_supported_route(self):
+        for value in ("true", 1, None, []):
+            config = valid_config()
+            config["participants"][0]["web_search"] = value
+            with self.assertRaises(RouteError):
+                self.load(config)
+        config = valid_config()
+        config["participants"][0]["web_search"] = True
+        with self.assertRaises(RouteError):
+            self.load(config)
+        config["participants"] = [cli_seat("opencode"), cli_seat("gemini")]
+        config["participants"][0]["web_search"] = True
+        self.assertTrue(self.load(config)["participants"][0]["web_search"])
+        config["participants"][1]["web_search"] = True
+        with self.assertRaises(RouteError):
+            self.load(config)
+
     def test_missing_or_unknown_top_level_fields_and_wrong_schema_types(self):
         for value in [True, 1.0, "1", None, 2]:
             config = valid_config()

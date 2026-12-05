@@ -6,6 +6,16 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2026.12.11-beta] - 2026-12-05
+
+### Added
+- Enable public web search in both rounds through OpenCode, Antigravity,
+  and Codex CLI with the participant option `web_search`.
+- Record web tool events and direct research tasks to independent source checks.
+
+### Changed
+- Refresh managed Antigravity files for scoped web access while retaining sign-in.
+
 ### Changed
 - Use the order of the peer critiques to rank each answer.
 - Wait for the Council synthesis in the current Codex turn by default.

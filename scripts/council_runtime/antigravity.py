@@ -11,7 +11,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from .antigravity_hook import source_fingerprint
+from .antigravity_hook import WEB_TOOLS, source_fingerprint
 from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile, profile_run_guard
 from .common import (
     CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled,
@@ -138,12 +138,14 @@ def _profile_path(policy: dict, source_env: dict) -> Path:
     return Path(path)
 
 
-def _settings(stage: int, *, source_mode: bool = False) -> dict:
+def _settings(stage: int, *, source_mode: bool = False, web_search: bool = False) -> dict:
     denied = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]
+    if not web_search:
+        denied += ["search_web(*)"]
     can_read = stage == 1 or source_mode
     if not can_read:
         denied.append("read_file(*)")
-    return {"agentMode": "", "toolPermission": "request-review" if can_read else "strict",
+    return {"agentMode": "", "toolPermission": "request-review" if can_read or web_search else "strict",
             "allowNonWorkspaceAccess": False, "useG1Credits": False,
             "permissions": {"allow": [], "ask": [], "deny": denied}}
 
@@ -159,6 +161,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     if any((parent / ".git").exists() for parent in [workspace, *workspace.parents]):
         raise RouteError("Antigravity needs a private snapshot outside any Git worktree.")
     source_mode = source_files is not None
+    web_search = participant.get("web_search", False)
     if stage == 2 and not source_mode and any(workspace.iterdir()):
         raise RouteError("Antigravity peer review needs an empty workspace.")
     if source_files is not None:
@@ -183,28 +186,30 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         raise
     check_cancelled(cancel_event)
     env, read_receipt = prepare_profile(profile, base_env, stage=stage, workspace=workspace, state=state,
-                                        source_files=source_files)
+                                        source_files=source_files, web_search=web_search)
     managed_home = Path(env["HOME"])
 
     def parse_managed(stdout: str, model: str, phase: int) -> ParsedResponse:
         return parse(stdout, model, phase, expected_conversation=read_receipt(), expected_workspace=workspace,
-                     source_files=source_files)
+                     source_files=source_files, web_search=web_search)
 
     tool_policy = "snapshot reads only" if stage == 1 else "deny all tool execution"
     if source_mode:
         tool_policy = "selected source reads only"
+    if web_search:
+        tool_policy += "; web search enabled"
     return PreparedCommand(
         argv=[str(binary), "--input-format", "stream-json", "--output-format", "stream-json",
               "--disable-slash-commands", "--agent", AGENT_BY_STAGE[1 if source_mode else stage],
               "--model", participant["model"],
-              "--settings", json.dumps(_settings(stage, source_mode=source_mode), separators=(",", ":"))],
+              "--settings", json.dumps(_settings(stage, source_mode=source_mode, web_search=web_search), separators=(",", ":"))],
         env=env, cwd=workspace,
         metadata={"adapter": "antigravity", "version": VERSION, "binary_sha256": digest,
                   "model": participant["model"], "model_evidence": "CLI init model",
                   "auth_mode": "google_subscription", "useG1Credits": False,
-                  "tool_policy": tool_policy},
+                  "tool_policy": tool_policy, "web_search": web_search},
         stdin_format="antigravity_ndjson", keep_raw_output=False,
-        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home, require_file_mode=source_mode),
+        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home, require_file_mode=source_mode or web_search),
     )
 
 
@@ -261,7 +266,7 @@ def _tool_path(info: dict, workspace: Path) -> Path | None:
 
 
 def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
-               sources_by_path: dict[Path, str] | None) -> dict | None:
+               sources_by_path: dict[Path, str] | None, web_search: bool = False) -> dict | None:
     name, index, state = step.get("tool_name"), step.get("step_index"), step.get("state")
     info = step.get("tool_info")
     if (not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.:-]{0,127}", name)
@@ -285,6 +290,10 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
     if state == "ERROR" and isinstance(error, dict) and error.get("type") == "TOOL_ERROR" and \
             error.get("message") == DENIED_TOOL_MESSAGE and "output" not in info:
         return {**record, "status": "denied"}
+    if web_search and name in WEB_TOOLS:
+        if state == "DONE" and error:
+            raise RouteError("Antigravity reported conflicting tool results.")
+        return {**record, "status": "completed" if state == "DONE" else "failed"}
     permitted = source_id is not None if sources_by_path is not None else stage == 1
     if not permitted or name not in READ_TOOLS or path is None or not path.is_relative_to(workspace):
         raise RouteError("Antigravity reported a tool outside the allowed snapshot reads.")
@@ -294,7 +303,8 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
 
 
 def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation: str,
-          expected_workspace: Path | None = None, source_files: dict[str, str] | None = None) -> ParsedResponse:
+          expected_workspace: Path | None = None, source_files: dict[str, str] | None = None,
+          web_search: bool = False) -> ParsedResponse:
     if stage not in AGENT_BY_STAGE:
         raise RouteError("Antigravity supports the first opinion and peer review stages.")
     if not isinstance(expected_conversation, str) or not expected_conversation.strip():
@@ -338,7 +348,7 @@ def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation
             if data.get("subagent_info"):
                 raise RouteError("Antigravity reported subagent activity outside the Council policy.")
             if data.get("step_type") == "tool":
-                record = _tool_step(data, workspace, stage, pending, completed, sources_by_path)
+                record = _tool_step(data, workspace, stage, pending, completed, sources_by_path, web_search)
                 if record is not None:
                     tools.append(record)
             elif data.get("tool_name") or data.get("tool_info"):

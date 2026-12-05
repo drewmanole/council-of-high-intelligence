@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
 from .context import exclusion_reason
+from .codex_worker import _web_event
 
 
 VERSION = "0.173.0"
@@ -213,14 +214,16 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
 
     argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")),
             str(executable), MODEL, EFFORT, str(stage)]
-    parse_response = None
+    web_search = participant.get("web_search", False)
+    if web_search:
+        argv.append("--web-search")
     if source_files is not None:
         manifest = state / "codex-source-files.json"
         write_private(manifest, json.dumps(source_files))
         argv.append(str(manifest))
 
-        def parse_response(stdout: str, expected_model: str, response_stage: int) -> ParsedResponse:
-            return parse(stdout, expected_model, response_stage, source_files=source_files)
+    def parse_response(stdout: str, expected_model: str, response_stage: int) -> ParsedResponse:
+        return parse(stdout, expected_model, response_stage, source_files=source_files, web_search=web_search)
 
     return PreparedCommand(
         argv,
@@ -228,18 +231,20 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                          "model": MODEL, "model_evidence": "app-server thread configuration",
                          "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
                          "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",
-                         "environment_access": "disabled"},
+                         "environment_access": "disabled", "web_search": "live" if web_search else "disabled"},
         secrets, keep_raw_output=False, execution_guard=use_login, parse_response=parse_response,
     )
 
 
 def parse(stdout: str, expected_model: str, stage: int, *,
-          source_files: dict[str, str] | None = None) -> ParsedResponse:
+          source_files: dict[str, str] | None = None, web_search: bool = False) -> ParsedResponse:
     try:
         result = json.loads(stdout)
         fields = {"model", "reasoning_effort", "text"}
         if source_files is not None:
             fields.add("source_reads")
+        if web_search:
+            fields.add("web_events")
         if (stage not in (1, 2) or set(result) != fields
                 or result["model"] != expected_model or result["reasoning_effort"] != EFFORT
                 or not isinstance(result["text"], str) or not result["text"].strip()):
@@ -258,9 +263,18 @@ def parse(stdout: str, expected_model: str, stage: int, *,
                     or type(event["start_line"]) is not int or type(event["end_line"]) is not int
                     or not 1 <= event["start_line"] <= event["end_line"]):
                 raise ValueError
+        events = result.get("web_events", [])
+        if not isinstance(events, list):
+            raise ValueError
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError
+            if _web_event({"type": "webSearch", "id": event.get("id"),
+                           "query": event.get("query"), "action": event.get("action")}) != event:
+                raise ValueError
     except (ValueError, TypeError, KeyError):
         raise RouteError("Codex returned an invalid response or different model settings.") from None
-    return ParsedResponse(result["text"].strip(), observed_models=[expected_model], tools=reads,
+    return ParsedResponse(result["text"].strip(), observed_models=[expected_model], tools=reads + events,
                           warnings=["The app server confirms the selected model and effort. The output does not attest the served model."])
 
 

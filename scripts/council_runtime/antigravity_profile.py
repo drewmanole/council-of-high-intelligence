@@ -15,13 +15,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 
-from .antigravity_hook import NONCE_ENV, POLICY_ENV, SOURCE_FINGERPRINT_ENV, TOOL_DENIED_REASON, source_fingerprint
+from .antigravity_hook import NONCE_ENV, POLICY_ENV, SOURCE_FINGERPRINT_ENV, WEB_SEARCH_ENV, TOOL_DENIED_REASON, source_fingerprint
 from .antigravity_keychain import configure_keychain
 from .common import RouteError, fcntl, resolve_command, run_process, write_private
 
 
 AGENT_BY_STAGE = {1: "council-read", 2: "council-text"}
-PROFILE_VERSION = 3
+PROFILE_VERSION = 4
 _MARKER = Path(".council-agy-profile.json")
 _JOURNAL = Path(".council-agy-refresh.json")
 _REFRESH_STAGING = Path(".council-agy-refresh.tmp")
@@ -116,8 +116,10 @@ def _read_json(text: str):
     return json.loads(text, object_pairs_hook=unique_keys, parse_constant=reject_constant)
 
 
-def _agent(name: str, stage: int) -> str:
+def _agent(name: str, stage: int, *, web_capable: bool = True) -> str:
     tools = ["view_file"] if stage == 1 else []
+    if web_capable:
+        tools += ["search_web"]
     return (
         f"---\nname: {name}\ndescription: Council participant for stage {stage}.\n"
         "mainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n"
@@ -215,9 +217,16 @@ def _recognize_snapshot(home: Path, files: dict[Path, str]) -> tuple[int, str]:
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             raise _changed_file(_HOOKS) from None
         return 1, python
-    if type(version) is int and version in (2, PROFILE_VERSION) and set(marker) == {"version", "python", "managed"}:
+    if type(version) is int and version in (2, 3, PROFILE_VERSION) and set(marker) == {"version", "python", "managed"}:
         python = _stored_python(marker)
         expected = _read_json(_managed_files(home, python)[_MARKER])
+        if version in (2, 3):
+            expected["version"] = version
+            for stage, name in AGENT_BY_STAGE.items():
+                path = _CUSTOM / "agents" / f"{name}.md"
+                expected["managed"][str(path)] = _fingerprint(path, _agent(name, stage, web_capable=False))
+            if version == 3:
+                expected["managed"][str(_HOOK)] = "f57e626cc2f441b04cfdc418f72d5f324ea68ca543ac5e3cc5d4b0ccd3e8050a"
         if version == 2:
             # Version 2 used the same hook bytes as version 1.
             expected["version"] = version
@@ -280,7 +289,7 @@ def _check_profile(home: Path, *, require_file_mode: bool = False) -> None:
         if version == 1:
             raise RouteError(f"This Antigravity profile uses version 1. {_REFRESH}")
         if require_file_mode and version != PROFILE_VERSION:
-            raise RouteError(f"This Antigravity profile does not support selected file reads. {_REFRESH}")
+            raise RouteError(f"This Antigravity profile does not support the requested tool policy. {_REFRESH}")
         if not Path(python).is_file() or not os.access(python, os.X_OK):
             raise RouteError(f"The recorded Antigravity hook interpreter is unavailable. {_REFRESH}")
         _check_unmanaged_files(home)
@@ -369,7 +378,7 @@ def _recover_refresh(home: Path) -> None:
     previous = _journal_files(journal["previous"])
     target = _journal_files(journal["target"])
     _recognize_snapshot(home, previous)
-    if _recognize_snapshot(home, target)[0] not in (2, PROFILE_VERSION):
+    if _recognize_snapshot(home, target)[0] not in (2, 3, PROFILE_VERSION):
         raise RouteError("Cannot verify the Antigravity refresh target.")
     for path in _MANAGED_PATHS:
         if not (_matches(home, path, previous[path]) or _matches(home, path, target[path])):
@@ -432,14 +441,14 @@ def _profile_environment(home: Path, base_env: dict) -> dict:
 
 
 def prepare_profile(profile_home: Path, base_env: dict, *, stage: int,
-                    workspace: Path, state: Path, source_files: dict[str, str] | None = None
-                    ) -> tuple[dict, Callable[[], str]]:
+                    workspace: Path, state: Path, source_files: dict[str, str] | None = None,
+                    web_search: bool = False) -> tuple[dict, Callable[[], str]]:
     """Validate a profile and issue one policy for one call."""
     if stage not in AGENT_BY_STAGE:
         raise RouteError("Unknown Antigravity Council stage.")
     home = _profile_path(profile_home)
     try:
-        with profile_run_guard(home, require_file_mode=source_files is not None):
+        with profile_run_guard(home, require_file_mode=source_files is not None or web_search):
             workspace = workspace.resolve(strict=True)
             policy_dir = Path(tempfile.mkdtemp(prefix="agy-policy-", dir=state)).resolve()
             policy = policy_dir / "policy.json"
@@ -449,11 +458,16 @@ def prepare_profile(profile_home: Path, base_env: dict, *, stage: int,
             if source_files is not None:
                 call_policy.update(version=2, source_files=source_files)
                 receipt["source_files_sha256"] = source_fingerprint(source_files)
+            if web_search:
+                call_policy.update(version=3, web_search=True)
+                receipt["web_search"] = True
             write_private(policy, _document(call_policy))
     except (OSError, ValueError, RuntimeError) as error:
         raise RouteError("Cannot validate the private Antigravity profile and prepare its policy.") from error
     env = _profile_environment(home, base_env)
     env.update({POLICY_ENV: str(policy), NONCE_ENV: nonce})
+    if web_search:
+        env[WEB_SEARCH_ENV] = "true"
     if source_files is not None:
         env[SOURCE_FINGERPRINT_ENV] = receipt["source_files_sha256"]
 

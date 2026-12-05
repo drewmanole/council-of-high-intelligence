@@ -93,6 +93,38 @@ class CodexExecTests(unittest.TestCase):
                 self.assertFalse(selected["supports_search_tool"])
         self.assertEqual(self.auth.read_text(), original)
 
+    def test_live_search_keeps_shell_and_tool_lookup_disabled_and_passes_audit_contract(self):
+        write_private(self.auth, json.dumps(self.login()))
+        self.participant["web_search"] = True
+        model = {"slug": codex_exec.MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
+                 "tool_mode": "code_mode_only", "shell_type": "unified_exec", "supports_search_tool": False}
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        state = self.root / "state"
+        state.mkdir()
+        with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
+              patch.object(codex_exec, "run_process", side_effect=[
+                  SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
+                  SimpleNamespace(status="ok", stdout=json.dumps({"models": [model]})),
+              ])):
+            prepared = codex_exec.prepare(self.participant, 1, workspace, state, {}, {})
+        selected, = json.loads((Path(prepared.env["CODEX_HOME"]) / "council-models.json").read_text())["models"]
+        self.assertFalse(selected["supports_search_tool"])
+        self.assertEqual(selected["shell_type"], "disabled")
+        self.assertIn("--web-search", prepared.argv)
+        self.assertEqual(prepared.metadata["web_search"], "live")
+        event = {"tool": "web_search", "id": "web-1", "status": "completed", "query": "Fees",
+                 "action": {"type": "openPage", "url": "https://example.org/fees"}}
+        response = {"model": codex_exec.MODEL, "reasoning_effort": "high", "text": "Answer",
+                    "web_events": [event]}
+        self.assertEqual(prepared.parse_response(json.dumps(response), codex_exec.MODEL, 1).tools, [event])
+        for change in ({"status": "failed"}, {"path": "outside"}, {"tool": "exec_command"}):
+            with self.subTest(change=change), self.assertRaises(RouteError):
+                prepared.parse_response(json.dumps({**response, "web_events": [{**event, **change}]}),
+                                        codex_exec.MODEL, 1)
+        with self.assertRaises(RouteError):
+            codex_exec.parse(json.dumps(response), codex_exec.MODEL, 1)
+
     def test_response_requires_the_exact_model_and_effort(self):
         result = {"model": codex_exec.MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer."}
         self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 1).text, "Fixture answer.")

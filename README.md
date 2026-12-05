@@ -297,3 +297,11 @@ Security reports belong in [SECURITY.md](SECURITY.md), not a public issue.
 ## License
 
 [MIT](LICENSE) © 2026 [0xNyk](https://github.com/0xNyk)
+
+### Independent web research in local Codex
+
+The local Codex runtime supports public web research through OpenCode,
+Antigravity, and Codex CLI. Set `"web_search": true` on each participant.
+Both rounds can search and check public evidence. The skill enables this option
+in a private run configuration when the task needs current public information.
+See [the local guide](docs/local-codex.md#independent-web-research).

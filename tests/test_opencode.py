@@ -183,6 +183,47 @@ class OpenCodeTests(unittest.TestCase):
                     {"type": "step_finish", "part": {"reason": "stop"}},
                 ), participant()["model"], 1, workspace=workspace, source_paths={"selected.txt": "M001"})
 
+    def test_web_tools_are_opt_in_in_both_rounds(self):
+        for stage in (1, 2):
+            for sources in (None, ("materials/M001.txt",)):
+                with self.subTest(stage=stage, sources=sources):
+                    cfg = opencode.configuration(participant()["model"], stage,
+                                                 source_paths=sources, web_search=True)
+                    self.assertEqual(cfg["websearch"], {"provider": "exa"})
+                    permissions = cfg["permissions"]
+                    for tool in opencode.WEB_TOOLS:
+                        self.assertIn({"action": tool, "resource": "*", "effect": "allow"}, permissions)
+                    self.assertFalse(any(p["effect"] == "allow" and p["action"] in {"shell", "write"}
+                                         for p in permissions))
+                    policies = cfg["policies"]
+                    self.assertIn({"action": "websearch.use", "resource": "exa", "effect": "allow"}, policies)
+                    self.assertIn({"action": "integration.connect", "resource": "*", "effect": "deny"}, policies)
+                    cfg = opencode.configuration(participant()["model"], stage, source_paths=sources)
+                    self.assertFalse(cfg["websearch"])
+                    self.assertFalse(any(p["action"] in opencode.WEB_TOOLS and p["effect"] == "allow"
+                                         for p in cfg["permissions"]))
+
+    def test_web_events_are_audited_without_source_coverage(self):
+        for stage in (1, 2):
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp).resolve()
+                events = response(
+                    {"type": "tool_use", "part": {"tool": "websearch", "state": {
+                        "status": "completed", "input": {"query": "public query"}, "output": "Page text"}}},
+                    {"type": "tool_use", "part": {"tool": "webfetch", "state": {
+                        "status": "error", "input": {"url": "https://example.org/"}}}},
+                    {"type": "text", "part": {"text": "Answer"}},
+                    {"type": "step_finish", "part": {"reason": "stop"}},
+                )
+                parsed = opencode.parse(events, participant()["model"], stage, workspace=workspace,
+                                        source_paths={"materials/M001.txt": "M001"}, web_search=True)
+                self.assertEqual(parsed.tools, [
+                    {"tool": "websearch", "status": "completed", "query": "public query", "provider": "exa"},
+                    {"tool": "webfetch", "status": "failed", "url": "https://example.org/"},
+                ])
+                with self.assertRaises(RouteError):
+                    opencode.parse(events, participant()["model"], stage)
+
     def test_managed_config_rejected_before_any_request(self):
         with patch.object(opencode.sys, "platform", "darwin"), patch.object(opencode.Path, "exists", return_value=True):
             with self.assertRaisesRegex(RouteError, "managed OpenCode configuration"):

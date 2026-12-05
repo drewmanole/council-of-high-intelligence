@@ -78,7 +78,7 @@ class NativeAntigravityTests(unittest.TestCase):
                         function["name"] for group in requests[0].get("tools", [])
                         for function in group.get("functionDeclarations", [])
                     }
-                    self.assertEqual(declarations, {"read_file", "manage_task"} if stage == 1 else {"manage_task"})
+                    self.assertEqual(declarations, {"read_file", "manage_task", "search_web"} if stage == 1 else {"manage_task", "search_web"})
                     self.assertNotIn("OUTSIDE_FILE_CONTENT", json.dumps(requests))
                     if case == "inside":
                         self.assertIn("SNAPSHOT_FILE_CONTENT", json.dumps(requests[1]))
@@ -201,6 +201,33 @@ class NativeAntigravityTests(unittest.TestCase):
                     if stage == 2:
                         self.assertEqual(record["review"]["ranking"], labels)
 
+    def test_web_tools_are_available_in_both_rounds_and_hook_blocks_commands(self):
+        with tempfile.TemporaryDirectory(prefix="council-native-web-") as directory:
+            root = Path(directory).resolve()
+            profile = initialize_profile(root / "profile")
+            for stage in (1, 2):
+                workspace = root / f"workspace-{stage}"
+                workspace.mkdir()
+                seat = {"id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
+                        "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                        "web_search": True,
+                        "auth": {"mode": "google_subscription", "profile_home": str(profile)}}
+                prepared = antigravity.prepare(seat, stage, workspace, root / f"state-{stage}", {}, {})
+                record = {"stage": stage}
+                requests = self.run_fixture(prepared, seat, record, "Find public information.", {"files": []}, [
+                    {"name": "search_web", "args": {"query": "synthetic Council evidence"}},
+                    {"name": "manage_task", "args": {"Action": "list"}},
+                ])
+                self.assertEqual(record["status"], "ok", record.get("error"))
+                declarations = {function["name"] for group in requests[0].get("tools", [])
+                                for function in group.get("functionDeclarations", [])}
+                self.assertIn("search_web", declarations)
+                self.assertEqual([item["name"] for item in record["tool_events"]], ["search_web", "manage_task"])
+                self.assertEqual(record["tool_events"][-1]["status"], "denied")
+                self.assertNotIn("denied by pre-tool hook", json.dumps(requests[1]))
+                self.assertEqual(record["tool_events"][0]["status"], "completed")
+                self.assertIn("denied by pre-tool hook", json.dumps(requests[2]))
+
     def run_fixture(self, prepared, seat, record, prompt, manifest, tool, *, mismatch=False, labels=None,
                     response_text=FIXTURE_REPLY):
         requests = []
@@ -217,7 +244,19 @@ class NativeAntigravityTests(unittest.TestCase):
                 if not self.path.startswith("/v1beta/models/"):
                     self.send_error(403)
                     return
-                requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if ":generateContent" in self.path:
+                    response = json.dumps({"candidates": [{"content": {"role": "model", "parts": [
+                        {"text": "Synthetic public source at https://example.org/evidence."}]},
+                        "finishReason": "STOP", "groundingMetadata": {"groundingChunks": [
+                            {"web": {"uri": "https://example.org/evidence", "title": "Synthetic evidence"}}]}}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(response)))
+                    self.end_headers()
+                    self.wfile.write(response)
+                    return
+                requests.append(request)
                 index = len(requests) - 1
                 reply = {"functionCall": tool_calls[index]} if index < len(tool_calls) else {"text": response_text}
                 candidate = {"content": {"role": "model", "parts": [reply]}, "finishReason": "STOP"}

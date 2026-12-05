@@ -35,7 +35,7 @@ def utc_now() -> str:
 
 
 def _public_route(participant: dict) -> dict:
-    fields = ("type", "command", "version", "model", "reasoning_effort", "base_url", "timeout_seconds")
+    fields = ("type", "command", "version", "model", "reasoning_effort", "base_url", "timeout_seconds", "web_search")
     route = {name: participant[name] for name in fields if name in participant}
     route["auth"] = dict(participant["auth"])
     route["fallback"] = "disabled"
@@ -222,7 +222,7 @@ def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path
                                cancel_event, prompt_bytes=prompt_bytes, source_files=source_files)
                    for p in participants]
         prepared = [future.result() for future in futures]
-        if source_files is not None:
+        if source_files is not None or any(p.get("web_search", False) for p in participants):
             check_cancelled(cancel_event)
             failures = [record for record, command in prepared if command is None]
             if failures:
@@ -233,7 +233,7 @@ def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path
                 if checkpoint is not None:
                     checkpoint([record for record, _ in prepared])
                 detail = " ".join(f"{row['participant_id']}: {row['error']}" for row in failures)
-                raise ContextError(f"Council could not start stage {stage} in file mode. {detail}")
+                raise ContextError(f"Council could not start stage {stage} with the selected tools. {detail}")
         if on_ready is not None:
             on_ready()
         records = [record if command is None else None for record, command in prepared]
@@ -342,6 +342,11 @@ def _report(result: dict) -> str:
             if normalization := record.get("review_normalization"):
                 lines.append(f"Counted {normalization['copies']} identical copies of "
                              f"`{normalization['field']}` as one field.")
+            web_events = [event for event in record.get("tool_events", [])
+                          if event.get("tool", event.get("name")) in {"websearch", "webfetch", "search_web", "web_search"}]
+            if web_events:
+                lines.extend(["", "Observed web tool events:", "", "```json",
+                              json.dumps(web_events, ensure_ascii=False, indent=2), "```", ""])
             if record.get("error"):
                 lines.append("Error: " + record["error"])
             if record.get("cleanup_error"):
@@ -452,6 +457,7 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
     source_env = dict(os.environ if source_env is None else source_env)
     file_mode = bool(source_paths)
+    web_search = any(p.get("web_search", False) for p in config["participants"])
     result = {"schema_version": 1, "runtime_version": VERSION, "protocol": "karpathy", "mode": mode,
               "source": {"upstream_commit": UPSTREAM_COMMIT, "reference_commit": REFERENCE_COMMIT},
               "started_at": utc_now(), "question": question, "status": "running",
@@ -497,7 +503,7 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
             check_cancelled(cancel_event)
             write_private(output / "initial-context.txt", context)
             write_private(output / "chairman.md", CHAIRMAN_INSTRUCTIONS)
-            prompt = stage1_prompt(prompt_question, context, mode, file_mode=file_mode)
+            prompt = stage1_prompt(prompt_question, context, mode, file_mode=file_mode, web_search=web_search)
             size = len(prompt.encode("utf-8"))
             if size > limit:
                 raise ContextError(f"The Stage 1 prompt is {size} bytes. The limit is {limit} bytes.")
@@ -510,13 +516,13 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                 result.update(phase="stage1", context_ready_at=ready_at, updated_at=ready_at)
                 write_results(output, result)
 
-            if not file_mode:
+            if not file_mode and not web_search:
                 ready()
             if interrupted():
                 return interrupt_result(output, result, "Collection was interrupted before provider calls.")
             records = run_stage(config["participants"], 1, prompt, temporary, snapshot, source_env, limits, manifest,
                                 checkpoint=lambda rows: checkpoint(1, rows), cancel_event=cancel_event,
-                                **({"on_ready": ready, **stage_options} if file_mode else {}))
+                                **({"on_ready": ready, **stage_options} if file_mode or web_search else {}))
             checkpoint(1, records)
             if interrupted():
                 return interrupt_result(output, result, "Collection was interrupted during independent answers.")
@@ -531,11 +537,11 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                             "identity_aliases": participant.get("identity_aliases", [])}
                            for record, participant in zip(good, reviewers)]
                 ballot, label_map = anonymous_ballot(answers)
-                prompt = review_prompt(prompt_question, context, ballot, file_mode=file_mode)
+                prompt = review_prompt(prompt_question, context, ballot, file_mode=file_mode, web_search=web_search)
                 size = len(prompt.encode("utf-8"))
                 result["status"] = "partial"
                 agy_reviewers = [p["id"] for p in reviewers if p["type"] == "antigravity"]
-                if file_mode and agy_reviewers and size > PROMPT_LIMIT_BYTES:
+                if (file_mode or web_search) and agy_reviewers and size > PROMPT_LIMIT_BYTES:
                     result["stage2_skip_reason"] = (
                         f"The Stage 2 prompt is {size} bytes. The Antigravity limit for "
                         f"{', '.join(agy_reviewers)} is {PROMPT_LIMIT_BYTES} bytes."
@@ -556,7 +562,7 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                             checkpoint=lambda rows: checkpoint(2, rows), cancel_event=cancel_event, **stage_options,
                         )
                     except ContextError as exc:
-                        if not file_mode:
+                        if not file_mode and not web_search:
                             raise
                         result["stage2_skip_reason"] = str(exc)
                     else:

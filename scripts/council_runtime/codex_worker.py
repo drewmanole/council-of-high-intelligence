@@ -211,7 +211,7 @@ class _Rpc:
         return _object(json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
                                   parse_constant=_constant))
 
-    def notification(self, message: dict, *, file_mode: bool = False) -> tuple[str, dict]:
+    def notification(self, message: dict, *, file_mode: bool = False, web_search: bool = False) -> tuple[str, dict]:
         if "id" in message:
             # Tool requests go through the active turn's source policy.
             raise WorkerError("policy")
@@ -230,10 +230,10 @@ class _Rpc:
         ):
             raise WorkerError("policy")
         if method in {"item/started", "item/completed"}:
-            _check_item(params.get("item"), file_mode)
+            _check_item(params.get("item"), file_mode, web_search)
         return method, params
 
-    def request(self, request_id: int, method: str, params: dict, *, file_mode: bool = False) -> dict:
+    def request(self, request_id: int, method: str, params: dict, *, file_mode: bool = False, web_search: bool = False) -> dict:
         self.send(method, params, request_id)
         while True:
             message = self.receive()
@@ -241,7 +241,7 @@ class _Rpc:
                 if file_mode and method == "turn/start" and "id" in message and message["method"] == "item/tool/call":
                     self.turn_events.append(message)
                     continue
-                name, _ = self.notification(message, file_mode=file_mode)
+                name, _ = self.notification(message, file_mode=file_mode, web_search=web_search)
                 if name in TURN_NOTIFICATIONS or name == "serverRequest/resolved":
                     if method != "turn/start":
                         raise WorkerError("protocol")
@@ -254,9 +254,36 @@ class _Rpc:
             return _object(message.get("result"))
 
 
-def _check_item(value, file_mode: bool = False) -> dict:
+def _web_event(item: dict) -> dict:
+    if not isinstance(item, dict) or item.get("type") != "webSearch":
+        raise ValueError("Invalid web search event.")
+    if not isinstance(item.get("id"), str) or not item["id"] or not isinstance(item.get("query"), str):
+        raise ValueError("Invalid web search event.")
+    action = item.get("action")
+    if action is not None:
+        fields = {"search": {"type", "query", "queries"}, "openPage": {"type", "url"},
+                  "findInPage": {"type", "url", "pattern"}, "other": {"type"}}
+        if not isinstance(action, dict) or action.get("type") not in fields or set(action) - fields[action["type"]]:
+            raise ValueError("Invalid web search action.")
+        for name, value in action.items():
+            if name == "queries":
+                if value is not None and (not isinstance(value, list) or not all(isinstance(q, str) for q in value)):
+                    raise ValueError("Invalid web search queries.")
+            elif value is not None and not isinstance(value, str):
+                raise ValueError("Invalid web search action value.")
+    return {"tool": "web_search", "id": item["id"], "status": "completed",
+            "query": item["query"], "action": action}
+
+
+def _check_item(value, file_mode: bool = False, web_search: bool = False) -> dict:
     item = _object(value)
     kind = item.get("type")
+    if web_search and kind == "webSearch":
+        try:
+            _web_event(item)
+        except ValueError:
+            raise WorkerError("protocol") from None
+        return item
     if (file_mode and kind == "dynamicToolCall" and item.get("tool") == READ_TOOL
             and item.get("namespace") is None and not item.get("questions")):
         return item
@@ -265,11 +292,11 @@ def _check_item(value, file_mode: bool = False) -> dict:
     return item
 
 
-def _turn_items(turn: dict, file_mode: bool = False) -> list[dict]:
+def _turn_items(turn: dict, file_mode: bool = False, web_search: bool = False) -> list[dict]:
     items = turn.get("items")
     if not isinstance(items, list):
         raise WorkerError("protocol")
-    return [_check_item(item, file_mode) for item in items]
+    return [_check_item(item, file_mode, web_search) for item in items]
 
 
 def _review_schema() -> dict:
@@ -288,7 +315,7 @@ def _review_schema() -> dict:
 
 
 def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
-             source_files: dict[str, str] | None) -> tuple[str, list[dict]]:
+             source_files: dict[str, str] | None, web_search: bool = False) -> tuple[str, list[dict], list[dict]]:
     final = None
     file_mode = source_files is not None
     calls: dict[str, dict] = {}
@@ -296,6 +323,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
     completed_calls: set[str] = set()
     requests: set[int | str] = set()
     reads: list[dict] = []
+    web_events: dict[str, dict] = {}
     while True:
         message = rpc.turn_events.popleft() if rpc.turn_events else rpc.receive()
         if file_mode and message.get("method") == "item/tool/call" and "id" in message:
@@ -316,7 +344,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
             if read:
                 reads.append(read)
             continue
-        method, params = rpc.notification(message, file_mode=file_mode)
+        method, params = rpc.notification(message, file_mode=file_mode, web_search=web_search)
         if method in STATUS_NOTIFICATIONS:
             continue
         if params.get("threadId") != thread_id:
@@ -330,7 +358,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
             turn = _object(params.get("turn"))
             if turn.get("id") != turn_id:
                 raise WorkerError("protocol")
-            items = _turn_items(turn, file_mode)
+            items = _turn_items(turn, file_mode, web_search)
             if method == "turn/started":
                 continue
             if turn.get("status") != "completed" or turn.get("error") is not None:
@@ -339,16 +367,20 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 raise WorkerError("protocol")
             final_id, text = final
             for item in items:
+                if item["type"] == "webSearch":
+                    observed = _web_event(item)
+                    if web_events.get(observed["id"]) != observed:
+                        raise WorkerError("protocol")
                 if item["type"] == "dynamicToolCall" and item.get("id") not in completed_calls:
                     raise WorkerError("policy")
                 if (item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer")
                         and (item.get("id"), item.get("text")) != (final_id, text)):
                     raise WorkerError("protocol")
-            return text.strip(), reads
+            return text.strip(), reads, list(web_events.values())
         if params.get("turnId") != turn_id:
             raise WorkerError("protocol")
         if method in {"item/started", "item/completed"}:
-            item = _check_item(params["item"], file_mode)
+            item = _check_item(params["item"], file_mode, web_search)
             if item["type"] == "dynamicToolCall":
                 call_id = _identifier(item.get("id"))
                 if method == "item/started":
@@ -365,6 +397,12 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 continue
         if method != "item/completed":
             continue
+        if item["type"] == "webSearch":
+            observed = _web_event(item)
+            if observed["id"] in web_events:
+                raise WorkerError("protocol")
+            web_events[observed["id"]] = observed
+            continue
         if item["type"] != "agentMessage" or item.get("phase") in ("commentary", "partial_answer"):
             continue
         if item.get("phase") not in (None, "final_answer"):
@@ -377,7 +415,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
 
 
 def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
-            source_files: dict[str, str] | None = None) -> dict:
+            source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
     rpc.request(1, "initialize", {
         "clientInfo": {"name": "council", "version": "1"},
         "capabilities": {"experimentalApi": True},
@@ -407,29 +445,31 @@ def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
     if stage == 2:
         params["outputSchema"] = _review_schema()
     file_mode = source_files is not None
-    turn = _object(rpc.request(3, "turn/start", params, file_mode=file_mode).get("turn"))
+    turn = _object(rpc.request(3, "turn/start", params, file_mode=file_mode, web_search=web_search).get("turn"))
     turn_id = _identifier(turn.get("id"))
-    _turn_items(turn, file_mode)
-    text, reads = _collect(rpc, thread_id, turn_id, source_files)
+    _turn_items(turn, file_mode, web_search)
+    text, reads, web_events = _collect(rpc, thread_id, turn_id, source_files, web_search)
     result = {"model": model, "reasoning_effort": effort, "text": text}
     if file_mode:
         result["source_reads"] = reads
+    if web_search:
+        result["web_events"] = web_events
     return result
 
 
 def run(binary: str, model: str, effort: str, stage: int, prompt: str,
-        source_files: dict[str, str] | None = None) -> dict:
+        source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
     argv = [
         binary, "app-server", "--stdio", "--strict-config",
         "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
-        "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="high"',
+        "-c", 'web_search="live"' if web_search else 'web_search="disabled"', "-c", 'model_reasoning_effort="high"',
     ]
     for feature in DISABLED_FEATURES:
         argv.extend(["--disable", feature])
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         try:
-            return collect(_Rpc(process.stdout, process.stdin), prompt, model, effort, stage, source_files)
+            return collect(_Rpc(process.stdout, process.stdin), prompt, model, effort, stage, source_files, web_search)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -443,6 +483,9 @@ def run(binary: str, model: str, effort: str, stage: int, prompt: str,
 def main() -> int:
     try:
         binary, model, effort, raw_stage, *source_manifest = sys.argv[1:]
+        web_search = bool(source_manifest and source_manifest[0] == "--web-search")
+        if web_search:
+            source_manifest.pop(0)
         if (not Path(binary).is_absolute() or model != "gpt-6.2-astra"
                 or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
             raise WorkerError("policy")
@@ -457,7 +500,7 @@ def main() -> int:
         prompt = sys.stdin.buffer.read(MAX_LINE + 1)
         if len(prompt) > MAX_LINE or not prompt.strip():
             raise WorkerError("protocol")
-        result = run(binary, model, effort, int(raw_stage), prompt.decode("utf-8"), source_files)
+        result = run(binary, model, effort, int(raw_stage), prompt.decode("utf-8"), source_files, web_search)
         print(json.dumps(result, ensure_ascii=True))
     except WorkerError as exc:
         print(str(exc), file=sys.stderr)

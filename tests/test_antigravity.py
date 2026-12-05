@@ -253,7 +253,7 @@ class AntigravityTests(unittest.TestCase):
                 with prepared.execution_guard():
                     pass
             guard.assert_called_once_with(managed_home, require_file_mode=False)
-            setup.assert_called_once_with(profile, {}, stage=2, workspace=workspace, state=state, source_files=None)
+            setup.assert_called_once_with(profile, {}, stage=2, workspace=workspace, state=state, source_files=None, web_search=False)
 
     def test_pre_cancelled_runtime_stops_collection(self):
         cancelled = threading.Event()

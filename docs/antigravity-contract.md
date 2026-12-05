@@ -35,13 +35,31 @@ See [headless mode](https://antigravity.google/docs/cli/headless/).
 The managed profile contains Council's agents and hooks. Council excludes
 project rules, hooks, MCP configuration and plugins from the snapshot. It
 checks the managed profile files before it sends data. In a normal run, the
-`PreToolUse` hook permits snapshot reads in the first round. In the second
-round it denies all tool calls, including `manage_task`. Antigravity 1.5.23 can
+`PreToolUse` hook permits snapshot reads in the first round. With web search off, the second
+round denies all tool calls, including `manage_task`. Antigravity 1.5.23 can
 still declare that built-in tool to the model even with an empty tool list.
 The hook blocks execution. Council checks that the policy receipt and CLI
 events belong to the same conversation before it saves a result.
 See [hooks](https://antigravity.google/docs/hooks/)
 and the [upstream tool report](https://github.com/google-antigravity/antigravity-cli/issues/1015).
+
+## Web research
+
+Set `web_search` to `true` on this participant to allow native `search_web`
+in both rounds. The default is `false`. Council binds this permission to the
+invocation nonce, round and conversation receipt. File reads still use the
+snapshot rules. Commands, writes, plugins and subagents remain blocked.
+
+The verified CLI uses a separate grounded generation request to complete
+`search_web`. Its Google transport returns search results and source links.
+A separate URL-read operation was not available in the local Google fixture.
+Do not claim that a participant opened a page from the search permission alone.
+The report records the search tool status. The answer must identify source
+links and distinguish unavailable evidence from confirmed information.
+
+The native loopback test completes a search in each round. The server returns
+synthetic grounding data and receives no real account credentials. This checks
+the CLI path and hook permission. It does not check live Google search results.
 
 ## Distribution evidence
 
@@ -67,7 +85,7 @@ an unknown build fails before Council sends a prompt.
 
 In selected-file mode, Council permits reads of the listed snapshot files in
 both rounds. The invocation policy ties that list to the current session.
-This mode requires managed profile version 3. Use `agy-profile refresh` to
+The current hook requires managed profile version 4. Use `agy-profile refresh` to
 update the hook and keep the existing Google sign-in and Keychain access.
 
 Council limits the complete prompt to 180,000 UTF-8 bytes in both rounds.

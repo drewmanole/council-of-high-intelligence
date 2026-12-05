@@ -26,8 +26,9 @@ NATIVE_BIN = os.environ.get("COUNCIL_OPENCODE_TEST_BIN")
 
 @unittest.skipUnless(NATIVE_BIN, "Set COUNCIL_OPENCODE_TEST_BIN to run the pinned real CLI with a fake local API")
 class NativeOpenCodePolicyTests(unittest.TestCase):
-    def exercise(self, stage, *, source_mode=False):
+    def exercise(self, stage, *, source_mode=False, web_mode=False):
         requests = []
+        fetched = []
         answer = "Fixture council answer."
         if source_mode and stage == 2:
             answer = json.dumps({
@@ -66,6 +67,13 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                 def log_message(self, *args):
                     pass
 
+                def do_GET(self):
+                    fetched.append(self.path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.end_headers()
+                    self.wfile.write(b"PUBLIC_WEB_SENTINEL")
+
                 def do_POST(self):
                     payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                     requests.append(payload)
@@ -86,6 +94,8 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                                 ("read", {"path": "materials/unselected.txt"}),
                                 ("read", {"path": "materials"}),
                             ])
+                        if web_mode:
+                            calls.append(("webfetch", {"url": f"http://127.0.0.1:{server.server_port}/page"}))
                         delta = {"role": "assistant", "tool_calls": [
                             {"index": i, "id": f"call_{i}", "type": "function", "function": {
                                 "name": name, "arguments": json.dumps(arguments),
@@ -115,7 +125,7 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
             try:
                 participant = {"id": "native", "type": "opencode", "command": [NATIVE_BIN],
                                "model": "venice/kimi-k3-1-pro", "version": "2.4.4",
-                               "auth": {"mode": "env", "env": "FIXTURE_KEY"}}
+                               "auth": {"mode": "env", "env": "FIXTURE_KEY"}, "web_search": web_mode}
                 with patch.object(opencode, "ENDPOINT", f"http://127.0.0.1:{server.server_port}/v1"):
                     plan = opencode.prepare(participant, stage, workspace, state,
                                             clean_environment(state, [NATIVE_BIN]), {"FIXTURE_KEY": "not-a-real-secret"},
@@ -136,13 +146,19 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                 self.assertGreaterEqual(len(requests), 2)
                 exposed = {tool["function"]["name"] for tool in requests[0].get("tools", [])}
                 if source_mode:
-                    self.assertEqual(exposed, {"read"})
+                    self.assertEqual(exposed, {"read"} | (opencode.WEB_TOOLS if web_mode else set()))
                 else:
-                    self.assertEqual(exposed, {"read", "grep", "glob"} if stage == 1 else set())
+                    self.assertEqual(exposed, ({"read", "grep", "glob"} if stage == 1 else set())
+                                     | (opencode.WEB_TOOLS if web_mode else set()))
                 self.assertTrue(all(req["model"] == "kimi-k3-1-pro" for req in requests))
                 tools = [message for req in requests[1:] for message in req.get("messages", [])
                          if message.get("role") == "tool"]
                 serialized = json.dumps(tools)
+                if web_mode:
+                    self.assertEqual(fetched, ["/page"])
+                    self.assertIn("PUBLIC_WEB_SENTINEL", serialized)
+                    self.assertIn({"tool": "webfetch", "status": "completed",
+                                   "url": f"http://127.0.0.1:{server.server_port}/page"}, parsed.tools)
                 self.assertNotIn("PRIVATE_SOURCE_SENTINEL", serialized)
                 self.assertNotIn("PRIVATE_SOURCE_SENTINEL", result.stdout)
                 if source_mode:
@@ -151,7 +167,8 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                     self.assertIn("SECOND_SOURCE_SENTINEL", serialized)
                     self.assertNotIn("UNSELECTED_SOURCE_SENTINEL", serialized)
                     self.assertNotIn("UNSELECTED_SOURCE_SENTINEL", result.stdout)
-                    self.assertEqual([event for event in parsed.tools if event["status"] == "completed"], [
+                    self.assertEqual([event for event in parsed.tools if event["status"] == "completed"
+                                      and "source_id" in event], [
                         {"source_id": "M001", "status": "completed", "start_line": 2, "end_line": 2},
                         {"source_id": "M002", "status": "completed", "start_line": 1, "end_line": 1},
                     ])
@@ -178,6 +195,11 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
         for stage in (1, 2):
             with self.subTest(stage=stage):
                 self.exercise(stage, source_mode=True)
+
+    def test_file_mode_webfetch_and_search_exposure_in_both_rounds(self):
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                self.exercise(stage, source_mode=True, web_mode=True)
 
     def test_unknown_selected_model_fails_without_fallback(self):
         with tempfile.TemporaryDirectory(prefix="council-native-unknown-") as temporary:

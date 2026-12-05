@@ -13,7 +13,7 @@ from .common import RouteError
 
 ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
             "codex_exec": "codex_exec", "openai-compatible": "api"}
-COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases"}
+COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases", "web_search"}
 EXTRA_FIELDS = {
     "opencode": {"command", "version"},
     "gemini": {"command", "version"},
@@ -97,6 +97,10 @@ def validate_config(config: dict) -> dict:
             raise RouteError("Unsupported participant type. Select opencode, gemini, antigravity, codex_exec or openai-compatible.")
         if set(participant) - COMMON_FIELDS - EXTRA_FIELDS[kind]:
             raise RouteError(f"Unknown participant fields for {kind}")
+        if type(participant.get("web_search", False)) is not bool:
+            raise RouteError("web_search must be a boolean")
+        if participant.get("web_search", False) and kind not in {"opencode", "antigravity", "codex_exec"}:
+            raise RouteError("Web search requires an OpenCode, Antigravity, or Codex CLI route")
         pid = participant.get("id", "")
         if not isinstance(pid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{2,63}", pid) or pid in identifiers:
             raise RouteError("Participant ids must be distinct lowercase names (3-64 characters)")

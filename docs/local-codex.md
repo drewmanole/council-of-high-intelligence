@@ -148,9 +148,10 @@ The local `preflight` checks the executable and managed profile. The CLI
 reports model access and quota failures during collection. Council sets
 `useG1Credits` to `false` and uses account sign-in.
 
-The adapter permits reads inside the copied snapshot. In a normal run, peer
-review blocks all tool calls. In selected-file mode, both rounds allow reads
-of the listed snapshot files. Antigravity can still show other built-in tools
+The adapter permits reads inside the copied snapshot. With web search disabled, normal peer
+review blocks all tool calls. In selected-file mode, both rounds allow local reads
+of the listed snapshot files. Web-enabled routes can search and read public
+pages in both rounds. Antigravity can still show other built-in tools
 to the model. See
 [the Antigravity contract](antigravity-contract.md) for the checks and limits.
 
@@ -180,9 +181,10 @@ The file must contain a current ChatGPT sign-in. Council gives the CLI a
 temporary copy of the required login data without a refresh token. It removes
 the copy when the call ends. Refresh the sign-in in Codex if it expires.
 
-Both rounds use a new app-server session with environment access disabled.
+Both rounds use a new app-server session with shell access disabled.
+Native live web search is available when `web_search` is enabled.
 Supply inline source excerpts with `--material`. In selected-file mode,
-Council exposes only `read_material` to this participant. The function reads
+Council exposes `read_material` for selected local files to this participant. The function reads
 bounded ranges from the private snapshot. Council verifies the session model,
 effort, and permitted read events.
 Preflight checks local readiness. The model request checks account access.
@@ -493,3 +495,26 @@ the runner adds no retry. Google overage billing is disabled explicitly.
 Run transcripts contain the submitted question, code and provider output. Store
 them outside public repositories. The source ZIP contains no actual run transcript,
 authentication file, private source snapshot, provider binary or provider response.
+
+## Independent web research
+
+Set `"web_search": true` on each selected OpenCode, Antigravity, or Codex CLI
+participant. The field is optional and defaults to `false`. Unsupported routes
+reject this option. A research request through the skill uses a private run
+configuration with this option enabled. Use `architecture` mode for research.
+Selected local files and inline materials can be used in the same run.
+
+Both rounds can search and read public sources. Local reads still follow the
+snapshot scope. Shell commands, file changes, plugins, and other tools remain
+blocked. The report retains observed web tool events by participant and round.
+A configured capability does not prove that a search returned usable results.
+The final answer must cite sources and disclose failed or missing research.
+
+Antigravity uses `search_web` with Google grounding. A separate page-read
+tool is unavailable in the verified Gemini transport. Refresh its profile after
+installation. OpenCode uses its native `websearch` and `webfetch` tools with
+the built-in keyless Exa integration. Search queries go to Exa's public MCP
+endpoint. No Exa key is imported. Codex uses its native live web search service.
+Do not put credentials, private source text, or private personal data in queries.
+Web results can change between rounds. Keep URLs, dates, and material evidence
+in the saved answers so the chairman can check the conclusions.

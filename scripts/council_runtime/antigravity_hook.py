@@ -13,6 +13,8 @@ from pathlib import Path, PurePosixPath
 
 POLICY_ENV = "COUNCIL_AGY_POLICY"
 NONCE_ENV = "COUNCIL_AGY_POLICY_NONCE"
+WEB_SEARCH_ENV = "COUNCIL_AGY_WEB_SEARCH"
+WEB_TOOLS = frozenset({"search_web"})
 SOURCE_FINGERPRINT_ENV = "COUNCIL_AGY_SOURCE_FINGERPRINT"
 TOOL_DENIED_REASON = "Council denied this tool call."
 _MAX_HOOK_INPUT = 4 * 1024 * 1024
@@ -37,13 +39,19 @@ def source_fingerprint(files: dict[str, str]) -> str:
 def _policy(event: dict) -> tuple[dict, Path, dict]:
     policy_file = Path(os.environ[POLICY_ENV])
     policy = json.loads(policy_file.read_text(encoding="utf-8"))
-    if (type(policy["version"]) is not int or policy["version"] not in (1, 2)
+    if (type(policy["version"]) is not int or policy["version"] not in (1, 2, 3)
             or type(policy["stage"]) is not int or policy["stage"] not in (1, 2)
             or not policy["nonce"] or policy["nonce"] != os.environ[NONCE_ENV]):
         raise ValueError("Invalid policy")
     expected = {"version", "stage", "workspace", "nonce"}
     source_hash = os.environ.get(SOURCE_FINGERPRINT_ENV)
-    if policy["version"] == 2:
+    if policy["version"] == 3:
+        expected.add("web_search")
+        if policy.get("web_search") is not True or os.environ.get(WEB_SEARCH_ENV) != "true":
+            raise ValueError("Invalid web policy")
+    elif WEB_SEARCH_ENV in os.environ:
+        raise ValueError("Missing web policy")
+    if policy["version"] == 2 or "source_files" in policy:
         expected.add("source_files")
         if not source_hash or source_fingerprint(policy["source_files"]) != source_hash:
             raise ValueError("Invalid source fingerprint")
@@ -60,6 +68,8 @@ def _policy(event: dict) -> tuple[dict, Path, dict]:
         raise ValueError("Invalid conversation ID")
     receipt = {"nonce": policy["nonce"], "stage": policy["stage"],
                "workspace": str(workspace), "conversation_id": session}
+    if policy.get("web_search"):
+        receipt["web_search"] = True
     if source_hash is not None:
         receipt["source_files_sha256"] = source_hash
     return policy, policy_file.with_name("invocation.json"), receipt
@@ -104,6 +114,8 @@ def _handle(event: dict, expected_event: str) -> dict:
         return {}
     if receipt_file.is_symlink() or json.loads(receipt_file.read_text(encoding="utf-8")) != receipt:
         raise ValueError("Invalid invocation receipt")
+    if policy.get("web_search") and event["toolCall"]["name"] in WEB_TOOLS:
+        return {"decision": "allow"}
     return {"decision": "allow", "overwrite": {"Path": str(_read_path(policy, event["toolCall"]))}}
 
 

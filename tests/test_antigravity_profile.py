@@ -32,22 +32,24 @@ class AntigravityProfileTests(unittest.TestCase):
         self.settings = self.home / ".gemini/antigravity-cli/settings.json"
         self.keychain = self.enterContext(patch.object(profile, "configure_keychain"))
 
-    def prepare(self, stage=1, *, source_files=None):
+    def prepare(self, stage=1, *, source_files=None, web_search=False):
         base_env = {"HOME": "/unexpected/home", "XDG_DATA_HOME": "/unexpected/data", "TMPDIR": str(self.state),
                     "GOOGLE_GEMINI_BASE_URL": "https://unexpected.invalid", "GEMINI_API_KEY": "test-key", "AGY_ADC_AUTH": "true"}
         return profile.prepare_profile(self.home, base_env, stage=stage, workspace=self.workspace, state=self.state,
-                                       source_files=source_files)
+                                       source_files=source_files, web_search=web_search)
 
     def legacy_profile(self, version=1):
         self.home.mkdir(mode=0o700)
         files = profile._managed_files(self.home, "/usr/bin/python3")
-        files[profile._HOOK] = (Path(__file__).parent / "fixtures/antigravity_hook_v2.txt").read_text()
+        for stage, name in profile.AGENT_BY_STAGE.items():
+            files[profile._CUSTOM / "agents" / f"{name}.md"] = profile._agent(name, stage, web_capable=False)
+        files[profile._HOOK] = (Path(__file__).parent / f"fixtures/antigravity_hook_v{3 if version == 3 else 2}.txt").read_text()
         if version == 1:
             files[profile._MARKER] = '{"version":1}\n'
         else:
             marker = json.loads(files[profile._MARKER])
             marker["version"] = version
-            marker["managed"][str(profile._HOOK)] = profile._fingerprint(profile._HOOK, files[profile._HOOK])
+            marker["managed"] = {str(path): profile._fingerprint(path, text) for path, text in files.items() if path != profile._MARKER}
             files[profile._MARKER] = profile._document(marker)
         for path, value in files.items():
             write_private(self.home / path, value)
@@ -66,6 +68,39 @@ class AntigravityProfileTests(unittest.TestCase):
         result = subprocess.run(command, input=json.dumps(event), env=env, capture_output=True, text=True, check=True)
         self.assertEqual(result.stderr, "")
         return json.loads(result.stdout)
+
+    def test_web_policy_is_bound_to_the_session_and_receipt_in_each_round(self):
+        profile.initialize_profile(self.home)
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                env, verify = self.prepare(stage, web_search=True)
+                self.assertEqual(self.hook(env, self.event("PreInvocation")), {})
+                self.assertEqual(verify(), "session-id")
+                for tool in ("search_web",):
+                    event = self.event("PreToolUse", tool=tool)
+                    event["toolCall"]["args"] = {"Query": "synthetic query"}
+                    self.assertEqual(self.hook(env, event), {"decision": "allow"})
+                    event["conversationId"] = "other-session"
+                    self.assertEqual(self.hook(env, event)["decision"], "deny")
+                self.assertEqual(self.hook(env, self.event("PreToolUse", tool="command"))["decision"], "deny")
+                changed = dict(env)
+                changed.pop(profile.WEB_SEARCH_ENV)
+                self.assertEqual(self.hook(changed, self.event("PreToolUse", tool="search_web"))["decision"], "deny")
+                disabled, _ = self.prepare(stage)
+                self.hook(disabled, self.event("PreInvocation"))
+                self.assertEqual(self.hook(disabled, self.event("PreToolUse", tool="search_web"))["decision"], "deny")
+
+    def test_refresh_upgrades_version_three_and_preserves_account(self):
+        self.legacy_profile(version=3)
+        token = self.home / ".gemini/antigravity-cli/oauth_creds.json"
+        token.write_text('{"test":"account"}')
+        settings = self.settings.read_bytes()
+        with self.assertRaisesRegex(RouteError, "refresh"):
+            self.prepare(web_search=True)
+        profile.refresh_profile(self.home)
+        self.assertEqual(token.read_text(), '{"test":"account"}')
+        self.assertEqual(self.settings.read_bytes(), settings)
+        self.prepare(web_search=True)
 
     def test_profile_uses_managed_hooks_and_disables_bundled_swarm(self):
         self.assertEqual(profile.initialize_profile(self.home), self.home)
@@ -185,7 +220,7 @@ class AntigravityProfileTests(unittest.TestCase):
         protected = {path: path.read_bytes() for path in (self.settings, credential)}
         old_env, _ = self.prepare()
         self.assertEqual(self.hook(old_env, self.event("PreInvocation")), {})
-        with self.assertRaisesRegex(RouteError, "selected file reads.*refresh"):
+        with self.assertRaisesRegex(RouteError, "requested tool policy.*refresh"):
             self.prepare(2, source_files=sources)
         self.keychain.reset_mock()
         profile.refresh_profile(self.home)

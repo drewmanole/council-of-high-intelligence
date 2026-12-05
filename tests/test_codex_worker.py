@@ -44,10 +44,10 @@ def turn_result(status: str, items: list | None = None) -> dict:
 
 
 class CodexWorkerTests(unittest.TestCase):
-    def exchange(self, *events: dict, stage: int = 1, thread: dict | None = None, source_files=None):
+    def exchange(self, *events: dict, stage: int = 1, thread: dict | None = None, source_files=None, web_search=False):
         outgoing = io.BytesIO()
         rpc = worker._Rpc(stream(reply(1, {}), reply(2, thread or thread_result()), *events), outgoing)
-        result = worker.collect(rpc, "Synthetic prompt.", MODEL, "high", stage, source_files)
+        result = worker.collect(rpc, "Synthetic prompt.", MODEL, "high", stage, source_files, web_search)
         return result, [json.loads(line) for line in outgoing.getvalue().splitlines()]
 
     def test_accepts_only_disabled_remote_control(self):
@@ -132,6 +132,51 @@ class CodexWorkerTests(unittest.TestCase):
                     self.assertEqual([response["text"] for response in replies], ["Second\n", "Other\n"])
                     self.assertEqual(replies[0]["next"]["start_line"], 3)
                     self.assertNotIn(directory, messages[4]["result"]["contentItems"][0]["text"])
+
+    def test_live_search_is_audited_in_both_rounds_without_environment_tools(self):
+        search = {"id": "search-1", "type": "webSearch", "query": "teacher fees",
+                  "action": {"type": "search", "queries": ["teacher fees"]}}
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result, requests = self.exchange(
+                    event("item/started", turnId=TURN, item=search),
+                    reply(3, {"turn": turn_result("inProgress")}),
+                    event("item/completed", turnId=TURN, item=search),
+                    event("item/completed", turnId=TURN, item=ANSWER),
+                    event("turn/completed", turn=turn_result("completed", [search, ANSWER])),
+                    stage=stage, web_search=True, source_files={"M001": "one.md"},
+                )
+                self.assertEqual(result["web_events"], [{"tool": "web_search", "id": "search-1",
+                    "status": "completed", "query": "teacher fees", "action": search["action"]}])
+                self.assertEqual(result["source_reads"], [])
+                self.assertEqual(requests[2]["params"]["environments"], [])
+                self.assertEqual(requests[2]["params"]["sandbox"], "read-only")
+                self.assertEqual(requests[2]["params"]["dynamicTools"][0]["name"], "read_material")
+                self.assertEqual("outputSchema" in requests[3]["params"], stage == 2)
+        with self.assertRaisesRegex(worker.WorkerError, "policy"):
+            self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                          event("item/completed", turnId=TURN, item=search))
+        for kind in ("commandExecution", "fileChange", "mcpToolCall"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(worker.WorkerError, "policy"):
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                              event("item/started", turnId=TURN, item={"id": "bad", "type": kind}),
+                              web_search=True)
+        with self.assertRaisesRegex(worker.WorkerError, "protocol"):
+            self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                          {"method": "item/completed", "params": {"threadId": "other", "turnId": TURN,
+                                                                  "item": search}}, web_search=True)
+
+    def test_only_live_search_flag_changes_the_native_server_command(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), patch.object(worker.subprocess, "Popen") as popen:
+                with patch.object(worker, "collect", return_value={}) as collect:
+                    worker.run("/fixture/codex", MODEL, "high", 1, "Prompt", web_search=enabled)
+                argv = popen.call_args.args[0]
+                self.assertIn('web_search="live"' if enabled else 'web_search="disabled"', argv)
+                for feature in ("shell_tool", "unified_exec", "apps", "plugins", "standalone_web_search"):
+                    position = argv.index(feature)
+                    self.assertEqual(argv[position - 1], "--disable")
+                self.assertEqual(collect.call_args.args[-1], enabled)
 
     def test_tool_rejects_other_sessions_and_side_effects(self):
         arguments = {"source_id": "M001"}
