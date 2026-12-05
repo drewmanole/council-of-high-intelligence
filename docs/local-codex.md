@@ -519,3 +519,37 @@ endpoint. No Exa key is imported. Codex uses its native live web search service.
 Do not put credentials, private source text, or private personal data in queries.
 Web results can change between rounds. Keep URLs, dates, and material evidence
 in the saved answers so the chairman can check the conclusions.
+
+## Codex progress and failure details
+
+Codex records confirmed web operations, selected-file reads, and context
+compaction in a private event journal for each participant and round. These
+records remain available after a process failure, timeout, or cancellation.
+`status` and `results` show saved progress before the final answer is available.
+The final report includes the confirmed operations and the failure details.
+
+The journal is stored under `events/stage-N/PARTICIPANT.jsonl` in the run
+folder. It uses the configured output size limit. Council validates event
+sequence and participant scope. An incomplete final line can be an active
+write. A damaged complete record is reported as a journal error.
+After a participant stops, an incomplete final line is also reported. Complete
+records before that line remain available. The journal does not retry a request.
+
+`error_code` and `error_details` distinguish an unsupported event, a malformed
+protocol message, and a policy violation. Diagnostic fields contain only the
+processing phase, event method, item type, and failed check. They exclude raw
+requests, tool arguments, source text, and login data. Older saved runs can
+lack these optional fields and journals.
+
+Context compaction can occur during a long turn. Council accepts the current
+compaction item and the older compaction notification from the pinned CLI.
+It keeps the same turn and the evidence collected before compaction. It does
+not count compaction or partial progress as a completed answer or ballot.
+
+The 2026-12-05 native adapter check used two fresh Astra High requests through
+Codex CLI 0.173.0. Both requests read two synthetic Markdown sources and
+completed one public web operation. The second request returned a valid ballot
+for two synthetic answer fixtures. This check did not call other participants
+or establish a Council quorum. Compaction and forced termination were tested
+with local event and process fixtures, not forced in a paid request. The exact
+event that caused the earlier saved failure remains unconfirmed.

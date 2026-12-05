@@ -23,6 +23,7 @@ from .common import RouteError, state_lock, write_private
 from .config import load_config, validate_config
 from .context import absolute_source, digest, repository_root, resolve_diff_ref
 from .runner import interrupt_result, run_council, utc_now
+from .event_journal import merge_event_journals
 
 
 # Keep child handles until they can be reaped when used as a Python library.
@@ -384,6 +385,8 @@ def read_status(output: Path) -> dict:
     """Inspect a saved run and recover abandoned checkpoints without provider calls."""
     output = output.resolve()
     job, result, alive, warning = _read_saved_run(output)
+    if result is not None:
+        result = merge_event_journals(output, result, active=alive is not False and job["job_status"] not in _TERMINAL)
     terminal_job = job["job_status"] in _TERMINAL
     chairman = result["chairman"]["status"] if result else ("unavailable" if terminal_job else "pending")
     artifact_names = ("run.json", "initial-context.txt", "chairman.md")
@@ -409,6 +412,12 @@ def read_status(output: Path) -> dict:
             "chairman": chairman,
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
             "input_issues": input_issues,
+            "participant_progress": [
+                {key: row[key] for key in ("participant_id", "stage", "status", "error", "error_code",
+                                          "error_details", "tool_events", "source_reads", "compaction_events",
+                                          "journal_issue", "journal_events") if key in row}
+                for stage in ("stage1", "stage2") for row in (result or {}).get(stage, [])
+            ],
             "stage2_skip_reason": (result or {}).get("stage2_skip_reason"),
             "context_ready_at": (result or {}).get("context_ready_at"),
             "context_sha256": (result or {}).get("context_sha256"),
@@ -440,7 +449,8 @@ def request_stop(output: Path) -> dict:
 
 
 def read_results(output: Path) -> dict:
-    _, result, _, _ = _read_saved_run(output.resolve())
+    output = output.resolve()
+    job, result, alive, _ = _read_saved_run(output)
     if result is None:
         raise RouteError("No collection evidence has been saved yet. Inspect status for this run.")
-    return result
+    return merge_event_journals(output, result, active=alive is not False and job["job_status"] not in _TERMINAL)

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
 import subprocess
 import sys
 from collections import deque
@@ -17,6 +19,7 @@ if __package__ in ("", None):
 
 from council_runtime.common import RouteError
 from council_runtime.context import _read_beneath
+from council_runtime.event_journal import EventJournal, JournalError
 
 
 MAX_LINE = 8 * 1024 * 1024
@@ -40,12 +43,41 @@ TURN_NOTIFICATIONS = {
     "turn/started", "turn/completed", "item/started", "item/completed",
     "item/agentMessage/delta", "item/reasoning/summaryTextDelta",
     "item/reasoning/summaryPartAdded", "item/reasoning/textDelta",
+    "thread/compacted",
 }
 TEXT_ITEM_TYPES = {"userMessage", "agentMessage", "reasoning"}
 
 
 class WorkerError(Exception):
     """Carry a fixed error code across the worker boundary."""
+
+    def __init__(self, code: str, **details):
+        super().__init__(code)
+        self.error_code = {"policy": "policy_violation", "protocol": "protocol_error"}.get(code, code)
+        self.error_details = safe_details(details)
+
+
+def safe_details(details: dict) -> dict:
+    """Keep diagnostic names. Do not keep provider payloads."""
+    result = {}
+    for key, value in details.items():
+        if not isinstance(value, str) or value.startswith(("eyJ", "sk", "ghp", "gho", "github")):
+            continue
+        allowed = False
+        if key == "phase":
+            allowed = value in {"initialize", "thread/start", "turn/start", "collect", "worker"}
+        elif key == "method":
+            allowed = len(value) <= 80 and re.fullmatch(r"[a-z][A-Za-z]{0,31}(?:/[a-z][A-Za-z]{0,31}){1,2}", value)
+        elif key == "item_type":
+            allowed = re.fullmatch(r"[a-z][A-Za-z]{0,31}", value)
+        elif key == "check":
+            allowed = re.fullmatch(r"[a-z][a-z_]{0,47}", value)
+        elif key == "tool":
+            allowed = value in {READ_TOOL, "exec_command", "shell_command", "unified_exec", "apply_patch",
+                                "write_file", "web_search"}
+        if allowed:
+            result[key] = value
+    return result
 
 
 def _valid_model(value) -> bool:
@@ -151,14 +183,14 @@ def _provider_error(error) -> WorkerError:
     if info == "modelNotFound" or any(
         marker in data for marker in ("model_not_found", "model_not_in_accessible_catalog")
     ):
-        return WorkerError("unavailable")
+        return WorkerError("unavailable", check="provider_error")
     if info in ("usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded") or any(
         marker in data for marker in ("quota", "rate limit", "usage_limit_reached")
     ):
-        return WorkerError("quota")
+        return WorkerError("quota", check="provider_error")
     if any(marker in data for marker in ("unauthorized", "not logged in", "authentication", "token_expired")):
-        return WorkerError("account")
-    return WorkerError("protocol")
+        return WorkerError("account", check="provider_error")
+    return WorkerError("protocol", check="provider_error")
 
 
 def _object(value) -> dict:
@@ -187,11 +219,18 @@ def _constant(_value: str):
 
 
 class _Rpc:
-    def __init__(self, incoming: BinaryIO, outgoing: BinaryIO):
+    def __init__(self, incoming: BinaryIO, outgoing: BinaryIO, journal: EventJournal | None = None):
         self.incoming = incoming
         self.outgoing = outgoing
         self.remaining = MAX_STREAM
         self.turn_events: deque[dict] = deque()
+        self.journal = journal
+        self.phase = "initialize"
+        self.last_message: dict = {}
+
+    def record(self, kind: str, data: dict) -> None:
+        if self.journal is not None:
+            self.journal.append(kind, data)
 
     def send(self, method: str, params: dict | None = None, request_id: int | None = None) -> None:
         message = {"method": method}
@@ -218,14 +257,18 @@ class _Rpc:
         line = self.incoming.readline(min(MAX_LINE, self.remaining) + 1)
         self.remaining -= len(line)
         if not line.endswith(b"\n") or len(line) > MAX_LINE or self.remaining < 0:
-            raise WorkerError("protocol")
-        return _object(json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
-                                  parse_constant=_constant))
+            raise WorkerError("protocol", phase=self.phase, check="stream_boundary")
+        try:
+            self.last_message = _object(json.loads(line.decode("utf-8"), object_pairs_hook=_unique,
+                                                  parse_constant=_constant))
+        except (ValueError, UnicodeError, RecursionError):
+            raise WorkerError("protocol", phase=self.phase, check="message_json") from None
+        return self.last_message
 
     def notification(self, message: dict, *, file_mode: bool = False, web_search: bool = False) -> tuple[str, dict]:
         if "id" in message:
             # Tool requests go through the active turn's source policy.
-            raise WorkerError("policy")
+            raise WorkerError("policy", phase=self.phase, method=message.get("method"), check="server_request")
         method = message.get("method")
         params = _object(message.get("params", {}))
         if method == "error":
@@ -235,16 +278,21 @@ class _Rpc:
         if method not in STATUS_NOTIFICATIONS and method not in TURN_NOTIFICATIONS and not (
             file_mode and method == "serverRequest/resolved"
         ):
-            raise WorkerError("policy")
+            raise WorkerError("unsupported_event", phase=self.phase, method=method, check="notification_method")
         if method == "remoteControl/status/changed" and (
             params.get("status") != "disabled" or params.get("environmentId") is not None
         ):
             raise WorkerError("policy")
         if method in {"item/started", "item/completed"}:
-            _check_item(params.get("item"), file_mode, web_search)
+            try:
+                _check_item(params.get("item"), file_mode, web_search)
+            except WorkerError as exc:
+                exc.error_details.update(safe_details({"phase": self.phase, "method": method}))
+                raise
         return method, params
 
     def request(self, request_id: int, method: str, params: dict, *, file_mode: bool = False, web_search: bool = False) -> dict:
+        self.phase = method
         self.send(method, params, request_id)
         while True:
             message = self.receive()
@@ -259,7 +307,7 @@ class _Rpc:
                     self.turn_events.append(message)
                 continue
             if type(message.get("id")) is not int or message["id"] != request_id:
-                raise WorkerError("protocol")
+                raise WorkerError("protocol", phase=self.phase, check="request_id")
             if "error" in message:
                 raise _provider_error(message["error"])
             return _object(message.get("result"))
@@ -289,6 +337,11 @@ def _web_event(item: dict) -> dict:
 def _check_item(value, file_mode: bool = False, web_search: bool = False) -> dict:
     item = _object(value)
     kind = item.get("type")
+    if kind == "contextCompaction":
+        _identifier(item.get("id"))
+        if set(item) != {"id", "type"}:
+            raise WorkerError("protocol", item_type=kind, check="compaction_shape")
+        return item
     if web_search and kind == "webSearch":
         try:
             _web_event(item)
@@ -298,15 +351,20 @@ def _check_item(value, file_mode: bool = False, web_search: bool = False) -> dic
     if (file_mode and kind == "dynamicToolCall" and item.get("tool") == READ_TOOL
             and item.get("namespace") is None and not item.get("questions")):
         return item
-    if not isinstance(kind, str) or kind not in TEXT_ITEM_TYPES or item.get("questions"):
-        raise WorkerError("policy")
+    if not isinstance(kind, str):
+        raise WorkerError("protocol", check="item_type")
+    if kind not in TEXT_ITEM_TYPES or item.get("questions"):
+        forbidden = {"commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch",
+                     "imageGeneration", "collabAgentToolCall"}
+        code = "policy" if kind in forbidden or item.get("questions") else "unsupported_event"
+        raise WorkerError(code, item_type=kind, tool=item.get("tool"), check="item_type")
     return item
 
 
 def _turn_items(turn: dict, file_mode: bool = False, web_search: bool = False) -> list[dict]:
     items = turn.get("items")
     if not isinstance(items, list):
-        raise WorkerError("protocol")
+        raise WorkerError("protocol", check="turn_items")
     return [_check_item(item, file_mode, web_search) for item in items]
 
 
@@ -335,6 +393,8 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
     requests: set[int | str] = set()
     reads: list[dict] = []
     web_events: dict[str, dict] = {}
+    compactions: dict[str, str] = {}
+    rpc.phase = "collect"
     while True:
         message = rpc.turn_events.popleft() if rpc.turn_events else rpc.receive()
         if file_mode and message.get("method") == "item/tool/call" and "id" in message:
@@ -347,19 +407,26 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                     or params.get("arguments") != calls[call_id]["arguments"]
                     or not (type(request_id) is int or isinstance(request_id, str) and request_id)
                     or request_id in requests):
-                raise WorkerError("policy")
+                raise WorkerError("policy", phase="collect", method="item/tool/call",
+                                  tool=params.get("tool"), check="active_read_request")
             content, read, success = _read_source(params["arguments"], source_files)
+            if read:
+                reads.append(read)
+                rpc.record("read", read)
             rpc.tool_result(request_id, content, success)
             requests.add(request_id)
             responses[call_id] = success
-            if read:
-                reads.append(read)
             continue
         method, params = rpc.notification(message, file_mode=file_mode, web_search=web_search)
         if method in STATUS_NOTIFICATIONS:
             continue
         if params.get("threadId") != thread_id:
-            raise WorkerError("protocol")
+            raise WorkerError("protocol", phase="collect", method=method, check="thread_id")
+        if method == "thread/compacted":
+            if params.get("turnId") != turn_id:
+                raise WorkerError("protocol", phase="collect", method=method, check="turn_id")
+            rpc.record("compaction", {"status": "completed", "method": method})
+            continue
         if method == "serverRequest/resolved":
             request_id = params.get("requestId")
             if type(request_id) not in (int, str) or request_id not in requests:
@@ -378,6 +445,9 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 raise WorkerError("protocol")
             final_id, text = final
             for item in items:
+                if item["type"] == "contextCompaction" and compactions.get(item["id"]) != "completed":
+                    rpc.record("compaction", {"id": item["id"], "status": "completed", "method": method})
+                    compactions[item["id"]] = "completed"
                 if item["type"] == "webSearch":
                     observed = _web_event(item)
                     if web_events.get(observed["id"]) != observed:
@@ -387,11 +457,22 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
                 if (item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer")
                         and (item.get("id"), item.get("text")) != (final_id, text)):
                     raise WorkerError("protocol")
+            if "started" in compactions.values():
+                raise WorkerError("protocol", phase="collect", method=method, check="compaction_completion")
             return text.strip(), reads, list(web_events.values())
         if params.get("turnId") != turn_id:
-            raise WorkerError("protocol")
+            raise WorkerError("protocol", phase="collect", method=method, check="turn_id")
         if method in {"item/started", "item/completed"}:
             item = _check_item(params["item"], file_mode, web_search)
+            if item["type"] == "contextCompaction":
+                status = "started" if method == "item/started" else "completed"
+                if item["id"] in compactions and (status == "started" or compactions[item["id"]] == "completed"):
+                    raise WorkerError("protocol", phase="collect", method=method, item_type="contextCompaction",
+                                      check="compaction_order")
+                rpc.record("compaction", {"id": item["id"], "method": method,
+                                         "status": status})
+                compactions[item["id"]] = status
+                continue
             if item["type"] == "dynamicToolCall":
                 call_id = _identifier(item.get("id"))
                 if method == "item/started":
@@ -413,6 +494,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
             if observed["id"] in web_events:
                 raise WorkerError("protocol")
             web_events[observed["id"]] = observed
+            rpc.record("web", observed)
             continue
         if item["type"] != "agentMessage" or item.get("phase") in ("commentary", "partial_answer"):
             continue
@@ -425,7 +507,7 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
         final = (item_id, text)
 
 
-def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
+def _collect_turn(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
             source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
     rpc.request(1, "initialize", {
         "clientInfo": {"name": "council", "version": "1"},
@@ -447,7 +529,7 @@ def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
             or thread_response.get("approvalPolicy") != "never"
             or thread_response.get("instructionSources") != []
             or thread_response.get("cwd") not in (str(Path.cwd()), str(Path.cwd().resolve()))):
-        raise WorkerError("policy")
+        raise WorkerError("policy", phase="thread/start", check="sandbox_config")
     thread_id = _identifier(_object(thread_response.get("thread")).get("id"))
     params = {
         "threadId": thread_id, "model": model, "effort": effort, "environments": [],
@@ -468,8 +550,23 @@ def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
     return result
 
 
+def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
+            source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
+    try:
+        return _collect_turn(rpc, prompt, model, effort, stage, source_files, web_search)
+    except WorkerError as exc:
+        params = rpc.last_message.get("params")
+        item = params.get("item") if isinstance(params, dict) else None
+        details = safe_details({"phase": rpc.phase, "method": rpc.last_message.get("method"),
+                                "item_type": item.get("type") if isinstance(item, dict) else None,
+                                "tool": item.get("tool") if isinstance(item, dict) else None})
+        exc.error_details = {"check": "response_shape", **details, **exc.error_details}
+        raise
+
+
 def run(binary: str, model: str, effort: str, stage: int, prompt: str,
-        source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
+        source_files: dict[str, str] | None = None, web_search: bool = False, *,
+        journal: EventJournal | None = None) -> dict:
     argv = [
         binary, "app-server", "--stdio", "--strict-config",
         "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
@@ -480,7 +577,7 @@ def run(binary: str, model: str, effort: str, stage: int, prompt: str,
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         try:
-            return collect(_Rpc(process.stdout, process.stdin), prompt, model, effort, stage, source_files, web_search)
+            return collect(_Rpc(process.stdout, process.stdin, journal), prompt, model, effort, stage, source_files, web_search)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -492,6 +589,7 @@ def run(binary: str, model: str, effort: str, stage: int, prompt: str,
 
 
 def main() -> int:
+    journal = None
     try:
         binary, model, effort, raw_stage, *source_manifest = sys.argv[1:]
         web_search = bool(source_manifest and source_manifest[0] == "--web-search")
@@ -500,6 +598,10 @@ def main() -> int:
         if (not Path(binary).is_absolute() or not _valid_model(model)
                 or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
             raise WorkerError("policy")
+        event_path = os.environ.get("COUNCIL_CODEX_EVENT_LOG")
+        if event_path:
+            journal = EventJournal(Path(event_path), int(os.environ["COUNCIL_CODEX_EVENT_LIMIT"]),
+                                   os.environ["COUNCIL_CODEX_PARTICIPANT_ID"], int(raw_stage))
         source_files = None
         if source_manifest:
             manifest = Path(source_manifest[0])
@@ -511,15 +613,28 @@ def main() -> int:
         prompt = sys.stdin.buffer.read(MAX_LINE + 1)
         if len(prompt) > MAX_LINE or not prompt.strip():
             raise WorkerError("protocol")
-        result = run(binary, model, effort, int(raw_stage), prompt.decode("utf-8"), source_files, web_search)
+        result = run(binary, model, effort, int(raw_stage), prompt.decode("utf-8"), source_files, web_search,
+                     journal=journal)
         print(json.dumps(result, ensure_ascii=True))
     except WorkerError as exc:
-        print(str(exc), file=sys.stderr)
+        return _failure(exc, journal)
+    except JournalError as exc:
+        print(json.dumps({"error_code": exc.code, "error_details": safe_details(exc.details)}), file=sys.stderr)
         return 1
-    except (OSError, ValueError, RecursionError):
-        print("protocol", file=sys.stderr)
-        return 1
+    except (OSError, ValueError, RecursionError, KeyError):
+        return _failure(WorkerError("protocol", check="worker_input"), journal)
     return 0
+
+
+def _failure(exc: WorkerError, journal: EventJournal | None) -> int:
+    diagnostic = {"error_code": exc.error_code, "error_details": exc.error_details}
+    if journal is not None:
+        try:
+            journal.append("failure", diagnostic)
+        except JournalError as error:
+            diagnostic = {"error_code": error.code, "error_details": safe_details(error.details)}
+    print(json.dumps(diagnostic), file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
 from .context import exclusion_reason
-from .codex_worker import _valid_model, _web_event
+from .codex_worker import _valid_model, _web_event, safe_details
 
 
 VERSION = "0.173.0"
@@ -179,7 +179,8 @@ def _verify_source_workspace(workspace: Path, source_files: dict[str, str], canc
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             base_env: dict[str, str], source_env: dict[str, str], *, cancel_event=None,
-            source_files: dict[str, str] | None = None) -> PreparedCommand:
+            source_files: dict[str, str] | None = None, event_log_path: Path | None = None,
+            event_limit: int | None = None) -> PreparedCommand:
     validate(participant)
     if stage not in (1, 2):
         raise RouteError("Codex supports the first opinion and peer review stages.")
@@ -192,6 +193,14 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     codex_home = state / "codex-home"
     codex_home.mkdir(mode=0o700)
     env = {**base_env, "CODEX_HOME": str(codex_home)}
+    journal_metadata = {}
+    if event_log_path is not None:
+        if not event_log_path.is_absolute() or type(event_limit) is not int or event_limit < 1:
+            raise RouteError("Set an absolute Codex event journal path and a positive byte limit.")
+        env.update({"COUNCIL_CODEX_EVENT_LOG": str(event_log_path),
+                    "COUNCIL_CODEX_EVENT_LIMIT": str(event_limit),
+                    "COUNCIL_CODEX_PARTICIPANT_ID": participant["id"]})
+        journal_metadata = {"event_log_path": str(event_log_path), "event_limit": event_limit}
     version = participant["version"]
     executable = _copy_binary(Path(participant["command"][0]), state, version, workspace, env, cancel_event)
     result = run_process([str(executable), "--version"], cwd=workspace, env=env,
@@ -233,7 +242,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                          "model": model, "model_evidence": "app-server thread configuration",
                          "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
                          "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",
-                         "environment_access": "disabled", "web_search": "live" if web_search else "disabled"},
+                         "environment_access": "disabled", "web_search": "live" if web_search else "disabled",
+                         **journal_metadata},
         secrets, keep_raw_output=False, execution_guard=use_login, parse_response=parse_response,
     )
 
@@ -280,6 +290,24 @@ def parse(stdout: str, expected_model: str, stage: int, *,
                           warnings=["The app server confirms the selected model and effort. The output does not attest the served model."])
 
 
+def decode_failure(stderr: str) -> dict:
+    """Read worker diagnostics without retaining arbitrary stderr."""
+    legacy = {"protocol": "protocol_error", "policy": "policy_violation"}
+    codes = {"account", "unavailable", "quota", "protocol_error", "policy_violation", "unsupported_event",
+             "journal_io_error", "journal_limit", "journal_corrupt", "journal_invalid_event"}
+    text = stderr.strip()
+    if text in {*codes, *legacy}:
+        return {"error_code": legacy.get(text, text), "error_details": {}}
+    try:
+        value = json.loads(text)
+        if (not isinstance(value, dict) or set(value) != {"error_code", "error_details"}
+                or value["error_code"] not in codes or not isinstance(value["error_details"], dict)):
+            return {}
+        return {"error_code": value["error_code"], "error_details": safe_details(value["error_details"])}
+    except (ValueError, TypeError):
+        return {}
+
+
 def describe_failure(stdout: str, stderr: str, status: str) -> str:
     if status == "timeout":
         return "The Codex request reached its time limit."
@@ -289,7 +317,17 @@ def describe_failure(stdout: str, stderr: str, status: str) -> str:
         "account": "Codex rejected the selected ChatGPT account or model.",
         "unavailable": "The selected ChatGPT account cannot use the requested Codex model.",
         "quota": "Codex reported a limit on requests for the selected account.",
-        "protocol": "Codex returned an unexpected app-server response.",
-        "policy": "Codex attempted an operation that Council does not permit.",
+        "protocol_error": "Codex returned an invalid app-server response.",
+        "policy_violation": "Codex requested an operation outside the Council policy.",
+        "unsupported_event": "Council does not support this Codex app-server event.",
+        "journal_io_error": "Council could not write the Codex event journal.",
+        "journal_limit": "The Codex event journal reached its size limit.",
+        "journal_corrupt": "The Codex event journal is invalid.",
+        "journal_invalid_event": "Council could not validate a Codex journal event.",
     }
-    return messages.get(stderr.strip(), "Codex could not complete the selected request.")
+    diagnostic = decode_failure(stderr)
+    message = messages.get(diagnostic.get("error_code"), "Codex could not complete the selected request.")
+    details = diagnostic.get("error_details", {})
+    if details:
+        message += " " + ", ".join(f"{key}={value}" for key, value in sorted(details.items())) + "."
+    return message

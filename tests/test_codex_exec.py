@@ -174,6 +174,49 @@ class CodexExecTests(unittest.TestCase):
         with self.assertRaisesRegex(RouteError, "different model"):
             codex_exec.parse(json.dumps({**result, "reasoning_effort": "medium"}), EXAMPLE_MODEL, 2)
 
+    def test_failure_diagnostics_keep_legacy_codes_and_safe_details(self):
+        for legacy, code in (("protocol", "protocol_error"), ("policy", "policy_violation"), ("quota", "quota")):
+            with self.subTest(legacy=legacy):
+                self.assertEqual(codex_exec.decode_failure(legacy), {"error_code": code, "error_details": {}})
+                self.assertNotIn("could not complete", codex_exec.describe_failure("", legacy, "process_error"))
+        diagnostic = {"error_code": "unsupported_event", "error_details": {
+            "phase": "collect", "method": "item/newNotification", "item_type": "futureItem",
+            "check": "notification_method", "command": "secret", "tool": "unsafe\nsecret"}}
+        decoded = codex_exec.decode_failure(json.dumps(diagnostic))
+        self.assertEqual(set(decoded["error_details"]), {"phase", "method", "item_type", "check"})
+        message = codex_exec.describe_failure("", json.dumps(diagnostic), "process_error")
+        self.assertIn("does not support", message)
+        self.assertIn("method=item/newNotification", message)
+        self.assertNotIn("secret", message)
+        for text in ("private stderr", '{"error_code":"unknown","error_details":{}}',
+                     '{"error_code":[],"error_details":{}}', '{"error_code":"policy_violation"}'):
+            with self.subTest(text=text):
+                self.assertEqual(codex_exec.decode_failure(text), {})
+        self.assertEqual(codex_exec.describe_failure("", "policy", "timeout"),
+                         "The Codex request reached its time limit.")
+        journal_failure = json.dumps({"error_code": "journal_invalid_event", "error_details": {"check": "schema"}})
+        self.assertEqual(codex_exec.decode_failure(journal_failure)["error_code"], "journal_invalid_event")
+        self.assertIn("journal event", codex_exec.describe_failure("", journal_failure, "process_error"))
+
+    def test_prepare_passes_the_private_event_journal_contract_in_both_rounds(self):
+        write_private(self.auth, json.dumps(self.login()))
+        workspace = self.root / "journal-workspace"
+        workspace.mkdir()
+        for stage in (1, 2):
+            state = self.root / f"journal-state-{stage}"
+            state.mkdir()
+            path = state / "events.jsonl"
+            with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
+                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}")),
+                  patch.object(codex_exec, "_write_tool_policy")):
+                prepared = codex_exec.prepare(self.participant, stage, workspace, state, {}, {},
+                                              event_log_path=path, event_limit=65536)
+            self.assertEqual(prepared.env["COUNCIL_CODEX_EVENT_LOG"], str(path))
+            self.assertEqual(prepared.env["COUNCIL_CODEX_EVENT_LIMIT"], "65536")
+            self.assertEqual(prepared.env["COUNCIL_CODEX_PARTICIPANT_ID"], self.participant["id"])
+            self.assertEqual(prepared.metadata["event_log_path"], str(path))
+            self.assertEqual(prepared.metadata["event_limit"], 65536)
+
     def test_file_mode_stages_only_the_selected_source_manifest(self):
         original = json.dumps(self.login())
         write_private(self.auth, original)

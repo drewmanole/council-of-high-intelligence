@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import codex_worker as worker
+from council_runtime.event_journal import EventJournal
 
 
 MODEL = "fixture-codex-model"
@@ -44,9 +46,10 @@ def turn_result(status: str, items: list | None = None) -> dict:
 
 
 class CodexWorkerTests(unittest.TestCase):
-    def exchange(self, *events: dict, stage: int = 1, thread: dict | None = None, source_files=None, web_search=False):
+    def exchange(self, *events: dict, stage: int = 1, thread: dict | None = None, source_files=None,
+                 web_search=False, journal=None):
         outgoing = io.BytesIO()
-        rpc = worker._Rpc(stream(reply(1, {}), reply(2, thread or thread_result()), *events), outgoing)
+        rpc = worker._Rpc(stream(reply(1, {}), reply(2, thread or thread_result()), *events), outgoing, journal)
         result = worker.collect(rpc, "Synthetic prompt.", MODEL, "high", stage, source_files, web_search)
         return result, [json.loads(line) for line in outgoing.getvalue().splitlines()]
 
@@ -90,6 +93,183 @@ class CodexWorkerTests(unittest.TestCase):
         self.assertCountEqual(items["required"], ("label", "assessment"))
         self.assertFalse(items["additionalProperties"])
         self.assertFalse(schema["additionalProperties"])
+
+    def test_compaction_preserves_search_and_read_evidence_in_both_rounds(self):
+        search = {"id": "search-1", "type": "webSearch", "query": "fixture", "action": None}
+        compact = {"id": "compact-1", "type": "contextCompaction"}
+        arguments = {"source_id": "M001"}
+        read = {"id": "read-1", "type": "dynamicToolCall", "tool": "read_material",
+                "arguments": arguments, "status": "inProgress"}
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "cwd", return_value=Path(directory)):
+            (Path(directory) / "one.md").write_text("Fixture source.\n", encoding="utf-8")
+            for stage in (1, 2):
+                with self.subTest(stage=stage):
+                    path = Path(directory) / f"events-{stage}.jsonl"
+                    journal = EventJournal(path.resolve(), 65536, "seat-codex", stage)
+                    result, requests = self.exchange(
+                        event("item/started", turnId=TURN, item=compact),
+                        reply(3, {"turn": turn_result("inProgress")}),
+                        event("item/completed", turnId=TURN, item=search),
+                        event("item/started", turnId=TURN, item=read),
+                        {**event("item/tool/call", turnId=TURN, callId="read-1", tool="read_material",
+                                 arguments=arguments), "id": 7},
+                        event("item/completed", turnId=TURN, item={**read, "status": "completed"}),
+                        event("item/completed", turnId=TURN, item=compact),
+                        event("thread/compacted", turnId=TURN),
+                        event("item/completed", turnId=TURN, item=ANSWER),
+                        event("turn/completed", turn=turn_result("completed", [search, compact, ANSWER])),
+                        stage=stage, source_files={"M001": "one.md"}, web_search=True, journal=journal,
+                    )
+                    self.assertEqual(result["text"], "Answer.")
+                    self.assertEqual(len(result["source_reads"]), 1)
+                    self.assertEqual(len(result["web_events"]), 1)
+                    records = [json.loads(line) for line in path.read_text().splitlines()]
+                    self.assertEqual([record["kind"] for record in records],
+                                     ["compaction", "web", "read", "compaction", "compaction"])
+                    self.assertEqual([record["data"]["status"] for record in records if record["kind"] == "compaction"],
+                                     ["started", "completed", "completed"])
+                    self.assertEqual("outputSchema" in requests[3]["params"], stage == 2)
+
+    def test_compaction_rejects_other_threads_and_turns(self):
+        compact = {"id": "compact-1", "type": "contextCompaction"}
+        for stage in (1, 2):
+            for method in ("item/started", "item/completed", "thread/compacted"):
+                for change in ({"threadId": "other"}, {"turnId": "other"}, {"turnId": None}):
+                    with self.subTest(stage=stage, method=method, change=change):
+                        params = {"turnId": TURN, **({"item": compact} if method != "thread/compacted" else {}),
+                                  **change}
+                        with self.assertRaises(worker.WorkerError) as caught:
+                            self.exchange(reply(3, {"turn": turn_result("inProgress")}), event(method, **params), stage=stage)
+                        self.assertEqual(caught.exception.error_code, "protocol_error")
+                        self.assertIn(caught.exception.error_details["check"], {"thread_id", "turn_id"})
+
+    def test_completed_evidence_survives_a_later_policy_error(self):
+        search = {"id": "search-1", "type": "webSearch", "query": "fixture", "action": None}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            journal = EventJournal(path.resolve(), 65536, "seat-codex", 1)
+            with self.assertRaises(worker.WorkerError) as caught:
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                              event("item/completed", turnId=TURN, item=search),
+                              event("item/started", turnId=TURN,
+                                    item={"id": "exec-1", "type": "commandExecution", "command": "private text"}),
+                              web_search=True, journal=journal)
+            with patch.object(sys, "stderr", io.StringIO()) as stderr:
+                self.assertEqual(worker._failure(caught.exception, journal), 1)
+                diagnostic = json.loads(stderr.getvalue())
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual([record["kind"] for record in records], ["web", "failure"])
+            self.assertEqual(diagnostic["error_code"], "policy_violation")
+            self.assertEqual(diagnostic["error_details"]["item_type"], "commandExecution")
+            self.assertNotIn("private text", path.read_text() + json.dumps(diagnostic))
+
+    def test_journal_accepts_all_supported_web_action_shapes(self):
+        actions = [None, {"type": "other"}, {"type": "search", "query": None, "queries": None},
+                   {"type": "openPage", "url": "https://example.org/page"},
+                   {"type": "findInPage", "url": None, "pattern": None}]
+        for action in actions:
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory).resolve() / "events.jsonl"
+                journal = EventJournal(path, 65536, "seat-codex", 1)
+                search = {"id": "search-1", "type": "webSearch", "query": "fixture", "action": action}
+                result, _ = self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                                          event("item/completed", turnId=TURN, item=search),
+                                          event("item/completed", turnId=TURN, item=ANSWER),
+                                          event("turn/completed", turn=turn_result("completed", [search, ANSWER])),
+                                          web_search=True, journal=journal)
+                self.assertEqual(result["web_events"][0]["action"], action)
+                self.assertEqual(json.loads(path.read_text())["kind"], "web")
+
+    def test_read_evidence_is_saved_before_the_tool_reply(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, "cwd", return_value=Path(directory)):
+            (Path(directory) / "one.md").write_text("Fixture\n", encoding="utf-8")
+            path = Path(directory).resolve() / "events.jsonl"
+            journal = EventJournal(path, 65536, "seat-codex", 1)
+            arguments = {"source_id": "M001"}
+            item = {"id": "read-1", "type": "dynamicToolCall", "tool": "read_material",
+                    "arguments": arguments, "status": "inProgress"}
+            original = worker._Rpc.tool_result
+
+            def tool_result(rpc, request_id, content, success):
+                self.assertEqual(json.loads(path.read_text())["kind"], "read")
+                return original(rpc, request_id, content, success)
+
+            with patch.object(worker._Rpc, "tool_result", tool_result):
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                              event("item/started", turnId=TURN, item=item),
+                              {**event("item/tool/call", turnId=TURN, callId="read-1", tool="read_material",
+                                       arguments=arguments), "id": 7},
+                              event("item/completed", turnId=TURN, item={**item, "status": "completed"}),
+                              event("item/completed", turnId=TURN, item=ANSWER),
+                              event("turn/completed", turn=turn_result("completed", [ANSWER])),
+                              source_files={"M001": "one.md"}, journal=journal)
+
+    def test_unknown_events_have_safe_specific_diagnostics(self):
+        fixtures = [event("item/newNotification", token="secret"),
+                    event("item/completed", turnId=TURN, item={"id": "new", "type": "futureItem", "text": "secret"})]
+        for fixture in fixtures:
+            with self.subTest(fixture=fixture), self.assertRaises(worker.WorkerError) as caught:
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}), fixture)
+            self.assertEqual(caught.exception.error_code, "unsupported_event")
+            details = caught.exception.error_details
+            self.assertEqual(details["phase"], "collect")
+            self.assertEqual(details["method"], fixture["method"])
+            self.assertNotIn("secret", json.dumps(details))
+        self.assertEqual(worker.safe_details({"method": "unsafe\nsecret", "command": "secret", "check": "safe"}),
+                         {"check": "safe"})
+        for credential in ("eyJhbGciOiJIUzI1NiJ9.payload.signature", "sk-proj-fixture-secret-123456",
+                           "ghp_FixtureCredential123456789", "A" * 64):
+            with self.subTest(credential=credential):
+                self.assertEqual(worker.safe_details({key: credential for key in
+                                                      ("phase", "method", "item_type", "check", "tool")}), {})
+
+    def test_main_opens_the_journal_before_the_server(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "events.jsonl"
+            environment = {"COUNCIL_CODEX_EVENT_LOG": str(path), "COUNCIL_CODEX_EVENT_LIMIT": "65536",
+                           "COUNCIL_CODEX_PARTICIPANT_ID": "seat-codex"}
+            environment["COUNCIL_CODEX_EVENT_LOG"] = str(path.resolve())
+            with (patch.dict(os.environ, environment),
+                  patch.object(sys, "argv", ["worker.py", "/fixture/codex", MODEL, "high", "2"]),
+                  patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Prompt"))),
+                  patch.object(sys, "stderr", io.StringIO()) as stderr,
+                  patch.object(worker, "run", side_effect=worker.WorkerError("unsupported_event", method="new/event")) as run):
+                self.assertEqual(worker.main(), 1)
+                self.assertIsInstance(run.call_args.kwargs["journal"], EventJournal)
+            diagnostic = json.loads(stderr.getvalue())
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(records[0]["stage"], 2)
+            self.assertEqual(records[0]["data"], diagnostic)
+
+    def test_compaction_summary_is_recorded_once_and_malformed_items_fail(self):
+        compact = {"id": "compact-1", "type": "contextCompaction"}
+        for stage in (1, 2):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory).resolve() / "events.jsonl"
+                journal = EventJournal(path, 65536, "seat-codex", stage)
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                              event("item/completed", turnId=TURN, item=ANSWER),
+                              event("turn/completed", turn=turn_result("completed", [compact, ANSWER])),
+                              stage=stage, journal=journal)
+                records = [json.loads(line) for line in path.read_text().splitlines()]
+                self.assertEqual([record["data"] for record in records],
+                                 [{"id": "compact-1", "status": "completed", "method": "turn/completed"}])
+        for item in ({"type": "contextCompaction"}, {**compact, "command": "forbidden"}, {**compact, "id": 3}):
+            with self.subTest(item=item), self.assertRaises(worker.WorkerError) as caught:
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}),
+                              event("item/completed", turnId=TURN, item=item))
+            self.assertEqual(caught.exception.error_code, "protocol_error")
+
+    def test_compaction_rejects_invalid_order_and_missing_completion(self):
+        compact = {"id": "compact-1", "type": "contextCompaction"}
+        start = event("item/started", turnId=TURN, item=compact)
+        end = event("item/completed", turnId=TURN, item=compact)
+        for events in ((start, start), (end, end), (end, start),
+                       (start, event("item/completed", turnId=TURN, item=ANSWER),
+                        event("turn/completed", turn=turn_result("completed", [ANSWER])))):
+            with self.subTest(events=events), self.assertRaises(worker.WorkerError) as caught:
+                self.exchange(reply(3, {"turn": turn_result("inProgress")}), *events)
+            self.assertEqual(caught.exception.error_code, "protocol_error")
 
     def test_selected_sources_are_read_by_id_in_both_rounds(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, "cwd", return_value=Path(directory)):

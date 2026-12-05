@@ -18,9 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import antigravity, antigravity_profile
 from council_runtime.common import PreparedCommand, ProcessResult, RouteError, fcntl, state_lock, write_private
 from council_runtime.config import load_config
+from council_runtime.event_journal import EventJournal
 from council_runtime.jobs import read_status
 from council_runtime.protocol import review_prompt, stage1_prompt
-from council_runtime.runner import _invoke, finalize, run_council
+from council_runtime.runner import _invoke, finalize, interrupt_result, run_council
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
 QUESTION = "Review the change and check important minority findings."
@@ -332,6 +333,51 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(record["status"], status)
                 self.assertEqual(record["cleanup_error"], process.cleanup_error)
                 self.assertIn("Cannot verify", record["warnings"][0])
+
+    def test_codex_failure_timeout_and_cancel_keep_completed_journal_evidence(self):
+        for status, stderr in (("error", '{"error_code":"unsupported_event","error_details":{"method":"future/event"}}'),
+                               ("timeout", ""), ("interrupted", "")):
+            with self.subTest(status=status):
+                output = (self.root / f"journal-{status}").resolve()
+                path = output / "events" / "stage-1" / "astra.jsonl"
+                journal = EventJournal(path, 4096, "astra", 1)
+                journal.append("web", {"tool": "web_search", "id": "search-1", "status": "completed", "query": "evidence"})
+                journal.append("read", {"source_id": "source-1", "status": "completed", "start_line": 1, "end_line": 3})
+                journal.append("compaction", {"id": "compact-1", "status": "completed", "method": "turn/completed"})
+                prepared = PreparedCommand([], {}, self.root, metadata={"event_log_path": str(path), "event_limit": 4096},
+                                           keep_raw_output=False)
+                process = ProcessResult("sensitive stdout", stderr, 1, status, 0.5)
+                with patch("council_runtime.runner.run_process", return_value=process):
+                    record = _invoke({"type": "codex_exec"}, {"stage": 1, "participant_id": "astra"},
+                                     prepared, "Review.", {"max_output_bytes": 4096}, {}, None)
+                self.assertEqual(record["status"], status)
+                self.assertEqual(len(record["tool_events"]), 1)
+                self.assertEqual(len(record["source_reads"]), 1)
+                self.assertEqual(len(record["compaction_events"]), 1)
+                self.assertNotIn("sensitive stdout", json.dumps(record))
+                if status == "error":
+                    self.assertEqual(record["error_code"], "unsupported_event")
+                    self.assertEqual(record["error_details"]["method"], "future/event")
+
+    def test_interrupted_recovery_saves_journal_prefix_and_reports_unfinished_tail(self):
+        output = (self.root / "lost-worker").resolve()
+        path = output / "events" / "stage-1" / "astra.jsonl"
+        EventJournal(path, 4096, "astra", 1).append(
+            "web", {"tool": "web_search", "id": "search-1", "status": "completed", "query": "evidence"})
+        with path.open("ab") as stream:
+            stream.write(b'{"unfinished":')
+        result = {"event_journal_limit_bytes": 4096, "configured_participants": ["astra"],
+                  "status": "running", "collection_status": "running", "phase": "stage1",
+                  "chairman": {"status": "pending"}, "stage1": [], "stage2": [], "label_map": {},
+                  "ranking": [], "disagreements": [], "counts": {"answers": 0, "valid_reviews": 0}}
+        recovered = interrupt_result(output, result, "The worker stopped.")
+        record, = recovered["stage1"]
+        self.assertEqual(record["status"], "interrupted")
+        self.assertEqual(record["journal_issue"]["error_code"], "journal_incomplete")
+        self.assertEqual(recovered["counts"]["answers"], 0)
+        self.assertEqual(len(record["tool_events"]), 1)
+        self.assertIn("journal_incomplete", (output / "report.md").read_text())
+        self.assertEqual(len(json.loads((output / "run.json").read_text())["stage1"][0]["tool_events"]), 1)
 
     def _antigravity_and_opencode(self, mismatched_stage=None, *, behavior="ok", third_seat=False, name=None):
         config = self.config("https://example.invalid/v1")

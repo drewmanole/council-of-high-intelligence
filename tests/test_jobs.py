@@ -18,6 +18,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.common import RouteError, run_process, state_lock
 from council_runtime.config import load_config
+from council_runtime.event_journal import EventJournal
 from council_runtime.jobs import fcntl, read_results, read_status, start_job
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -515,6 +516,28 @@ class JobTests(unittest.TestCase):
         self.assertNotIn("report.md", status["artifacts"])
         self.assertEqual(self.cli("results", "--run-dir", self.output), result)
         self.assertFalse((self.output / "state.lock").exists())
+
+    def test_active_status_and_read_only_results_show_journal_without_counting_an_answer(self):
+        output = self.output.resolve()
+        path = output / "events" / "stage-1" / "astra.jsonl"
+        journal = EventJournal(path, 4096, "astra", 1)
+        journal.append("web", {"tool": "web_search", "id": "web-1", "status": "completed", "query": "evidence"})
+        journal.append("failure", {"error_code": "policy_violation", "error_details": {"item_type": "commandExecution"}})
+        result = {"event_journal_limit_bytes": 4096, "configured_participants": ["astra"],
+                  "collection_status": "running", "status": "running", "chairman": {"status": "pending"},
+                  "stage1": [], "stage2": [], "counts": {"answers": 0, "valid_reviews": 0}}
+        job = {"job_status": "running"}
+        original = path.read_bytes()
+        with patch("council_runtime.jobs._read_saved_run", return_value=(job, result, True, None)):
+            status = read_status(output)
+            saved = read_results(output)
+        progress, = status["participant_progress"]
+        self.assertEqual(progress["status"], "running")
+        self.assertEqual(progress["error_code"], "policy_violation")
+        self.assertEqual(len(progress["tool_events"]), 1)
+        self.assertEqual(saved["counts"], result["counts"])
+        self.assertEqual(result["stage1"], [])
+        self.assertEqual(path.read_bytes(), original)
 
     def test_read_only_run_directory_does_not_require_recovery_writes(self):
         self.output.mkdir()

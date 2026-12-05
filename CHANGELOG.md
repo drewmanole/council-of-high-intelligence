@@ -6,6 +6,14 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2026.12.14-beta] - 2026-12-05
+
+### Fixed
+- Accept Codex context compaction events without ending the participant turn.
+- Report unsupported protocol events separately from blocked tool operations.
+- Keep completed Codex web and file reads in private per-round event journals
+  when a participant fails or stops before the final answer.
+
 ## [2026.12.13-beta] - 2026-12-05
 
 ### Changed

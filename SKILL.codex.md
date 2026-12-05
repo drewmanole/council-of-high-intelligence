@@ -251,6 +251,16 @@ run has no worker lock. For that run, require a saved terminal collection
 status and `pipeline_status: awaiting_chairman` before writing a synthesis.
 
 The parent Codex performs verification and synthesis in the current chat.
+For Codex CLI failures, inspect `error_code` and `error_details`. An
+`unsupported_event` means that the adapter cannot handle a protocol event.
+Call an operation forbidden only when the saved code is `policy_violation`.
+Completed operations in an event journal show progress. They do not count as
+an independent answer or a valid ballot. Inspect the saved error if collection
+stops, even when web operations completed.
+If an older run has no structured failure fields, report the saved failure
+without assigning a new cause. Keep its saved answer and ballot counts.
+Do not infer a policy violation from generic error text.
+
 Inspect `run.json`, `report.md`, `initial-context.txt` and `chairman.md`, including
 every saved answer and peer review. Session metadata includes per-stage
 route, timeout or failure status, input hash, label mapping, valid ballot count
