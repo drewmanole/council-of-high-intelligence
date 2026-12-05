@@ -49,7 +49,7 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         if kind != "openai-compatible":
             check = "executable"
             try:
-                command = resolve_command(participant["command"], node_launcher=True)
+                command = resolve_command(participant["command"], node_launcher=kind != "codex_exec")
             except RouteError:
                 raise RouteError("Cannot resolve the selected CLI executable or its interpreter") from None
             selected["command"] = command
@@ -65,15 +65,29 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
 
         check = "route_preparation"
         adapter = adapter_for(participant)
+        if getattr(adapter, "CONTRACT_STATUS", None):
+            checks["policy_contract"] = adapter.CONTRACT_STATUS
         # Prepare the same isolated route used for first opinions. This checks the
         # pinned CLI version and system policy before it reads local credentials.
         # Never start the model command or the HTTP worker returned by prepare().
         adapter.prepare(selected, 1, workspace, state, env, source_env)
         if command is not None:
             checks["cli_version"] = participant["version"]
-        checks["authorization_source"] = "available_locally"
-        checks["first_opinion_tools"] = sorted(getattr(adapter, "READ_TOOLS", ()))
-        checks["peer_review_tools"] = []
+        web_search = participant.get("web_search", False)
+        web_tools = {"opencode": ["webfetch", "websearch"], "antigravity": ["search_web"],
+                     "codex_exec": ["web_search"]}.get(kind, []) if web_search else []
+        checks["web_search"] = web_search
+        checks["web_tools"] = web_tools
+        checks["first_opinion_tools"] = sorted(set(getattr(adapter, "READ_TOOLS", ())) | set(web_tools))
+        if kind == "antigravity":
+            checks["authorization_source"] = "profile_available_locally"
+            checks["peer_review_tool_execution"] = "managed_hook_scoped" if web_search else "denied_by_managed_hook"
+        elif kind == "codex_exec":
+            checks["authorization_source"] = "chatgpt_login_available_locally"
+            checks["peer_review_tool_execution"] = "hosted_web_only" if web_search else "environment_disabled"
+        else:
+            checks["authorization_source"] = "available_locally"
+            checks["peer_review_tools"] = web_tools
         record["status"] = "ready"
     except RouteError as error:
         record.update(failed_check=check, error=str(error))

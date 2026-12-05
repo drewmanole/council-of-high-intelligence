@@ -11,7 +11,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.common import RouteError  # noqa: E402
 from council_runtime.config import load_config  # noqa: E402
-from council_runtime.gemini import VERSION as GEMINI_VERSION, MODEL as GEMINI_MODEL  # noqa: E402
+from council_runtime.gemini import VERSION as GEMINI_VERSION  # noqa: E402
+
+GEMINI_MODEL = "fixture-gemini-model"
 from council_runtime.opencode import VERSION as OPENCODE_VERSION  # noqa: E402
 
 
@@ -57,12 +59,42 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config["limits"]["max_snapshot_bytes"], 50_000_000)
         self.assertEqual(config["participants"][0]["auth"], {"mode": "env", "env": "ALPHA_KEY"})
 
+    def test_review_repair_is_opt_in_and_accepts_one_request_only(self):
+        self.assertEqual(self.load(valid_config())["review_repair"], {"max_requests": 0})
+        for count in (0, 1):
+            config = valid_config()
+            config["review_repair"] = {"max_requests": count}
+            self.assertEqual(self.load(config)["review_repair"], {"max_requests": count})
+        for value in (None, [], {}, {"max_requests": True}, {"max_requests": 2},
+                      {"max_requests": -1}, {"max_requests": 1, "model": "other"}):
+            config = valid_config()
+            config["review_repair"] = value
+            with self.subTest(value=value), self.assertRaises(RouteError):
+                self.load(config)
+
     def test_valid_cli_config_does_not_require_binary_or_credentials_yet(self):
         config = valid_config()
         config["participants"] = [cli_seat("gemini"), cli_seat("opencode")]
         with patch("council_runtime.gemini.prepare", side_effect=AssertionError("no invocation")), \
                 patch("council_runtime.opencode.prepare", side_effect=AssertionError("no invocation")):
             self.assertEqual(len(self.load(config)["participants"]), 2)
+
+    def test_web_search_requires_a_boolean_and_a_supported_route(self):
+        for value in ("true", 1, None, []):
+            config = valid_config()
+            config["participants"][0]["web_search"] = value
+            with self.assertRaises(RouteError):
+                self.load(config)
+        config = valid_config()
+        config["participants"][0]["web_search"] = True
+        with self.assertRaises(RouteError):
+            self.load(config)
+        config["participants"] = [cli_seat("opencode"), cli_seat("gemini")]
+        config["participants"][0]["web_search"] = True
+        self.assertTrue(self.load(config)["participants"][0]["web_search"])
+        config["participants"][1]["web_search"] = True
+        with self.assertRaises(RouteError):
+            self.load(config)
 
     def test_missing_or_unknown_top_level_fields_and_wrong_schema_types(self):
         for value in [True, 1.0, "1", None, 2]:

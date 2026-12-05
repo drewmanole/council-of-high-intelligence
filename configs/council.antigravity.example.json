@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "chairman": {"type": "codex-chat"},
+  "participants": [
+    {
+      "id": "seat-google-antigravity",
+      "type": "antigravity",
+      "command": ["/absolute/path/to/agy"],
+      "version": "1.5.23",
+      "model": "replace-with-a-model-slug-from-agy-models",
+      "auth": {"mode": "google_subscription", "profile_home": "/absolute/path/to/agy-profile"},
+      "timeout_seconds": 240
+    },
+    {
+      "id": "seat-venice-kimi",
+      "type": "opencode",
+      "command": ["opencode"],
+      "version": "2.4.4",
+      "model": "venice/kimi-k3-1-pro",
+      "auth": {
+        "mode": "opencode_db",
+        "path": "~/.local/share/opencode/opencode.db",
+        "credential_id": "cred_REPLACE_WITH_YOUR_VENICE_CREDENTIAL_ID"
+      },
+      "timeout_seconds": 240
+    }
+  ]
+}

@@ -11,11 +11,14 @@ from urllib.parse import urlsplit
 from .common import RouteError
 
 
-ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "openai-compatible": "api"}
-COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases"}
+ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
+            "codex_exec": "codex_exec", "openai-compatible": "api"}
+COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases", "web_search"}
 EXTRA_FIELDS = {
     "opencode": {"command", "version"},
     "gemini": {"command", "version"},
+    "antigravity": {"command", "version"},
+    "codex_exec": {"command", "version", "reasoning_effort"},
     "openai-compatible": {"base_url", "allow_http_loopback", "max_tokens"},
 }
 
@@ -71,12 +74,21 @@ def load_config(path: Path) -> dict:
                             parse_constant=lambda value: (_ for _ in ()).throw(RouteError("Non-finite JSON number")))
     except (OSError, ValueError) as exc:
         raise RouteError(f"Cannot read JSON configuration: {type(exc).__name__}") from None
-    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits"}:
+    return validate_config(config)
+
+
+def validate_config(config: dict) -> dict:
+    """Validate programmatic input and return a configuration with limits."""
+    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair"}:
         raise RouteError("Unknown configuration fields")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise RouteError("schema_version must be 1")
     if config.get("chairman", {"type": "codex-chat"}) != {"type": "codex-chat"}:
         raise RouteError("This minimal runtime supports chairman.type=codex-chat only")
+    repair = config.get("review_repair", {"max_requests": 0})
+    if (not isinstance(repair, dict) or set(repair) != {"max_requests"}
+            or type(repair["max_requests"]) is not int or repair["max_requests"] not in (0, 1)):
+        raise RouteError("review_repair must contain max_requests with the integer 0 or 1")
     participants = config.get("participants")
     if not isinstance(participants, list) or not 2 <= len(participants) <= 12:
         raise RouteError("Configure between 2 and 12 explicit participants")
@@ -86,9 +98,13 @@ def load_config(path: Path) -> dict:
             raise RouteError("Each participant must be an object")
         kind = participant.get("type")
         if not isinstance(kind, str) or kind not in ADAPTERS:
-            raise RouteError("Unsupported participant type; use opencode, gemini or openai-compatible")
+            raise RouteError("Unsupported participant type. Select opencode, gemini, antigravity, codex_exec or openai-compatible.")
         if set(participant) - COMMON_FIELDS - EXTRA_FIELDS[kind]:
             raise RouteError(f"Unknown participant fields for {kind}")
+        if type(participant.get("web_search", False)) is not bool:
+            raise RouteError("web_search must be a boolean")
+        if participant.get("web_search", False) and kind not in {"opencode", "antigravity", "codex_exec"}:
+            raise RouteError("Web search requires an OpenCode, Antigravity, or Codex CLI route")
         pid = participant.get("id", "")
         if not isinstance(pid, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{2,63}", pid) or pid in identifiers:
             raise RouteError("Participant ids must be distinct lowercase names (3-64 characters)")
@@ -123,19 +139,22 @@ def load_config(path: Path) -> dict:
                 raise RouteError("CLI command must be a nonempty argv array")
             if any(argument.startswith("-") for argument in command[1:]):
                 raise RouteError("Command prefixes cannot contain CLI flags; the adapter owns routing and policy flags")
-            if not isinstance(participant.get("version"), str) or not re.fullmatch(r"\d+\.\d+\.\d+", participant["version"]):
+            if kind != "codex_exec" and (
+                    not isinstance(participant.get("version"), str)
+                    or not re.fullmatch(r"\d+\.\d+\.\d+", participant["version"])):
                 raise RouteError("CLI version must be pinned to an exact stable version")
         try:
             adapter_for(participant).validate(participant)
         except (TypeError, ValueError, AttributeError):
             raise RouteError(f"Malformed {kind} route configuration") from None
-    limits = config.setdefault("limits", {})
+    limits = config.get("limits", {})
     defaults = {"max_context_bytes": 1_000_000, "max_file_bytes": 2_000_000,
                 "max_snapshot_bytes": 50_000_000, "max_output_bytes": 4 * 1024 * 1024}
     if not isinstance(limits, dict) or set(limits) - defaults.keys():
         raise RouteError("Unknown limits")
+    normalized_limits = dict(limits)
     for name, default in defaults.items():
-        value = limits.setdefault(name, default)
+        value = normalized_limits.setdefault(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 100_000_000:
             raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
-    return config
+    return dict(config, limits=normalized_limits, review_repair=dict(repair))

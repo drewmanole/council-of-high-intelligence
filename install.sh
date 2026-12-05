@@ -264,7 +264,11 @@ if [[ "${INSTALL_CODEX}" == true ]]; then
     run_cmd install -m 0644 "${doc_file}" "${CODEX_DOCS_DEST_DIR}/"
   done
   run_cmd install -m 0644 "${SCRIPT_DIR}/LICENSE" "${SCRIPT_DIR}/NOTICE.md" "${CODEX_SKILL_DEST_DIR}/"
-  run_cmd install -m 0644 "${SCRIPT_DIR}/configs/council.local.example.json" "${SCRIPT_DIR}/configs/council.api.example.json" "${CODEX_CONFIGS_DEST_DIR}/"
+  run_cmd install -m 0644 \
+    "${SCRIPT_DIR}/configs/council.local.example.json" \
+    "${SCRIPT_DIR}/configs/council.api.example.json" \
+    "${SCRIPT_DIR}/configs/council.antigravity.example.json" \
+    "${CODEX_CONFIGS_DEST_DIR}/"
 
   codex_configs_installed=0
   if [[ "$COPY_CONFIGS" == true ]]; then

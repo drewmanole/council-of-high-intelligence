@@ -135,6 +135,70 @@ class OpenCodeTests(unittest.TestCase):
         self.assertEqual(result.observed_models, [])
         self.assertTrue(result.warnings)
 
+    def test_final_message_is_separate_from_commentary(self):
+        path = Path(__file__).parent / "fixtures" / "opencode-review-commentary.ndjson"
+        parsed = opencode.parse(path.read_text(), participant()["model"], 2, web_search=True)
+        self.assertEqual(parsed.commentary, ["I will check the source evidence."])
+        self.assertEqual(json.loads(parsed.text)["ranked_critiques"][-1]["label"], "Response C")
+        self.assertEqual(len(parsed.tools), 1)
+        self.assertEqual(parsed.tools[0]["tool"], "websearch")
+
+    def test_unidentified_stream_uses_step_boundaries_for_final_text(self):
+        parsed = opencode.parse(response(
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "I will inspect the source."}},
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "Final "}},
+            {"type": "text", "part": {"text": "answer."}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ), participant()["model"], 1)
+        self.assertEqual(parsed.text, "Final answer.")
+        self.assertEqual(parsed.commentary, ["I will inspect the source."])
+
+    def test_identified_stream_rejects_mixed_sessions_and_message_shapes(self):
+        def event(kind, message="message-1", session="session-1", **part):
+            return {"type": kind, "sessionID": session,
+                    "part": {"sessionID": session, "messageID": message, **part}}
+        valid = [event("step_start"), event("text", text="Final answer."), event("step_finish", reason="stop")]
+        streams = [
+            [valid[0], event("text", session="session-2", text="Wrong session."), valid[2]],
+            [valid[0], event("text", message="message-2", text="Wrong message."), valid[2]],
+            [{"type": "retry", "sessionID": "session-2", "part": {}}, *valid],
+            [valid[0], {"type": "text", "part": {"text": "Missing identity."}}, valid[2]],
+            [{"type": "text", "part": {"text": "Missing identity."}}, *valid],
+            [valid[0], {**event("text", text="Mismatch."), "sessionID": "session-2"}, valid[2]],
+            [*valid, event("text", text="After stop.")],
+            [valid[0], event("step_finish", reason="tool-calls"), event("step_start"),
+             event("text", text="Reused message."), valid[2]],
+        ]
+        for events in streams:
+            with self.subTest(events=events), self.assertRaises(RouteError):
+                opencode.parse(response(*events), participant()["model"], 1)
+
+    def test_intermediate_forbidden_tool_is_not_hidden_by_final_message_selection(self):
+        events = [
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "I will run a command."}},
+            {"type": "tool_use", "part": {"tool": "shell", "state": {"status": "completed"}}},
+            {"type": "step_finish", "part": {"reason": "tool-calls"}},
+            {"type": "step_start", "part": {}},
+            {"type": "text", "part": {"text": "Final answer."}},
+            {"type": "step_finish", "part": {"reason": "stop"}},
+        ]
+        with self.assertRaisesRegex(RouteError, "forbidden tool completed"):
+            opencode.parse(response(*events), participant()["model"], 1)
+
+    def test_empty_final_message_cannot_use_earlier_commentary_as_answer(self):
+        with self.assertRaisesRegex(RouteError, "empty"):
+            opencode.parse(response(
+                {"type": "step_start", "part": {}},
+                {"type": "text", "part": {"text": "An intermediate remark."}},
+                {"type": "step_finish", "part": {"reason": "tool-calls"}},
+                {"type": "step_start", "part": {}},
+                {"type": "step_finish", "part": {"reason": "stop"}},
+            ), participant()["model"], 2)
+
     def test_errors_invalid_json_incomplete_and_forbidden_tool_fail(self):
         valid_tail = response({"type": "text", "part": {"text": "answer"}},
                               {"type": "step_finish", "part": {"reason": "stop"}})
@@ -151,6 +215,78 @@ class OpenCodeTests(unittest.TestCase):
         with self.assertRaises(RouteError):
             opencode.parse(response({"type": "tool_use", "part": {"tool": "read", "state": {"status": "completed"}}})
                            + "\n" + valid_tail, "venice/kimi-k3-1-pro", 2)
+
+    def test_source_log_confirms_only_complete_lines_in_returned_page(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            (workspace / "selected.txt").write_text("One\nTwo\nThree\n", encoding="utf-8")
+            model = participant()["model"]
+            read = {"status": "completed", "input": {"path": "selected.txt", "offset": 2, "limit": 10}}
+            for output, evidence in (
+                ("Read file selected.txt, lines 2-3\n2: Two\n3: Three", {"start_line": 2, "end_line": 3}),
+                ("Read file selected.txt, lines 2-3\n2: Two", {}),
+                ("Read file selected.txt, line 2\n2: [line is too long]", {}),
+            ):
+                with self.subTest(output=output):
+                    parsed = opencode.parse(response(
+                        {"type": "tool_use", "part": {"tool": "read", "state": {**read, "output": output}}},
+                        {"type": "text", "part": {"text": "answer"}},
+                        {"type": "step_finish", "part": {"reason": "stop"}},
+                    ), model, 2, workspace=workspace, source_paths={"selected.txt": "M001"})
+                    self.assertEqual(parsed.tools, [{"source_id": "M001", "status": "completed", **evidence}])
+
+    def test_source_log_rejects_a_successful_read_outside_allowlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            (workspace / "other.txt").write_text("Unselected text\n", encoding="utf-8")
+            state = {"status": "completed", "input": {"path": "other.txt"}, "output": "Unselected text"}
+            with self.assertRaisesRegex(RouteError, "outside the selected source files"):
+                opencode.parse(response(
+                    {"type": "tool_use", "part": {"tool": "read", "state": state}},
+                    {"type": "text", "part": {"text": "answer"}},
+                    {"type": "step_finish", "part": {"reason": "stop"}},
+                ), participant()["model"], 1, workspace=workspace, source_paths={"selected.txt": "M001"})
+
+    def test_web_tools_are_opt_in_in_both_rounds(self):
+        for stage in (1, 2):
+            for sources in (None, ("materials/M001.txt",)):
+                with self.subTest(stage=stage, sources=sources):
+                    cfg = opencode.configuration(participant()["model"], stage,
+                                                 source_paths=sources, web_search=True)
+                    self.assertEqual(cfg["websearch"], {"provider": "exa"})
+                    permissions = cfg["permissions"]
+                    for tool in opencode.WEB_TOOLS:
+                        self.assertIn({"action": tool, "resource": "*", "effect": "allow"}, permissions)
+                    self.assertFalse(any(p["effect"] == "allow" and p["action"] in {"shell", "write"}
+                                         for p in permissions))
+                    policies = cfg["policies"]
+                    self.assertIn({"action": "websearch.use", "resource": "exa", "effect": "allow"}, policies)
+                    self.assertIn({"action": "integration.connect", "resource": "*", "effect": "deny"}, policies)
+                    cfg = opencode.configuration(participant()["model"], stage, source_paths=sources)
+                    self.assertFalse(cfg["websearch"])
+                    self.assertFalse(any(p["action"] in opencode.WEB_TOOLS and p["effect"] == "allow"
+                                         for p in cfg["permissions"]))
+
+    def test_web_events_are_audited_without_source_coverage(self):
+        for stage in (1, 2):
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp).resolve()
+                events = response(
+                    {"type": "tool_use", "part": {"tool": "websearch", "state": {
+                        "status": "completed", "input": {"query": "public query"}, "output": "Page text"}}},
+                    {"type": "tool_use", "part": {"tool": "webfetch", "state": {
+                        "status": "error", "input": {"url": "https://example.org/"}}}},
+                    {"type": "text", "part": {"text": "Answer"}},
+                    {"type": "step_finish", "part": {"reason": "stop"}},
+                )
+                parsed = opencode.parse(events, participant()["model"], stage, workspace=workspace,
+                                        source_paths={"materials/M001.txt": "M001"}, web_search=True)
+                self.assertEqual(parsed.tools, [
+                    {"tool": "websearch", "status": "completed", "query": "public query", "provider": "exa"},
+                    {"tool": "webfetch", "status": "failed", "url": "https://example.org/"},
+                ])
+                with self.assertRaises(RouteError):
+                    opencode.parse(events, participant()["model"], stage)
 
     def test_managed_config_rejected_before_any_request(self):
         with patch.object(opencode.sys, "platform", "darwin"), patch.object(opencode.Path, "exists", return_value=True):

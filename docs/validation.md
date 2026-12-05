@@ -3,6 +3,8 @@
 This report records checks of the original local fork before the macOS beta.
 Its test results apply to that revision. See [the local guide](local-codex.md)
 for current use and validation limits.
+See [background collection validation](durable-council-validation.md) for the
+new lifecycle tests and Antigravity verification limits.
 
 ## Source provenance
 

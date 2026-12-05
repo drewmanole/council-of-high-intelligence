@@ -96,9 +96,9 @@ outrank user configuration, so their presence produces an explicit error.
 Stage 1 uses both ordered `permissions` and hard `policies`: deny everything,
 then allow only `read`, `grep`, and `glob`; explicitly deny
 `external_directory`. `tool.use` policies remain effective after saved
-approvals or agent permissions. MCP, external plugins, skills, web search and
-new integration connections are denied. Only the Venice provider/integration
-is allowed. LSP, formatters, snapshots, sharing and automations are disabled.
+approvals or agent permissions. MCP, external plugins, skills and new integration connections are denied.
+Web tools are denied unless the participant has `web_search: true`. Only the Venice model provider is allowed. The Exa search integration is
+also allowed when web search is enabled. LSP, formatters, snapshots, sharing and automations are disabled.
 
 OpenCode checks an external path before reading or searching it. The
 `external_directory` denial blocks `..` traversal and absolute paths outside
@@ -107,9 +107,12 @@ internal, the adapter rejects a snapshot with `.git` in it or any ancestor.
 The runner supplies a fresh copy without symlinks, Git metadata or executable
 project configuration. The source repository is not the CLI working directory.
 
-Stage 2 uses a new empty working directory and fresh private state; all tool
-permissions and `tool.use` are denied. The model receives the prepared prompt
-and anonymous candidate answers through stdin, with no previous session.
+With web search disabled, a normal Stage 2 uses an empty working directory
+and denies all tools.
+In selected-file mode, both rounds restrict local `read` to the listed
+snapshot paths. Council checks the observed read paths and records confirmed line
+ranges. It discards the raw OpenCode stream in this mode. The second round
+uses a fresh session and receives the prompt and anonymous answers on stdin.
 
 Hidden `title`, `summary`, and `compaction` agents are disabled; the title is
 provided explicitly. Automatic and background compaction and warming are off.
@@ -117,6 +120,33 @@ This removes auxiliary model requests. A vendor failure cannot select another
 provider, model, credential, or billing route. Native transient retries, if
 performed by OpenCode, remain on the selected route and are bounded by the
 runner's overall timeout; they are visible as NDJSON retry events.
+
+## Optional web research
+
+Set `web_search` to `true` on this participant to allow the native `websearch`
+and `webfetch` tools in both rounds. Local file permissions do not expand.
+Write, shell, new integration connections, MCP tools and project plugins stay
+denied. Web responses are untrusted source material. The system instruction
+requires public search terms and source links, and prohibits private source
+text or credentials in queries and URLs.
+
+The generated configuration explicitly selects the built-in `exa` search
+provider. Search queries go to `https://mcp.exa.ai/mcp`. The pinned provider
+implementation supports requests without an API key. Council imports no Exa
+credentials and selects no other provider after an error. Service availability
+and rate limits can cause a search to fail. The Venice key continues to go
+only to the configured Venice endpoint. Native `webfetch` reads HTTP or HTTPS
+pages and checks redirect destinations against its URL permissions.
+
+Council records the web tool, query or URL, completion status and selected
+search provider in the route transcript. Web calls do not count as confirmed
+local source reads. A search error does not establish that the model researched
+the web. Inspect the tool events and source links in the answer.
+
+The contract was checked against the pinned source files
+[`websearch.ts`](https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/tool/plugin/websearch.ts),
+[`webfetch.ts`](https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/tool/plugin/webfetch.ts)
+and the [Exa provider](https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/plugin/websearch/exa.ts).
 
 ## Checks and their limits
 
@@ -129,7 +159,7 @@ fixture key. No live Venice authorization or paid model was used.
 The native probe checks the actual tools exposed to the fake model; successful
 read/grep/glob; rejected external reads/searches; forced shell/write attempts;
 ignored hostile project configuration/plugin; unchanged snapshot contents;
-zero tools in stage 2; exact `kimi-k3-1-pro` on every HTTP request; and failure
+zero tools in stage 2 with web search disabled; exact `kimi-k3-1-pro` on every HTTP request; and failure
 of an unknown selected model without provider fallback.
 
 Commands used during implementation:
@@ -172,3 +202,18 @@ sandbox for an untrusted or replaced OpenCode executable.
 - [Bundled model catalog](https://github.com/anomalyco/opencode/blob/5b84793faccfc258d866080ae3d9bdc3586c6ae9/packages/core/src/models-dev/snapshot.txt)
 - [Current permissions documentation](https://opencode.ai/docs/permissions/)
 - [Current policy documentation](https://opencode.ai/docs/policies/)
+
+The web-mode native check uses OpenCode 2.4.4 with a local model server and
+a local HTTP page. In both rounds it confirms that `websearch` and `webfetch`
+are exposed, page fetch succeeds, selected files can be read, and outside file
+reads, write and shell calls fail. Search event parsing has fixture checks.
+The public Exa search endpoint was not called in these checks.
+
+## Final answer selection
+
+The adapter groups visible text by assistant message ID. It uses only the message
+that ends with `step_finish.reason = "stop"` as the final answer. Intermediate
+visible messages remain in `commentary`. Reasoning text is not added to the answer.
+All observed tool events still pass policy checks, including events before the
+final message. Message IDs and session IDs must remain consistent. Identifierless
+local fixtures use step boundaries and cannot mix with identified messages.

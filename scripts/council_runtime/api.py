@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .common import ParsedResponse, PreparedCommand, RouteError, write_private
+from .common import ParsedResponse, PreparedCommand, RouteError, check_cancelled, write_private
 
 
 def validate(participant: dict) -> None:
@@ -29,7 +29,8 @@ def validate(participant: dict) -> None:
 
 
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
-            base_env: dict[str, str], source_env: dict[str, str]) -> PreparedCommand:
+            base_env: dict[str, str], source_env: dict[str, str], *, cancel_event=None) -> PreparedCommand:
+    check_cancelled(cancel_event)
     validate(participant)
     key = source_env.get(participant["auth"]["env"], "")
     if not isinstance(key, str) or not key.strip():

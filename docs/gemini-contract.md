@@ -49,37 +49,28 @@ OAuth and API-key modes are separate configurations, never fallback candidates.
 AI-credit overages. An explicitly selected API key uses that key's billing as
 usual.
 
-## Why the model restriction exists
+## Explicit model selection
 
-This minimal adapter intentionally supports only **`gemini-3.8-flash`**.
-`--model` alone is insufficient to promise no model substitution in this CLI.
-Auto and Gemini 3 model families have availability chains; preview IDs can be
-rewritten when access differs; helper roles have independent model aliases.
+The participant's `model` field supplies the model ID. The adapter has no
+default model or model allowlist. Automatic routing selectors such as `auto`,
+`pro`, and `flash` are rejected. The account and provider must support the
+selected model. An unavailable model fails that participant.
 
-The adapter enables the documented dynamic model configuration and replaces all
-availability chains (`preview`, `auto-preview`, `default`, `auto-default`,
-`lite`) with a single `gemini-3.8-flash` entry. That entry is also its own
-last-resort model and has `maxAttempts: 1`; all fallback actions require a prompt,
-which headless execution cannot grant. Its explicit model-ID resolution is the
-same ID with no conditional rewrites. The complete internal alias table points
-to the same model, and alias overrides are removed. It never enters plan mode,
-which otherwise changes fallback actions to silent. Thus neither quota handling
-nor an internal helper has a configured alternative model.
+A `--model` flag alone does not prevent upstream model substitution. The
+adapter enables dynamic model configuration and replaces all availability
+chains (`preview`, `auto-preview`, `default`, `auto-default`, `lite`) with a
+single entry for the selected model. The same entry is its last-resort model
+and has `maxAttempts: 1`. All fallback actions require a prompt, which headless
+execution cannot grant. The explicit model-ID resolution returns that same ID
+without conditional rewrites. The internal alias table and classifier
+resolutions point to the selected model. The selected ID also gets its own
+alias entry. Other alias overrides are removed. Plan mode is disabled.
 
-`gemini-3.8-flash` has a stable, non-preview definition in the pinned CLI and is
-not subject to the CLI's preview-access downgrade. The adapter deliberately
-rejects `gemini-2.5-pro`: Google's December 1, 2026 deprecation route redirects
-that API name to another model. See the official
-[deprecation schedule](https://ai.google.dev/gemini-api/docs/deprecations) and
-[changelog](https://ai.google.dev/gemini-api/docs/changelog).
-
-Output is additionally rejected if `stats.models` contains any other ID or no
-model evidence. Those statistics describe the CLI's requested model; they are
-not independent attestation of provider internals. This check supplements the
-pre-request singleton configuration. The adapter does not claim that the model
-is available to every OAuth account. An unavailable model fails the seat.
-Supporting another model or CLI version requires a new contract audit; it cannot
-be enabled simply by changing the example's model string.
+Output is rejected if `stats.models` contains another ID or no model evidence.
+These statistics describe the CLI's requested model. They cannot establish
+which model the upstream provider executes behind an API ID. A configuration
+change selects another model without a code change. The CLI version remains
+pinned to the checked routing and tool contract.
 
 ## Invocation and tool enforcement
 
@@ -132,15 +123,13 @@ Any reported forbidden tool, context-only-stage tool attempt, file mutation,
 missing model evidence, provider error or incomplete-turn warning excludes that
 answer. The coordinator captures stdout/stderr, timeout, exit code and route.
 
-## Why Antigravity is not enabled
+## Separate Antigravity route
 
-Official Antigravity CLI now documents `agy -p`, explicit `--model`, JSON output
-and permission rules. However, the audited public contract places permissions
-in a shared global settings file and does not establish a sufficient independent
-per-run settings/authentication override for this adapter. `--mode plan` alone
-is not accepted as enforcement. This implementation therefore explicitly uses
-Gemini CLI; it does not silently translate `agy` to `gemini`. A future agy
-adapter needs its own isolation, auth/billing and tool-contract verification.
+The `antigravity` adapter runs both rounds with the official `agy 1.5.23`
+binary and a dedicated Google account profile. It limits reads to the snapshot
+in the first round and denies all tool calls in peer review. The adapter keeps
+the selected model and sign-in method. See the
+[Antigravity contract](antigravity-contract.md) for setup and validation.
 
 ## Evidence and test scope
 

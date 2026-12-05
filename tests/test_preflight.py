@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime import gemini, opencode
+from council_runtime import antigravity, gemini, opencode
+from council_runtime.common import PreparedCommand, RouteError
 from council_runtime.preflight import preflight
 
 
@@ -23,7 +24,7 @@ def launcher(path: Path, body: str) -> str:
 
 def gemini_seat(command: str) -> dict:
     return {"id": "google", "type": "gemini", "command": [command], "version": gemini.VERSION,
-            "model": gemini.MODEL, "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
+            "model": "fixture-google-model", "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
 
 
 def api_seat() -> dict:
@@ -107,6 +108,41 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(route["status"], "unavailable")
             self.assertIn("Missing API credential", route["error"])
         self.assertNotIn("unselected-key", json.dumps(result))
+
+    def test_antigravity_checks_profile_without_claiming_empty_tool_list_or_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable = launcher(root / "agy", "#!/bin/sh\nexit 8\n")
+            participant = {"id": "agy", "type": "antigravity", "command": [executable],
+                           "version": antigravity.VERSION, "model": "fixture-model",
+                           "auth": {"mode": "google_subscription"}}
+            prepared = PreparedCommand([executable], {}, root, keep_raw_output=False)
+            with (patch.object(antigravity, "prepare", return_value=prepared) as prepare,
+                  patch("council_runtime.common.subprocess.Popen", side_effect=AssertionError("No provider call"))):
+                result = preflight({"participants": [participant]}, {})
+
+        prepare.assert_called_once()
+        self.assertEqual(result["provider_calls"], 0)
+        route = result["participants"][0]
+        self.assertEqual(route["provider_authorization"], "not_checked")
+        self.assertEqual(route["status"], "ready")
+        self.assertEqual(route["checks"]["authorization_source"], "profile_available_locally")
+        self.assertEqual(route["checks"]["peer_review_tool_execution"], "denied_by_managed_hook")
+        self.assertNotIn("peer_review_tools", route["checks"])
+
+    def test_unavailable_keychain_only_blocks_antigravity(self):
+        participant = {"id": "agy", "type": "antigravity", "command": [sys.executable],
+                       "version": antigravity.VERSION, "model": "fixture-model",
+                       "auth": {"mode": "google_subscription"}}
+        api_participant = api_seat()
+        with patch.object(antigravity, "prepare", side_effect=RouteError("Cannot find the default macOS Keychain.")):
+            result = preflight({"participants": [participant, api_participant]}, {"SELECTED_API_KEY": "fixture"})
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["provider_calls"], 0)
+        agy, api = result["participants"]
+        self.assertEqual(agy["status"], "unavailable")
+        self.assertIn("Keychain", agy["error"])
+        self.assertEqual(api["status"], "ready")
 
 
 if __name__ == "__main__":
