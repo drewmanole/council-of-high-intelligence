@@ -54,7 +54,11 @@ The source IDs are:
 Use the exact exported source IDs. Include `question` and `materials` in each
 reviewed-source list even if a source is empty. Review all saved sources, not
 only the sources cited by the preferred recommendation. Event journals show
-recorded progress; they do not supply a completed participant answer.
+recorded progress; they do not supply a completed participant answer. A selected-file
+manifest is not the file content. Give the reviewer the selected original files
+when they remain available, and check their bytes against the saved hashes.
+Disclose missing files or changed bytes. Do not claim full source verification
+from a manifest or from a participant's assertion alone.
 
 ## Candidate files
 
@@ -148,8 +152,8 @@ The reviewer must check:
 6. Coverage and verification records reflect the complete report, not only its
    short recommendation.
 
-The reviewer writes `fidelity.json`. Use its actual native Codex chat ID as
-`reviewer_id`. It computes SHA-256 values from the exact bytes of the three
+The reviewer writes `fidelity.json`. Use its actual native Codex agent identifier as
+`reviewer_id`: the chat UUID if the host provides one, or its canonical agent path. It computes SHA-256 values from the exact bytes of the three
 candidate files. It copies `collection_sha256` from the source export.
 
 ```json

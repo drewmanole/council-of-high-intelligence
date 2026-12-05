@@ -100,12 +100,14 @@ class SynthesisTests(unittest.TestCase):
             self.assert_pending()
 
     def test_collection_verification_and_coverage_changes_require_new_review(self):
-        for name in ("collection", "verification", "coverage"):
+        for name in ("collection", "source_manifest", "verification", "coverage"):
             with self.subTest(name=name):
                 original = {path: path.read_bytes() for path in
                             (self.run / "run.json", self.verification, self.coverage)}
                 if name == "collection":
                     self.update(self.run / "run.json", lambda x: x["stage2"][0].update(text="Changed peer evidence."))
+                elif name == "source_manifest":
+                    self.update(self.run / "run.json", lambda x: x.update(source_files=[{"id": "M001", "sha256": "changed"}]))
                 elif name == "verification":
                     self.verification.write_text(self.verification.read_text() + "\n")
                 else:

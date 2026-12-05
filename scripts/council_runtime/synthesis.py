@@ -22,9 +22,9 @@ def source_bundle(result: dict, context: str) -> dict:
             if isinstance(row.get("text"), str) and row["text"].strip():
                 sources.append({"id": f"stage{stage}/{row['participant_id']}",
                                 "status": row.get("status"), "text": row["text"]})
-    basis = {key: result.get(key) for key in
-             ("question", "context_sha256", "stage1", "stage2", "counts", "disagreements", "collection_status")}
-    basis["context"] = context
+    basis = {key: value for key, value in result.items()
+             if key not in {"chairman", "pipeline_status", "updated_at"}}
+    basis["initial_context"] = context
     encoded = json.dumps(basis, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return {"schema_version": 1, "collection_sha256": hashlib.sha256(encoded).hexdigest(), "sources": sources}
 
