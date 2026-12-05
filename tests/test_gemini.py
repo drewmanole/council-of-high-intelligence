@@ -16,16 +16,19 @@ from council_runtime.common import RouteError, clean_environment, redact, run_pr
 from council_runtime.protocol import stage1_prompt, review_prompt
 
 
+
+MODEL = "fixture-gemini-model"
+
 def participant(command=None):
     return {"id": "google", "type": "gemini", "command": command or ["gemini"],
-            "version": gemini.VERSION, "model": gemini.MODEL,
+            "version": gemini.VERSION, "model": MODEL,
             "auth": {"mode": "api_key", "env": "TEST_GOOGLE_KEY"}}
 
 
 def output(**changes):
     result = {
         "response": "Answer", "stats": {
-            "models": {gemini.MODEL: {"api": {"totalRequests": 1}}},
+            "models": {MODEL: {"api": {"totalRequests": 1}}},
             "tools": {"totalCalls": 0, "byName": {}},
             "files": {"totalLinesAdded": 0, "totalLinesRemoved": 0},
         },
@@ -37,7 +40,7 @@ def output(**changes):
 class GeminiAdapterTests(unittest.TestCase):
     def test_rejects_unverified_version_and_model_before_launch(self):
         for key, value in (("version", "0.73.0"), ("model", "auto"),
-                           ("model", "gemini-3.1-pro-preview"),
+                           ("model", "bad model id"),
                            ("command", ["gemini", "--yolo"])):
             with self.subTest(key=key, value=value):
                 p = participant()
@@ -60,7 +63,7 @@ class GeminiAdapterTests(unittest.TestCase):
             self.assertEqual(prepared.env["GEMINI_API_KEY"], "dummy-selected-key")
             self.assertNotIn("GOOGLE_GEMINI_BASE_URL", prepared.env)
             self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", prepared.env)
-            self.assertEqual(prepared.argv[prepared.argv.index("--model") + 1], gemini.MODEL)
+            self.assertEqual(prepared.argv[prepared.argv.index("--model") + 1], MODEL)
             self.assertEqual(prepared.argv[prepared.argv.index("--prompt") + 1], "")
             settings = json.loads((Path(prepared.env["GEMINI_CLI_HOME"]) / ".gemini/settings.json").read_text())
             self.assertEqual(set(settings["tools"]["core"]), set(gemini.READ_TOOLS))
@@ -68,18 +71,49 @@ class GeminiAdapterTests(unittest.TestCase):
             self.assertFalse(settings["hooksConfig"]["enabled"])
             self.assertTrue(settings["experimental"]["dynamicModelConfiguration"])
             self.assertEqual({x["modelConfig"]["model"] for x in settings["modelConfigs"]["aliases"].values()},
-                             {gemini.MODEL})
+                             {MODEL})
             self.assertEqual(settings["modelConfigs"]["overrides"], [])
             for chain in settings["modelConfigs"]["modelChains"].values():
                 self.assertEqual(len(chain), 1)
-                self.assertEqual(chain[0]["model"], gemini.MODEL)
+                self.assertEqual(chain[0]["model"], MODEL)
                 self.assertTrue(chain[0]["isLastResort"])
                 self.assertEqual(set(chain[0]["actions"].values()), {"prompt"})
             self.assertEqual((workspace / ".gemini/.env").read_bytes(), b"")
             self.assertEqual(set(prepared.metadata["owned_workspace_files"]), {".gemini/.env"})
 
+    def test_arbitrary_explicit_model_is_used_without_an_adapter_default(self):
+        selected = "configured-future-model-v9-preview"
+        p = {**participant(), "model": selected}
+        gemini.validate(p)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            state = root / "state"
+            with patch.object(gemini, "verify_version", return_value=gemini.VERSION):
+                prepared = gemini.prepare(p, 1, workspace, state, clean_environment(state),
+                                          {"TEST_GOOGLE_KEY": "fixture-key"})
+            self.assertEqual(prepared.argv[prepared.argv.index("--model") + 1], selected)
+            settings = json.loads((Path(prepared.env["GEMINI_CLI_HOME"]) / ".gemini/settings.json").read_text())
+            self.assertEqual(settings["model"]["name"], selected)
+            for alias in settings["modelConfigs"]["aliases"].values():
+                self.assertEqual(alias["modelConfig"]["model"], selected)
+            self.assertIn(selected, settings["modelConfigs"]["aliases"])
+            self.assertEqual(settings["modelConfigs"]["modelIdResolutions"],
+                             {selected: {"default": selected, "contexts": []}})
+            for chain in settings["modelConfigs"]["modelChains"].values():
+                self.assertEqual([entry["model"] for entry in chain], [selected])
+            for resolution in settings["modelConfigs"]["classifierIdResolutions"].values():
+                self.assertEqual(resolution["default"], selected)
+        result = output()
+        result["stats"]["models"] = {selected: {"api": {"totalRequests": 1}}}
+        self.assertEqual(gemini.parse(json.dumps(result), selected, 1).observed_models, [selected])
+        result["stats"]["models"] = {MODEL: {}}
+        with self.assertRaisesRegex(RouteError, "different model"):
+            gemini.parse(json.dumps(result), selected, 1)
+
     def test_peer_stage_has_no_tools_or_memory(self):
-        settings = gemini._settings(2, "oauth-personal")
+        settings = gemini._settings(2, "oauth-personal", MODEL)
         self.assertEqual(settings["tools"]["core"], [])
         self.assertEqual(settings["context"]["fileName"], [])
         self.assertFalse(settings["context"]["includeDirectoryTree"])
@@ -127,13 +161,13 @@ class GeminiAdapterTests(unittest.TestCase):
 
     def test_parse_requires_exact_model_evidence(self):
         result = output()
-        self.assertEqual(gemini.parse(json.dumps(result), gemini.MODEL, 1).text, "Answer")
+        self.assertEqual(gemini.parse(json.dumps(result), MODEL, 1).text, "Answer")
         result["stats"]["models"]["gemini-2.5-flash"] = {}
         with self.assertRaisesRegex(RouteError, "different model"):
-            gemini.parse(json.dumps(result), gemini.MODEL, 1)
+            gemini.parse(json.dumps(result), MODEL, 1)
         result["stats"]["models"] = {}
         with self.assertRaises(RouteError):
-            gemini.parse(json.dumps(result), gemini.MODEL, 1)
+            gemini.parse(json.dumps(result), MODEL, 1)
 
     def test_parse_rejects_shell_and_peer_read_attempts(self):
         for stage, name in ((1, "run_shell_command"), (1, "write_file"), (2, "read_file")):
@@ -141,13 +175,13 @@ class GeminiAdapterTests(unittest.TestCase):
                 result = output()
                 result["stats"]["tools"] = {"totalCalls": 1, "byName": {name: {"count": 1}}}
                 with self.assertRaisesRegex(RouteError, "outside the stage policy"):
-                    gemini.parse(json.dumps(result), gemini.MODEL, stage)
+                    gemini.parse(json.dumps(result), MODEL, stage)
 
     def test_parse_reports_provider_error_and_truncated_run(self):
         for result in (output(error={"message": "quota exhausted"}),
                        output(warnings=["Maximum session turns exceeded"])):
             with self.assertRaises(RouteError):
-                gemini.parse(json.dumps(result), gemini.MODEL, 1)
+                gemini.parse(json.dumps(result), MODEL, 1)
 
 
 @unittest.skipUnless(os.environ.get("COUNCIL_NATIVE_GEMINI_COMMAND"),
@@ -196,7 +230,7 @@ class GeminiNativeContractTests(unittest.TestCase):
                     response_index[0] += 1
                     reply = {"candidates": [{"content": {"role": "model", "parts": parts}, "finishReason": "STOP"}],
                              "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10,
-                                               "totalTokenCount": 110}, "modelVersion": gemini.MODEL}
+                                               "totalTokenCount": 110}, "modelVersion": MODEL}
                     if ":streamGenerateContent" in self.path:
                         data = ("data: " + json.dumps(reply) + "\n\n").encode()
                         self.send_response(200)
@@ -227,9 +261,9 @@ class GeminiNativeContractTests(unittest.TestCase):
     def test_native_cli_stdin_and_pinned_model(self):
         result, requests, _, _ = self.invoke(1)
         self.assertEqual(result.status, "ok", (result.stdout, result.stderr))
-        self.assertEqual(gemini.parse(result.stdout, gemini.MODEL, 1).text, "NATIVE_RESULT_OK")
+        self.assertEqual(gemini.parse(result.stdout, MODEL, 1).text, "NATIVE_RESULT_OK")
         self.assertTrue(requests)
-        self.assertTrue(all("/models/" + gemini.MODEL + ":" in r["path"] for r in requests))
+        self.assertTrue(all("/models/" + MODEL + ":" in r["path"] for r in requests))
 
     def test_native_read_glob_grep_and_external_read_boundary(self):
         def parts(workspace, private):
@@ -245,7 +279,7 @@ class GeminiNativeContractTests(unittest.TestCase):
             )]
         result, requests, _, _ = self.invoke(1, parts)
         self.assertEqual(result.status, "ok", (result.stdout, result.stderr))
-        parsed = gemini.parse(result.stdout, gemini.MODEL, 1)
+        parsed = gemini.parse(result.stdout, MODEL, 1)
         self.assertTrue({"read_file", "glob", "grep_search"}.issubset({t["name"] for t in parsed.tools}))
         followup = json.dumps([r["body"] for r in requests[1:]])
         self.assertIn("RELATED_CODE_MARKER", followup)
@@ -269,7 +303,7 @@ class GeminiNativeContractTests(unittest.TestCase):
     def test_native_peer_stage_exposes_no_tools(self):
         result, requests, _, _ = self.invoke(2)
         self.assertEqual(result.status, "ok", (result.stdout, result.stderr))
-        self.assertEqual(gemini.parse(result.stdout, gemini.MODEL, 2).text, "NATIVE_RESULT_OK")
+        self.assertEqual(gemini.parse(result.stdout, MODEL, 2).text, "NATIVE_RESULT_OK")
         # The official SDK serializes an empty toolset as
         # [{"functionDeclarations": []}], which exposes no callable function.
         for request in requests:
@@ -295,7 +329,7 @@ class GeminiNativeContractTests(unittest.TestCase):
 
                 result, requests, workspace, _ = self.invoke(stage, prompt=prompt)
                 self.assertEqual(result.status, "ok", (result.stdout, result.stderr))
-                self.assertEqual(gemini.parse(result.stdout, gemini.MODEL, stage).text,
+                self.assertEqual(gemini.parse(result.stdout, MODEL, stage).text,
                                  "NATIVE_RESULT_OK")
                 contents = requests[0]["body"]["contents"]
                 texts = "\n".join(part.get("text", "") for item in contents
@@ -309,7 +343,7 @@ class GeminiNativeContractTests(unittest.TestCase):
         result, requests, _, _ = self.invoke(1, quota=True)
         self.assertEqual(result.status, "process_error", (result.stdout, result.stderr))
         self.assertTrue(requests)
-        self.assertTrue(all("/models/" + gemini.MODEL + ":" in r["path"] for r in requests))
+        self.assertTrue(all("/models/" + MODEL + ":" in r["path"] for r in requests))
         self.assertTrue(all("credits" not in json.dumps(r["body"]).lower() for r in requests))
         self.assertEqual(sum(":streamGenerateContent" in r["path"] or ":generateContent" in r["path"]
                              for r in requests), 1)

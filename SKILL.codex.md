@@ -69,7 +69,8 @@ JSON: participant type, executable argv, exact CLI version, model and auth sourc
 are explicit. `openai-compatible` participants instead specify an HTTPS base URL
 and an environment-variable credential. Keys must never appear in config or argv.
 Use `identity_aliases` for additional names a participant can use to identify
-itself.
+itself. Model IDs come from participant configuration. Preserve the selected
+ID and report an unavailable model without substituting another model.
 If the user requests a subset of configured participants, use a private config
 for that run. Keep the selected routes, existing limits, and at least two seats.
 

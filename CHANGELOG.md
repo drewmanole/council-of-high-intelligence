@@ -6,6 +6,12 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2026.12.13-beta] - 2026-12-05
+
+### Changed
+- Read model IDs from participant configuration. Keep exact model checks and
+  reject model substitution without a fixed runtime model list.
+
 ## [2026.12.12-beta] - 2026-12-05
 
 ### Fixed

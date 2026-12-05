@@ -15,8 +15,9 @@ The checked CLI versions are OpenCode **2.4.4**, Google Gemini CLI **0.72.0**,
 and Google Antigravity CLI **1.5.23**.
 Version mismatches are errors, not a reason to relax tool restrictions or
 automatically upgrade the user's tools. Use separate installations if necessary.
-The maintained Google model in this distribution is **`gemini-3.8-flash`**; see
-[the Google contract](gemini-contract.md) for its strict routing configuration.
+Set each model ID in the participant configuration. The runtime checks the
+selected ID against the CLI catalog or response metadata where available.
+See [the Google contract](gemini-contract.md) for its routing configuration.
 
 The original contract checks used fixtures on macOS. New background-worker
 checks use fixtures on Linux. Neither establishes Codex Desktop integration or

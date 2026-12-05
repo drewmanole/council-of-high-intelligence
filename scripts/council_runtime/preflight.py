@@ -73,16 +73,21 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         adapter.prepare(selected, 1, workspace, state, env, source_env)
         if command is not None:
             checks["cli_version"] = participant["version"]
-        checks["first_opinion_tools"] = sorted(getattr(adapter, "READ_TOOLS", ()))
+        web_search = participant.get("web_search", False)
+        web_tools = {"opencode": ["webfetch", "websearch"], "antigravity": ["search_web"],
+                     "codex_exec": ["web_search"]}.get(kind, []) if web_search else []
+        checks["web_search"] = web_search
+        checks["web_tools"] = web_tools
+        checks["first_opinion_tools"] = sorted(set(getattr(adapter, "READ_TOOLS", ())) | set(web_tools))
         if kind == "antigravity":
             checks["authorization_source"] = "profile_available_locally"
-            checks["peer_review_tool_execution"] = "denied_by_managed_hook"
+            checks["peer_review_tool_execution"] = "managed_hook_scoped" if web_search else "denied_by_managed_hook"
         elif kind == "codex_exec":
             checks["authorization_source"] = "chatgpt_login_available_locally"
-            checks["peer_review_tool_execution"] = "environment_disabled"
+            checks["peer_review_tool_execution"] = "hosted_web_only" if web_search else "environment_disabled"
         else:
             checks["authorization_source"] = "available_locally"
-            checks["peer_review_tools"] = []
+            checks["peer_review_tools"] = web_tools
         record["status"] = "ready"
     except RouteError as error:
         record.update(failed_check=check, error=str(error))

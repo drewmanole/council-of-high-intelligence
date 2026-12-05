@@ -16,11 +16,10 @@ from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
 from .context import exclusion_reason
-from .codex_worker import SUPPORTED_MODELS, _web_event
+from .codex_worker import _valid_model, _web_event
 
 
 VERSION = "0.173.0"
-MODEL = "gpt-6.2-astra"
 EFFORT = "high"
 _BUNDLED_VERSION = "0.173.0-alpha.4.1"
 _DIGESTS = {
@@ -37,9 +36,10 @@ def validate(participant: dict) -> None:
     version = participant.get("version")
     if not isinstance(version, str) or version not in _DIGESTS:
         raise RouteError("Codex requires a verified CLI version from the local guide.")
-    if participant.get("model") not in SUPPORTED_MODELS or participant.get("reasoning_effort") != EFFORT:
-        models = " or ".join(SUPPORTED_MODELS)
-        raise RouteError(f"Codex requires {models} with {EFFORT} reasoning effort.")
+    if not _valid_model(participant.get("model")):
+        raise RouteError("Set an explicit Codex model ID without whitespace or control characters (1-200 characters).")
+    if participant.get("reasoning_effort") != EFFORT:
+        raise RouteError(f"Codex requires {EFFORT} reasoning effort.")
     command = participant.get("command")
     if not isinstance(command, list) or len(command) != 1 or not Path(command[0]).is_absolute():
         raise RouteError("Set an absolute path to one Codex executable.")

@@ -24,7 +24,7 @@ def launcher(path: Path, body: str) -> str:
 
 def gemini_seat(command: str) -> dict:
     return {"id": "google", "type": "gemini", "command": [command], "version": gemini.VERSION,
-            "model": gemini.MODEL, "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
+            "model": "fixture-google-model", "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
 
 
 def api_seat() -> dict:

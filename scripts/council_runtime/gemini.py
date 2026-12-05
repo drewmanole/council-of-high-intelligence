@@ -1,9 +1,9 @@
 """Audited Gemini CLI route, deliberately narrower than the upstream CLI.
 
 The v0.72.0 source is the contract. A plain --model flag does NOT disable
-Gemini's preview/auto/utility fallbacks. This adapter accepts only the explicit
-stable gemini-3.8-flash ID, replaces availability chains with singleton chains,
-and pins every internal alias to it. It never uses plan/auto/yolo mode.
+Gemini's preview/auto/utility fallbacks. This adapter uses the explicit model
+from the participant configuration, replaces availability chains with singleton
+chains, and pins every internal alias to that model. It never uses plan/auto/yolo mode.
 See docs/gemini-contract.md for upstream source references and limitations.
 """
 
@@ -18,7 +18,6 @@ from .common import ParsedResponse, PreparedCommand, RouteError, verify_version,
 
 
 VERSION = "0.72.0"
-MODEL = "gemini-3.8-flash"
 READ_TOOLS = ("read_file", "list_directory", "glob", "grep_search")
 OAUTH_SECRET_FIELDS = ("access_token", "refresh_token", "id_token", "client_secret")
 
@@ -46,11 +45,11 @@ ALIASES = (
 def validate(participant: dict) -> None:
     if participant.get("version") != VERSION:
         raise RouteError(f"Gemini requires the audited exact CLI version {VERSION}")
-    if participant.get("model") != MODEL:
-        raise RouteError(
-            f"This audited Gemini route supports only {MODEL}; other IDs, aliases, "
-            "and preview models can silently change models in the upstream CLI"
-        )
+    model = participant.get("model")
+    if (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", model)
+            or model in {"auto", "auto-preview", "auto-default", "preview", "default",
+                         "pro", "flash", "flash-lite", "lite"}):
+        raise RouteError("Gemini requires an explicit model ID. Automatic routing aliases are unsupported.")
     command = participant.get("command")
     if not isinstance(command, list) or not command or not all(
         isinstance(arg, str) and arg and "\x00" not in arg for arg in command
@@ -89,7 +88,7 @@ def _policy(stage: int) -> str:
     return "\n".join(rules)
 
 
-def _settings(stage: int, auth_type: str) -> dict:
+def _settings(stage: int, auth_type: str, model: str) -> dict:
     return {
         "general": {"enableAutoUpdate": False, "enableAutoUpdateNotification": False,
                     "enablePromptCompletion": False},
@@ -104,20 +103,20 @@ def _settings(stage: int, auth_type: str) -> dict:
         "useWriteTodos": False,
         "context": {"fileName": [], "includeDirectoryTree": False},
         "advanced": {"ignoreLocalEnv": True},
-        "model": {"name": MODEL, "disableLoopDetection": True, "skipNextSpeakerCheck": True,
+        "model": {"name": model, "disableLoopDetection": True, "skipNextSpeakerCheck": True,
                   "maxSessionTurns": 40},
         "experimental": {"dynamicModelConfiguration": True, "autoMemory": False,
                          "contextManagement": False, "enableAgents": False,
                          "agentSessionNoninteractive": False},
         "modelConfigs": {
-            "aliases": {name: {"modelConfig": {"model": MODEL}} for name in ALIASES},
+            "aliases": {name: {"modelConfig": {"model": model}} for name in (*ALIASES, model)},
             "overrides": [], "customAliases": {}, "customOverrides": [],
-            "modelIdResolutions": {MODEL: {"default": MODEL, "contexts": []}},
+            "modelIdResolutions": {model: {"default": model, "contexts": []}},
             "classifierIdResolutions": {
-                name: {"default": MODEL, "contexts": []} for name in ("pro", "flash", "flash-lite")
+                name: {"default": model, "contexts": []} for name in ("pro", "flash", "flash-lite")
             },
             "modelChains": {
-                name: [{"model": MODEL, "isLastResort": True, "maxAttempts": 1,
+                name: [{"model": model, "isLastResort": True, "maxAttempts": 1,
                         "actions": {reason: "prompt" for reason in ("terminal", "transient", "not_found", "unknown")},
                         "stateTransitions": {reason: "terminal" for reason in ("terminal", "transient", "not_found", "unknown")}}]
                 for name in ("preview", "auto-preview", "default", "auto-default", "lite")
@@ -129,6 +128,7 @@ def _settings(stage: int, auth_type: str) -> dict:
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
     validate(participant)
+    model = participant["model"]
     if stage not in (1, 2, 3):
         raise RouteError("Unknown council stage")
     # Do not override an administrator or proceed with an unverified policy.
@@ -155,7 +155,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     secrets: list[str] = []
     settings_file = isolated_home / ".gemini" / "settings.json"
     policy_file = state / "gemini-policy.toml"
-    write_private(settings_file, json.dumps(_settings(stage, auth_type), indent=2) + "\n")
+    write_private(settings_file, json.dumps(_settings(stage, auth_type, model), indent=2) + "\n")
     write_private(policy_file, _policy(stage))
     # Gemini searches ancestors for .gemini/.env even with ignoreLocalEnv. This
     # empty, adapter-owned sentinel stops that search in the disposable workspace.
@@ -198,7 +198,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             if not value or not isinstance(value, str):
                 raise RouteError(f"Missing selected Google project environment: {auth['project_env']}")
             env["GOOGLE_CLOUD_PROJECT"] = value
-    argv = [*participant["command"], "--model", MODEL, "--prompt", "",
+    argv = [*participant["command"], "--model", model, "--prompt", "",
             "--output-format", "json", "--approval-mode", "default",
             "--extensions", "none", "--policy", str(policy_file)]
     return PreparedCommand(

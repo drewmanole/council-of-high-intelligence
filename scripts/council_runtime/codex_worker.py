@@ -19,7 +19,6 @@ from council_runtime.common import RouteError
 from council_runtime.context import _read_beneath
 
 
-SUPPORTED_MODELS = ("gpt-6-astra", "gpt-6.2-astra")
 MAX_LINE = 8 * 1024 * 1024
 MAX_STREAM = 24 * 1024 * 1024
 MAX_SOURCE_BYTES = 100_000_000  # The upper limit for max_file_bytes.
@@ -47,6 +46,17 @@ TEXT_ITEM_TYPES = {"userMessage", "agentMessage", "reasoning"}
 
 class WorkerError(Exception):
     """Carry a fixed error code across the worker boundary."""
+
+
+def _valid_model(value) -> bool:
+    if (not isinstance(value, str) or not 0 < len(value) <= 200
+            or any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value)):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _read_tool() -> dict:
@@ -487,7 +497,7 @@ def main() -> int:
         web_search = bool(source_manifest and source_manifest[0] == "--web-search")
         if web_search:
             source_manifest.pop(0)
-        if (not Path(binary).is_absolute() or model not in SUPPORTED_MODELS
+        if (not Path(binary).is_absolute() or not _valid_model(model)
                 or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
             raise WorkerError("policy")
         source_files = None

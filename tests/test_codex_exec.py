@@ -18,6 +18,9 @@ from council_runtime import codex_exec, runner
 from council_runtime.common import RouteError, write_private
 
 
+EXAMPLE_MODEL = "fixture-codex-model"
+
+
 class CodexExecTests(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
@@ -27,7 +30,7 @@ class CodexExecTests(unittest.TestCase):
         self.participant = {
             "id": "seat-codex",
             "type": "codex_exec",
-            "model": codex_exec.MODEL,
+            "model": EXAMPLE_MODEL,
             "reasoning_effort": codex_exec.EFFORT,
             "version": codex_exec.VERSION,
             "command": ["/fixture/codex"],
@@ -64,7 +67,7 @@ class CodexExecTests(unittest.TestCase):
         snapshot = self.root / "snapshot"
         snapshot.mkdir()
         (snapshot / "snapshot.txt").write_text("fixture")
-        model = {"slug": codex_exec.MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
+        model = {"slug": EXAMPLE_MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
                  "tool_mode":"code_mode_only", "shell_type":"unified_exec", "supports_search_tool": True}
         local_outputs = [
             SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
@@ -96,7 +99,7 @@ class CodexExecTests(unittest.TestCase):
     def test_live_search_keeps_shell_and_tool_lookup_disabled_and_passes_audit_contract(self):
         write_private(self.auth, json.dumps(self.login()))
         self.participant["web_search"] = True
-        model = {"slug": codex_exec.MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
+        model = {"slug": EXAMPLE_MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
                  "tool_mode": "code_mode_only", "shell_type": "unified_exec", "supports_search_tool": False}
         workspace = self.root / "workspace"
         workspace.mkdir()
@@ -115,19 +118,19 @@ class CodexExecTests(unittest.TestCase):
         self.assertEqual(prepared.metadata["web_search"], "live")
         event = {"tool": "web_search", "id": "web-1", "status": "completed", "query": "Fees",
                  "action": {"type": "openPage", "url": "https://example.org/fees"}}
-        response = {"model": codex_exec.MODEL, "reasoning_effort": "high", "text": "Answer",
+        response = {"model": EXAMPLE_MODEL, "reasoning_effort": "high", "text": "Answer",
                     "web_events": [event]}
-        self.assertEqual(prepared.parse_response(json.dumps(response), codex_exec.MODEL, 1).tools, [event])
+        self.assertEqual(prepared.parse_response(json.dumps(response), EXAMPLE_MODEL, 1).tools, [event])
         for change in ({"status": "failed"}, {"path": "outside"}, {"tool": "exec_command"}):
             with self.subTest(change=change), self.assertRaises(RouteError):
                 prepared.parse_response(json.dumps({**response, "web_events": [{**event, **change}]}),
-                                        codex_exec.MODEL, 1)
+                                        EXAMPLE_MODEL, 1)
         with self.assertRaises(RouteError):
-            codex_exec.parse(json.dumps(response), codex_exec.MODEL, 1)
+            codex_exec.parse(json.dumps(response), EXAMPLE_MODEL, 1)
 
-    def test_both_installed_astra_models_keep_their_explicit_route(self):
+    def test_configured_models_keep_their_explicit_route(self):
         write_private(self.auth, json.dumps(self.login()))
-        for model in codex_exec.SUPPORTED_MODELS:
+        for model in ("fixture-model-alpha", "different-model-beta"):
             with self.subTest(model=model):
                 participant = {**self.participant, "model": model, "web_search": True}
                 codex_exec.validate(participant)
@@ -151,11 +154,25 @@ class CodexExecTests(unittest.TestCase):
                 with self.assertRaises(RouteError):
                     prepared.parse_response(json.dumps(result), "unsupported-model", 1)
 
+    def test_invalid_model_names_and_missing_catalog_models_are_rejected(self):
+        for model in (None, "", "with whitespace", "bad\x00model", "x" * 201, "\ud800"):
+            with self.subTest(model=repr(model)), self.assertRaises(RouteError):
+                codex_exec.validate({**self.participant, "model": model})
+        home = self.root / "catalog-home"
+        home.mkdir()
+        output = SimpleNamespace(status="ok", stdout=json.dumps({"models": [
+            {"slug": "other-model", "supported_reasoning_levels": [{"effort": "high"}]}
+        ]}))
+        with patch.object(codex_exec, "run_process", return_value=output):
+            with self.assertRaisesRegex(RouteError, "did not confirm"):
+                codex_exec._write_tool_policy(Path("/fixture/codex"), home, self.root, {}, "missing-model")
+        self.assertFalse((home / "council-models.json").exists())
+
     def test_response_requires_the_exact_model_and_effort(self):
-        result = {"model": codex_exec.MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer."}
-        self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 1).text, "Fixture answer.")
+        result = {"model": EXAMPLE_MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer."}
+        self.assertEqual(codex_exec.parse(json.dumps(result), EXAMPLE_MODEL, 1).text, "Fixture answer.")
         with self.assertRaisesRegex(RouteError, "different model"):
-            codex_exec.parse(json.dumps({**result, "reasoning_effort": "medium"}), codex_exec.MODEL, 2)
+            codex_exec.parse(json.dumps({**result, "reasoning_effort": "medium"}), EXAMPLE_MODEL, 2)
 
     def test_file_mode_stages_only_the_selected_source_manifest(self):
         original = json.dumps(self.login())
@@ -189,10 +206,10 @@ class CodexExecTests(unittest.TestCase):
     def test_file_mode_parses_safe_read_events_only(self):
         files = {"M001": "one.md"}
         event = {"source_id": "M001", "status": "completed", "start_line": 2, "end_line": 3}
-        result = {"model": codex_exec.MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer.",
+        result = {"model": EXAMPLE_MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer.",
                   "source_reads": [event]}
-        self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 2, source_files=files).tools, [event])
+        self.assertEqual(codex_exec.parse(json.dumps(result), EXAMPLE_MODEL, 2, source_files=files).tools, [event])
         for changes in ({"source_id": "outside"}, {"start_line": 4}, {"end_line": True}, {"path": "private"}):
             with self.subTest(changes=changes), self.assertRaises(RouteError):
                 codex_exec.parse(json.dumps({**result, "source_reads": [{**event, **changes}]}),
-                                 codex_exec.MODEL, 1, source_files=files)
+                                 EXAMPLE_MODEL, 1, source_files=files)

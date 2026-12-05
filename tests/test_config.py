@@ -11,7 +11,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.common import RouteError  # noqa: E402
 from council_runtime.config import load_config  # noqa: E402
-from council_runtime.gemini import VERSION as GEMINI_VERSION, MODEL as GEMINI_MODEL  # noqa: E402
+from council_runtime.gemini import VERSION as GEMINI_VERSION  # noqa: E402
+
+GEMINI_MODEL = "fixture-gemini-model"
 from council_runtime.opencode import VERSION as OPENCODE_VERSION  # noqa: E402
 
 

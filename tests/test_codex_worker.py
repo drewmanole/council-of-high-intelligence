@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import codex_worker as worker
 
 
-MODEL = "gpt-6.2-astra"
+MODEL = "fixture-codex-model"
 THREAD = "thread-1"
 TURN = "turn-1"
 ANSWER = {"id": "answer-1", "type": "agentMessage", "phase": "final_answer", "text": "Answer."}
@@ -166,8 +166,8 @@ class CodexWorkerTests(unittest.TestCase):
                           {"method": "item/completed", "params": {"threadId": "other", "turnId": TURN,
                                                                   "item": search}}, web_search=True)
 
-    def test_worker_accepts_both_explicit_astra_models(self):
-        for model in worker.SUPPORTED_MODELS:
+    def test_worker_accepts_configured_model_ids(self):
+        for model in ("fixture-model-alpha", "different-model-beta"):
             argv = ["worker.py", "/fixture/codex", model, "high", "1", "--web-search"]
             with (self.subTest(model=model), patch.object(sys, "argv", argv),
                   patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Prompt"), encoding="utf-8")),
@@ -175,6 +175,14 @@ class CodexWorkerTests(unittest.TestCase):
                 self.assertEqual(worker.main(), 0)
                 self.assertEqual(run.call_args.args[1], model)
                 self.assertTrue(run.call_args.args[-1])
+
+    def test_worker_rejects_invalid_model_ids_before_starting_server(self):
+        for model in ("", "bad model", "bad\nmodel", "x" * 201, "\ud800"):
+            argv = ["worker.py", "/fixture/codex", model, "high", "1"]
+            with (self.subTest(model=repr(model)), patch.object(sys, "argv", argv),
+                  patch.object(sys, "stderr", io.StringIO()), patch.object(worker, "run") as run):
+                self.assertEqual(worker.main(), 1)
+                run.assert_not_called()
 
     def test_only_live_search_flag_changes_the_native_server_command(self):
         for enabled in (False, True):
