@@ -404,7 +404,7 @@ def read_status(output: Path) -> dict:
     terminal_job = job["job_status"] in _TERMINAL
     chairman = result["chairman"]["status"] if result else ("unavailable" if terminal_job else "pending")
     artifact_names = ("run.json", "initial-context.txt", "chairman.md")
-    final_names = ("final.md", "verification.json")
+    final_names = ("final.md", "verification.json", "coverage.json", "fidelity.json")
     if chairman == "complete":
         artifact_names += ("report.md", *final_names)
     elif not any((output / name).is_file() for name in final_names):
@@ -424,6 +424,7 @@ def read_status(output: Path) -> dict:
             "pipeline_status": result.get("pipeline_status", "collecting") if result else
                 (job["job_status"] if terminal_job else "initializing"),
             "chairman": chairman,
+            "fidelity_status": ((result or {}).get("chairman", {}).get("fidelity") or {}).get("status", "not_recorded"),
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
             "input_issues": input_issues,
             "participant_progress": [

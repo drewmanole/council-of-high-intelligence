@@ -210,6 +210,36 @@ os.kill(os.getpid(), signal.SIGKILL)
         finally:
             alias.unlink()
 
+    def test_missing_journals_through_root_alias_preserve_saved_records(self):
+        alias = self.root.parent / (self.root.name + "-alias")
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.addCleanup(alias.unlink)
+        original = self.result()
+        original["collection_status"] = "partial"
+        original["counts"] = {"answers": 1, "valid_reviews": 0}
+        original["stage1"] = [{"participant_id": "seat-astra", "stage": 1, "status": "ok",
+                               "route": {"type": "codex_exec"}, "text": "Saved answer."}]
+        self.assertEqual(merge_event_journals(alias, original), original)
+        self.assertEqual(original["stage2"], [])
+
+    def test_run_root_alias_does_not_follow_linked_stage_directory(self):
+        self.writer().append("web", self.web)
+        stage = self.path.parent
+        target = stage.with_name("saved-stage")
+        stage.rename(target)
+        stage.symlink_to(target, target_is_directory=True)
+        alias = self.root.parent / (self.root.name + "-alias")
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.addCleanup(alias.unlink)
+        original = self.result()
+        merged = merge_event_journals(alias, original)
+        row = merged["stage1"][0]
+        self.assertEqual(row["journal_issue"]["error_code"], "journal_corrupt")
+        self.assertNotIn("tool_events", row)
+        self.assertEqual(merged["counts"], original["counts"])
+        self.assertEqual(original["stage1"], [])
+        self.assertEqual(read_event_journal(target / self.path.name, 4096, "seat-astra", 1)[0][0]["data"], self.web)
+
     def test_explicit_journal_participants_exclude_other_routes(self):
         self.writer().append("web", self.web)
         result = self.result()

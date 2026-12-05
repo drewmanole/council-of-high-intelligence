@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -83,9 +85,41 @@ def build(root: Path, output: Path, tag: str) -> dict:
         if not any(name.startswith(required) for name in files):
             raise ReleaseError(f"The package has no files in {required}")
     provenance = {"schema_version": 1, "source_commit": commit, "tag": tag, "version": version}
+    # Build the skill through the same installer used by local Codex. The
+    # installer receives only the selected files from the tagged commit.
+    with tempfile.TemporaryDirectory(prefix="council-release-stage-") as temporary:
+        stage = Path(temporary)
+        frozen = stage / "source"
+        install_sources = {"install.sh": source("install.sh")}
+        for name, data in files.items():
+            original = {"SKILL.md": "SKILL.codex.md", "metadata.yaml": "metadata.codex.yaml"}.get(name, name)
+            install_sources[original] = data
+        for name, data in install_sources.items():
+            path = frozen / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        command(["bash", str(frozen / "install.sh"), "--codex-only", "--codex-dir", str(stage / "installed"),
+                 "--claude-dir", str(stage / "unused-claude"), "--gemini-dir", str(stage / "unused-gemini"),
+                 "--opencode-dir", str(stage / "unused-opencode")])
+        installed = stage / "installed" / "skills" / "council"
+        staged_files = {}
+        for path in sorted(installed.rglob("*")):
+            if path.is_symlink() or not (path.is_dir() or path.is_file()):
+                raise ReleaseError("The installed skill contains an unsupported file type.")
+            if path.is_file():
+                staged_files[path.relative_to(installed).as_posix()] = path.read_bytes()
+        if staged_files != files:
+            raise ReleaseError("The installed skill does not match the selected tagged files.")
+        files = staged_files
     files["release.json"] = json_bytes(provenance)
     output.mkdir(parents=True, exist_ok=True)
-    archive = output / f"council-codex-{version}.zip"
+    source_archive = output / f"council-of-high-intelligence-{version}.tar.gz"
+    source_tar = git(root, "archive", "--format=tar", f"--prefix=council-of-high-intelligence-{version}/", commit)
+    compressed = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=compressed, mtime=0) as package:
+        package.write(source_tar)
+    source_archive.write_bytes(compressed.getvalue())
+    archive = output / f"council-{version}.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as package:
         for name, data in sorted(files.items()):
             member = zipfile.ZipInfo("council/" + name, date_time=(1980, 1, 1, 0, 0, 0))
@@ -95,7 +129,7 @@ def build(root: Path, output: Path, tag: str) -> dict:
     (output / "release.json").write_bytes(json_bytes(provenance))
     (output / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256((output / name).read_bytes()).hexdigest()}  {name}\n"
-        for name in sorted((archive.name, "release.json"))), encoding="utf-8")
+        for name in sorted((archive.name, source_archive.name, "release.json"))), encoding="utf-8")
     return provenance
 
 
@@ -123,8 +157,8 @@ def verify_assets(directory: Path, tag: str) -> tuple[dict, list[str]]:
     if (provenance != {"schema_version": 1, "source_commit": commit, "tag": tag, "version": version}
             or not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         raise ReleaseError("The release provenance is not valid.")
-    archive = f"council-codex-{version}.zip"
-    expected = {archive, "release.json"}
+    archive = f"council-{version}.zip"
+    expected = {archive, f"council-of-high-intelligence-{version}.tar.gz", "release.json"}
     seen = set()
     for line in (directory / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
         match = re.fullmatch(r"([a-f0-9]{64})  ([^/]+)", line)
@@ -154,7 +188,7 @@ def publish(directory: Path, tag: str, repo: str, notes: Path) -> None:
         args = ["gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--target", commit,
                 "--title", tag, "--notes-file", str(notes), "--draft"]
         if prerelease:
-            args.append("--prerelease")
+            args.extend(["--prerelease", "--latest=false"])
         command(args)
         release = release_view(tag, repo)
     if (not release or release.get("tagName") != tag or release.get("targetCommitish") != commit
@@ -182,7 +216,10 @@ def publish(directory: Path, tag: str, repo: str, notes: Path) -> None:
                 raise ReleaseError("An uploaded release asset has different bytes.")
         verify_assets(downloaded, tag)
     if release["isDraft"]:
-        command(["gh", "release", "edit", tag, "--repo", repo, "--draft=false"])
+        args = ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"]
+        if prerelease:
+            args.append("--latest=false")
+        command(args)
 
 
 def main() -> None:

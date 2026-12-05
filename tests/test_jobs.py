@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from synthesis_fixtures import gate_inputs
 from council_runtime.common import RouteError, run_process, state_lock
 from council_runtime.config import load_config
 from council_runtime.event_journal import EventJournal
@@ -201,10 +202,13 @@ class JobTests(unittest.TestCase):
             final.write_text("The preserved evidence was checked against the source.")
             verification = self.root / "verification.json"
             verification.write_text("[]")
-            self.cli("finalize", "--run-dir", self.output, "--synthesis-file", final, "--verification-file", verification)
+            coverage, fidelity = gate_inputs(self.output, final, verification)
+            self.cli("finalize", "--run-dir", self.output, "--synthesis-file", final, "--verification-file", verification,
+                     "--coverage-file", coverage, "--fidelity-file", fidelity)
             status = self.cli("status", "--run-dir", self.output)
             self.assertEqual(status["pipeline_status"], "complete_with_partial_evidence")
             self.assertEqual(status["chairman"], "complete")
+            self.assertEqual(status["fidelity_status"], "passed")
             self.assertIn("final.md", status["artifacts"])
             self.assertIn("verification.json", status["artifacts"])
             self.assertEqual(len(server.requests), 2)
@@ -587,7 +591,8 @@ class JobTests(unittest.TestCase):
             self.assertTrue(self.cli("status", "--run-dir", self.output)["worker_alive"])
             completed = subprocess.run(
                 [sys.executable, str(SCRIPT), "finalize", "--run-dir", str(self.output),
-                 "--synthesis-file", str(self.question), "--verification-file", str(self.question)],
+                 "--synthesis-file", str(self.question), "--verification-file", str(self.question),
+                 "--coverage-file", str(self.question), "--fidelity-file", str(self.question)],
                 capture_output=True, text=True, timeout=3,
             )
             self.assertEqual(completed.returncode, 1)

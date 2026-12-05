@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2026.12.16-beta] - 2026-12-05
+
+### Changed
+
+- Require source coverage and a separate Codex fidelity review before saving a synthesis.
+- Bind the review to exact report, verification, coverage and collection hashes.
+- Preserve minority findings, conditions and useful invalid-ballot evidence in the full report.
+- Keep final report bytes unchanged and expose the fidelity result in saved status.
+- Check missing journals through a root alias without weakening journal path checks.
+- Build and publish one immutable prerelease package with source and checksum assets.
+
+
 ## [Unreleased]
 
 ## [2026.12.15-beta] - 2026-12-05

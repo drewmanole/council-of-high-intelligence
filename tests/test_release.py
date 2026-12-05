@@ -1,9 +1,12 @@
 """Check deterministic packages and immutable release publication."""
+import gzip
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -48,6 +51,8 @@ elif args[:2] == ["release", "create"]:
     assert not state.get("release")
     state["release"] = {"tagName": args[2], "targetCommitish": option("--target"),
                         "isDraft": True, "isPrerelease": "--prerelease" in args}
+    if "--prerelease" in args:
+        assert "--latest=false" in args
     save()
 elif args[:2] == ["release", "upload"]:
     path = Path(args[-1])
@@ -64,6 +69,8 @@ elif args[:2] == ["release", "download"]:
     shutil.copyfile(root / option("--pattern"), Path(option("--dir")) / option("--pattern"))
 elif args[:2] == ["release", "edit"]:
     assert "--draft=false" in args
+    if state["release"]["isPrerelease"]:
+        assert "--latest=false" in args
     state["release"]["isDraft"] = False
     save()
 else:
@@ -81,6 +88,7 @@ class ReleaseTests(unittest.TestCase):
         self.version = "2026.12.15-beta"
         self.tag = "v" + self.version
         files = {
+            "install.sh": (MODULE_PATH.parent.parent / "install.sh").read_text(),
             "scripts/council_runtime/__init__.py": f'VERSION = "{self.version}"\n',
             "metadata.codex.yaml": f'version: "{self.version}"\n',
             "SKILL.codex.md": "# Council\n",
@@ -90,6 +98,8 @@ class ReleaseTests(unittest.TestCase):
             "agents/council-reader.md": "Read sources.\n",
             "docs/local-codex.md": "Use the local runtime.\n",
             "configs/council.local.example.json": "{}\n",
+            "configs/council.api.example.json": "{}\n",
+            "configs/council.antigravity.example.json": "{}\n",
             "private-secret.json": "Do not package this file.\n",
         }
         for name, text in files.items():
@@ -146,7 +156,13 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(all(item.date_time == (1980, 1, 1, 0, 0, 0) for item in package.infolist()))
         provenance, names = release.verify_assets(self.output, self.tag)
         self.assertEqual(provenance["source_commit"], self.commit)
-        self.assertEqual(len(names), 3)
+        self.assertEqual(len(names), 4)
+        self.assertEqual(archive.name, "council-" + self.version + ".zip")
+        source_archive = self.output / ("council-of-high-intelligence-" + self.version + ".tar.gz")
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(source_archive.read_bytes()))) as source:
+            prefix = "council-of-high-intelligence-" + self.version + "/"
+            self.assertEqual(source.extractfile(prefix + "docs/local-codex.md").read(), b"Use the local runtime.\n")
+            self.assertIn(prefix + "install.sh", source.getnames())
 
     def test_fresh_prerelease_and_exact_rerun(self):
         self.publish()

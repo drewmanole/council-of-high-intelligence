@@ -5,9 +5,11 @@
 Use one `council` skill in the local Codex desktop app to review a diff, ask an
 architecture question, or compare options against supplied sources. One native
 subagent launches the Python collection
-worker. By default, the parent Codex waits for collection and returns the
-synthesis in the same turn. Ask to run in the background to return to the
-result later.
+worker. A separate native Codex subagent checks the final synthesis against
+all saved sources. This reviewer does not call provider models. By default, the
+parent Codex waits for collection and the required fidelity check, then returns
+the saved synthesis in the same turn. Ask to run in the background to return to
+the result later. See [the synthesis contract](synthesis-contract.md).
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
 Background `start` also requires POSIX process sessions and advisory file locks.
@@ -334,11 +336,23 @@ If the host prevents a status check, return the last saved state and run path.
 
 For a detached run, start synthesis when `worker_alive` is `false`, the job has
 a terminal status, and `pipeline_status` is `awaiting_chairman`. The parent reads
-the saved answers, reviews and failures, then verifies important claims. The
-subagent calls `finalize` to save `final.md` and `verification.json`. Publish the
-synthesis with the collection status and counts after the save succeeds. Two
-valid ballots are required for an aggregate rank. For an interrupted run,
-report saved evidence and synthesize it on explicit request.
+all saved answers, reviews, and failures, then verifies important claims. Export
+sources with `synthesis-sources`; prepare the full synthesis, verification, and
+coverage in a new private directory outside the saved run. A separate native
+Codex subagent must check the exact files and write a passing fidelity review.
+The runner subagent then calls `finalize` with `--synthesis-file`,
+`--verification-file`, `--coverage-file`, and `--fidelity-file`. See the
+[required workflow and JSON schemas](synthesis-contract.md).
+
+Publish the saved synthesis without shortening it again. State the collection
+status and counts. Two valid ballots are required for an aggregate rank. For an
+interrupted run, report saved evidence and synthesize it on explicit request.
+Missing reviewers and unresolved material issues leave finalization pending.
+There is no chairman self-review fallback. `status` reports `fidelity_status`;
+`not_recorded` does not establish a successful fidelity check.
+
+All new finalizations require these checks, including pending runs from older
+versions. Existing completed runs remain readable without migration or rewriting.
 
 For explicit manual foreground use, replace `start` with `run`. Its existing
 arguments, artifacts and collection exit codes remain supported.
@@ -466,8 +480,11 @@ partial collections. Run outputs include:
 - `chairman.md`: handoff instructions requiring verification of every important
   finding, including single-seat claims.
 - After Codex finalizes: `final.md` and `verification.json`, with confirmed,
-  dismissed and unverified findings and supporting code locations. A finding
-  from the current Codex chat can use `chairman` in its `sources` array.
+  dismissed and unverified findings and supporting evidence. A finding from the
+  current Codex chat can use `chairman` in its `sources` array. `coverage.json`
+  links each finding to saved sources and the final report. `fidelity.json`
+  records the independent review of the exact input files. Their schemas and
+  verification limits are in the [synthesis contract](synthesis-contract.md).
 
 Council asks for `ranked_critiques` and `disagreements` in each new ballot. The critiques
 must list every anonymous response once, in order of preference, best first.

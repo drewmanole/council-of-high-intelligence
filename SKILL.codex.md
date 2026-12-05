@@ -19,6 +19,12 @@ native Codex subagent. Use that subagent to launch a new collection or inspect
 an existing run. The runner calls the configured external models. The subagent
 is not a participant or chairman. Do not create one subagent per model.
 
+Before any new finalization, use one separate native Codex subagent to check
+the fidelity of the complete synthesis. This reviewer is not the runner
+subagent, a Council participant, or a paid chairman. It does not call provider
+models. Keep the current chat as chairman. Reuse the reviewer for corrections.
+See [the synthesis contract](docs/synthesis-contract.md) for its inputs and files.
+
 Give the subagent the resolved skill path, configuration, task, materials and
 private run path. Delegate preparation and preflight when needed. If native
 delegation is unavailable, report that limitation. Both modes use the detached
@@ -244,6 +250,11 @@ When web search is enabled, public web reads are also allowed in both rounds. Se
 
 ## 3. Inspect evidence and synthesize as chairman
 
+Read [the synthesis contract](docs/synthesis-contract.md) before preparing any
+new synthesis. It defines required source coverage and independent review.
+These checks also apply to pending runs created by an older runtime. Completed
+old syntheses remain readable without changing their files.
+
 Use fresh saved status before starting a synthesis. For a detached run, require
 `worker_alive: false`, a terminal `job_status` (`finished`, `interrupted` or
 `failed`), and `pipeline_status: awaiting_chairman`. A saved answer, a report
@@ -301,27 +312,71 @@ include these items:
   acceptable compromises and kill criteria. Explain which conditions rule out the option.
 - A link to the transcript showing each answer, critique, ranking and error.
 
-Write the synthesis and verification data to a new private input directory
-outside `results` for this attempt. Write the verification data as an array
-(empty only when no important candidate findings exist). Each finding must
-have exactly `finding`, `sources` (participant IDs or `chairman` for a finding
-from the current Codex chat), `status` (`confirmed`,
-`dismissed`, `unverified`) and `evidence` (code locations and reasoning or the reason
-verification was impossible). Keep unverified findings visible. Have the
-same subagent record stage 3 for the saved run with this command. Resume it if
-it returned after collection.
+Prepare one complete comparison from all saved answers and peer reviews.
+Keep evidence, conditions, uncertainty, and material disagreements. A material
+result can change the answer, a recommendation, its conditions, or confidence.
+Preserve useful findings from one participant. Text from an invalid ballot can
+supply evidence, but cannot supply a valid vote. Use the same criteria for each
+option. Explain exclusions. Missing evidence remains unknown unless the sources
+establish a conflict with the user's conditions.
+
+Do not add an arbitrary top-N list or character limit to the question or report.
+Merge duplicate claims without losing their distinct evidence or conditions.
+A short recommendation can introduce the full comparison. It does not replace
+that comparison. Report real input or output limits instead of silently removing
+required evidence, candidates, or qualifications.
+
+Create a new private input directory outside `results` for this attempt. Have
+the runner subagent export the saved sources without provider calls:
+
+```bash
+python3 "$SKILL_DIR/scripts/council.py" synthesis-sources \
+  --run-dir "$RUN_PARENT/results" \
+  --output-file "$FINALIZE_INPUT/sources.json"
+```
+
+Write `synthesis.md`, `verification.json`, and `coverage.json` in that input
+directory. Keep the existing verification array: each finding has exactly
+`finding`, `sources` (participant IDs or `chairman`), `status` (`confirmed`,
+`dismissed`, or `unverified`), and `evidence`. Leave unverified findings visible
+with their limits. The array can be empty only if no important findings exist.
+Use exact source references and report quotes in coverage. Follow the schemas
+in the synthesis contract; do not invent new fields.
+
+Give the separate fidelity reviewer the question, materials, exported sources,
+saved run, and the three candidate files. Ask it to read the raw sources and
+identify material results before it evaluates the candidate report. Do not give
+it an expected answer or tell it which findings should pass. It must check
+omissions, lost conditions, unsupported certainty, unequal criteria, and
+recommendations without evidence. The reviewer writes `fidelity.json` with its
+own chat ID, exact input hashes, reviewed source IDs, and issues. It can pass only
+when no material issue remains unresolved.
+
+Correct material issues and ask the same reviewer to check the exact changed
+files again. Do not edit a passing review to fit later changes. If the reviewer
+is unavailable or material issues remain, keep the draft and report the pending
+check. Do not substitute chairman self-review, claim completion, or call external
+models to replace this check.
+
+Have the same runner subagent record stage 3 only after independent review passes:
 
 ```bash
 python3 "$SKILL_DIR/scripts/council.py" finalize \
   --run-dir "$RUN_PARENT/results" \
   --synthesis-file "$FINALIZE_INPUT/synthesis.md" \
-  --verification-file "$FINALIZE_INPUT/verification.json"
+  --verification-file "$FINALIZE_INPUT/verification.json" \
+  --coverage-file "$FINALIZE_INPUT/coverage.json" \
+  --fidelity-file "$FINALIZE_INPUT/fidelity.json"
 ```
 
-Return the final synthesis in the current chat after `finalize` saves it.
-If another call completed stage 3, use the saved synthesis. If saving fails,
-report the collection status, the save failure and the run path. The collection
-status continues to show the results of stages 1 and 2.
+Return the saved synthesis in the current chat without a second shortening.
+If the complete text cannot fit in the chat, state that limit and link the full
+checked document. Label any shorter chat text as a summary. Always link the
+transcript. A source transcript alone does not replace the checked comparison.
+If another call completed stage 3, use its saved synthesis. If saving fails,
+report the collection status, the save failure, and the run path. Collection
+status continues to describe stages 1 and 2. A successful structural check is
+not proof that every claim is true; independent review checks the meaning.
 
 ## Scope of this distribution
 

@@ -7,12 +7,13 @@ import os
 import sys
 from pathlib import Path
 
-from council_runtime.common import RouteError
+from council_runtime.common import RouteError, write_private
 from council_runtime.config import load_config
 from council_runtime.context import absolute_source
 from council_runtime.preflight import preflight
 from council_runtime.jobs import collection_exit_code, read_results, read_status, request_stop, run_worker, start_job
 from council_runtime.runner import finalize, run_council
+from council_runtime.synthesis import saved_sources
 
 
 def main() -> int:
@@ -55,10 +56,15 @@ def main() -> int:
     profile_commands = agy_profile.add_subparsers(dest="profile_command", required=True)
     refresh = profile_commands.add_parser("refresh", help="update managed files and keep the current Google sign-in")
     refresh.add_argument("--profile", type=Path, required=True)
+    sources = commands.add_parser("synthesis-sources", help="export saved synthesis sources without provider calls")
+    sources.add_argument("--run-dir", type=Path, required=True)
+    sources.add_argument("--output-file", type=Path, required=True)
     finish = commands.add_parser("finalize", help="record the current Codex chat's synthesis and verification")
     finish.add_argument("--run-dir", type=Path, required=True)
     finish.add_argument("--synthesis-file", type=Path, required=True)
     finish.add_argument("--verification-file", type=Path, required=True)
+    finish.add_argument("--coverage-file", type=Path, required=True)
+    finish.add_argument("--fidelity-file", type=Path, required=True)
     args = parser.parse_args()
     try:
         if args.command == "agy-login":
@@ -85,13 +91,25 @@ def main() -> int:
             result = preflight(load_config(args.config))
             print(json.dumps(result))
             return 0 if result["status"] == "ready" else 2
+        if args.command == "synthesis-sources":
+            output = args.run_dir.resolve()
+            result = json.loads((output / "run.json").read_text(encoding="utf-8"))
+            bundle = saved_sources(output, result)
+            destination = args.output_file.resolve()
+            if destination == output or output in destination.parents or destination.exists():
+                raise RouteError("Export synthesis sources to a new file outside the saved run.")
+            write_private(destination, json.dumps(bundle, ensure_ascii=False, indent=2) + "\n")
+            print(json.dumps({"collection_sha256": bundle["collection_sha256"],
+                              "source_ids": [row["id"] for row in bundle["sources"]], "path": str(destination)}))
+            return 0
         if args.command == "finalize":
             run_dir = args.run_dir.resolve()
             if (run_dir / "job.json").exists():
                 status = read_status(run_dir)
                 if status["worker_alive"] is not False or status["job_status"] in ("starting", "running"):
                     raise RouteError("The detached collection is still active or its completion is unconfirmed.")
-            result = finalize(run_dir, args.synthesis_file.resolve(), args.verification_file.resolve())
+            result = finalize(run_dir, args.synthesis_file.resolve(), args.verification_file.resolve(),
+                              args.coverage_file.resolve(), args.fidelity_file.resolve())
         else:
             config = load_config(args.config)
             collect = start_job if args.command == "start" else run_council

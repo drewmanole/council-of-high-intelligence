@@ -22,6 +22,7 @@ from council_runtime.event_journal import EventJournal
 from council_runtime.jobs import read_status
 from council_runtime.protocol import review_prompt, stage1_prompt
 from council_runtime.runner import _invoke, finalize, interrupt_result, run_council
+from synthesis_fixtures import gate_inputs
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
 QUESTION = "Review the change and check important minority findings."
@@ -164,11 +165,11 @@ class RunnerTests(unittest.TestCase):
         verification = self.root / "verification-input.json"
         verification.write_text(json.dumps([{"finding": "Potential overflow", "sources": ["seat-venice", "chairman"],
                                               "status": "unverified", "evidence": "src/helper.py:1; integer range requirements absent"}]))
-        finalized = finalize(self.root / "run", synthesis, verification)
+        finalized = finalize(self.root / "run", synthesis, verification, *gate_inputs(self.root / "run", synthesis, verification))
         self.assertEqual(finalized["chairman"]["status"], "complete")
         self.assertEqual(finalized["chairman"]["verification"][0]["sources"], ["seat-venice", "chairman"])
         with self.assertRaises(RouteError):
-            finalize(self.root / "run", synthesis, verification)
+            finalize(self.root / "run", synthesis, verification, *gate_inputs(self.root / "run", synthesis, verification))
 
     def test_failed_participant_is_excluded_without_simulation_retry_or_billing_fallback(self):
         with api_fixture() as server:
@@ -699,14 +700,14 @@ class FinalizationTests(unittest.TestCase):
         synthesis.write_text(f"Review result {label}\n")
         verification.write_text(json.dumps([{"finding": f"Finding {label}", "sources": ["chairman"],
                                              "status": "confirmed", "evidence": "Fixture evidence"}]))
-        return synthesis, verification
+        return synthesis, verification, *gate_inputs(self.output, synthesis, verification)
 
     def assert_final(self, label):
         result = json.loads((self.output / "run.json").read_text())
         verification = json.loads((self.output / "verification.json").read_text())
-        self.assertEqual(result["chairman"]["text"], f"Review result {label}")
+        self.assertEqual(result["chairman"]["text"].strip(), f"Review result {label}")
         self.assertEqual(result["updated_at"], result["chairman"]["completed_at"])
-        self.assertEqual((self.output / "final.md").read_text().strip(), result["chairman"]["text"])
+        self.assertEqual((self.output / "final.md").read_text(), result["chairman"]["text"])
         self.assertEqual(verification, result["chairman"]["verification"])
         self.assertEqual(verification[0]["finding"], f"Finding {label}")
         self.assertIn(f"Review result {label}", (self.output / "report.md").read_text())
