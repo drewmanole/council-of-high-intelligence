@@ -166,6 +166,16 @@ class CodexWorkerTests(unittest.TestCase):
                           {"method": "item/completed", "params": {"threadId": "other", "turnId": TURN,
                                                                   "item": search}}, web_search=True)
 
+    def test_worker_accepts_both_explicit_astra_models(self):
+        for model in worker.SUPPORTED_MODELS:
+            argv = ["worker.py", "/fixture/codex", model, "high", "1", "--web-search"]
+            with (self.subTest(model=model), patch.object(sys, "argv", argv),
+                  patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Prompt"), encoding="utf-8")),
+                  patch.object(sys, "stdout", io.StringIO()), patch.object(worker, "run", return_value={}) as run):
+                self.assertEqual(worker.main(), 0)
+                self.assertEqual(run.call_args.args[1], model)
+                self.assertTrue(run.call_args.args[-1])
+
     def test_only_live_search_flag_changes_the_native_server_command(self):
         for enabled in (False, True):
             with self.subTest(enabled=enabled), patch.object(worker.subprocess, "Popen") as popen:

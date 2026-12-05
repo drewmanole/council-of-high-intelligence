@@ -16,7 +16,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
 from .context import exclusion_reason
-from .codex_worker import _web_event
+from .codex_worker import SUPPORTED_MODELS, _web_event
 
 
 VERSION = "0.173.0"
@@ -37,8 +37,9 @@ def validate(participant: dict) -> None:
     version = participant.get("version")
     if not isinstance(version, str) or version not in _DIGESTS:
         raise RouteError("Codex requires a verified CLI version from the local guide.")
-    if participant.get("model") != MODEL or participant.get("reasoning_effort") != EFFORT:
-        raise RouteError(f"Codex requires {MODEL} with {EFFORT} reasoning effort.")
+    if participant.get("model") not in SUPPORTED_MODELS or participant.get("reasoning_effort") != EFFORT:
+        models = " or ".join(SUPPORTED_MODELS)
+        raise RouteError(f"Codex requires {models} with {EFFORT} reasoning effort.")
     command = participant.get("command")
     if not isinstance(command, list) or len(command) != 1 or not Path(command[0]).is_absolute():
         raise RouteError("Set an absolute path to one Codex executable.")
@@ -134,7 +135,7 @@ def _copy_binary(source: Path, state: Path, version: str, workspace: Path,
 
 
 def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
-                       env: dict[str, str], cancel_event=None) -> None:
+                       env: dict[str, str], model_slug: str, cancel_event=None) -> None:
     result = run_process([str(executable), "debug", "models", "--bundled"], cwd=workspace, env=env,
                          timeout=15, max_output_bytes=4 * 1024 * 1024, cancel_event=cancel_event)
     if result.status == "interrupted":
@@ -142,7 +143,7 @@ def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
     try:
         if result.status != "ok":
             raise ValueError
-        model, = (entry for entry in json.loads(result.stdout)["models"] if entry.get("slug") == MODEL)
+        model, = (entry for entry in json.loads(result.stdout)["models"] if entry.get("slug") == model_slug)
         if EFFORT not in {option["effort"] for option in model["supported_reasoning_levels"]}:
             raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -199,7 +200,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         raise CollectionCancelled
     if result.status != "ok" or result.stdout.strip() != f"codex-cli {version}":
         raise RouteError("The verified Codex executable did not confirm its version.")
-    _write_tool_policy(executable, codex_home, workspace, env, cancel_event)
+    model = participant["model"]
+    _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event)
     path = _auth_path(participant["auth"]["path"], source_env)
     login, secrets = _read_login(path, participant.get("timeout_seconds", 240) + 60)
     auth_file = codex_home / "auth.json"
@@ -213,7 +215,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             auth_file.unlink(missing_ok=True)
 
     argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")),
-            str(executable), MODEL, EFFORT, str(stage)]
+            str(executable), model, EFFORT, str(stage)]
     web_search = participant.get("web_search", False)
     if web_search:
         argv.append("--web-search")
@@ -228,7 +230,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     return PreparedCommand(
         argv,
         env, workspace, {"adapter": "codex_exec", "version": version, "binary_sha256": _DIGESTS[version],
-                         "model": MODEL, "model_evidence": "app-server thread configuration",
+                         "model": model, "model_evidence": "app-server thread configuration",
                          "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
                          "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",
                          "environment_access": "disabled", "web_search": "live" if web_search else "disabled"},

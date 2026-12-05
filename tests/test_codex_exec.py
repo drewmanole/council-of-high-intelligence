@@ -125,6 +125,32 @@ class CodexExecTests(unittest.TestCase):
         with self.assertRaises(RouteError):
             codex_exec.parse(json.dumps(response), codex_exec.MODEL, 1)
 
+    def test_both_installed_astra_models_keep_their_explicit_route(self):
+        write_private(self.auth, json.dumps(self.login()))
+        for model in codex_exec.SUPPORTED_MODELS:
+            with self.subTest(model=model):
+                participant = {**self.participant, "model": model, "web_search": True}
+                codex_exec.validate(participant)
+                workspace = self.root / model
+                workspace.mkdir()
+                state = self.root / (model + "-state")
+                state.mkdir()
+                bundled = {"slug": model, "supported_reasoning_levels": [{"effort": "high"}]}
+                with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
+                      patch.object(codex_exec, "run_process", side_effect=[
+                          SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
+                          SimpleNamespace(status="ok", stdout=json.dumps({"models": [bundled]})),
+                      ])):
+                    prepared = codex_exec.prepare(participant, 1, workspace, state, {}, {})
+                catalog, = json.loads((Path(prepared.env["CODEX_HOME"]) / "council-models.json").read_text())["models"]
+                self.assertEqual(catalog["slug"], model)
+                self.assertEqual(prepared.metadata["model"], model)
+                self.assertEqual(prepared.argv[4], model)
+                result = {"model": model, "reasoning_effort": "high", "text": "Answer", "web_events": []}
+                self.assertEqual(prepared.parse_response(json.dumps(result), model, 1).observed_models, [model])
+                with self.assertRaises(RouteError):
+                    prepared.parse_response(json.dumps(result), "unsupported-model", 1)
+
     def test_response_requires_the_exact_model_and_effort(self):
         result = {"model": codex_exec.MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer."}
         self.assertEqual(codex_exec.parse(json.dumps(result), codex_exec.MODEL, 1).text, "Fixture answer.")

@@ -6,6 +6,11 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2026.12.12-beta] - 2026-12-05
+
+### Fixed
+- Retain explicit support for both Astra model IDs from the local installation.
+
 ## [2026.12.11-beta] - 2026-12-05
 
 ### Added

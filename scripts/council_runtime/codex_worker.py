@@ -19,6 +19,7 @@ from council_runtime.common import RouteError
 from council_runtime.context import _read_beneath
 
 
+SUPPORTED_MODELS = ("gpt-6-astra", "gpt-6.2-astra")
 MAX_LINE = 8 * 1024 * 1024
 MAX_STREAM = 24 * 1024 * 1024
 MAX_SOURCE_BYTES = 100_000_000  # The upper limit for max_file_bytes.
@@ -486,7 +487,7 @@ def main() -> int:
         web_search = bool(source_manifest and source_manifest[0] == "--web-search")
         if web_search:
             source_manifest.pop(0)
-        if (not Path(binary).is_absolute() or model != "gpt-6.2-astra"
+        if (not Path(binary).is_absolute() or model not in SUPPORTED_MODELS
                 or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
             raise WorkerError("policy")
         source_files = None
