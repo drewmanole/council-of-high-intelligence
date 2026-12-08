@@ -572,8 +572,9 @@ leaves the original invalid review available. Protocol errors, tool violations,
 provider failures, timeouts, and output limits do not trigger repair. If the full
 repair prompt exceeds an input limit, Council skips it without truncation.
 
-A repair uses the current participant timeout, including any live increase. It can add one full timeout
-to collection. It can also use more provider quota. Council must confirm the same
+A repair uses the current round's base budget or its fixed manual limit. It
+does not receive the automatic answer window. It can add one full budget to
+collection. It can also use more provider quota. Council must confirm the same
 selected credential before dispatch. If it cannot, it skips repair with an explicit
 reason. The current Antigravity Keychain route does not expose this identity and
 therefore skips author repair. This does not affect its normal two-round calls.
@@ -670,82 +671,178 @@ extra compaction fields, repeated notifications, and process termination.
 
 ## Request time limits
 
-Council uses one time limit for each request. Independent answers, peer reviews,
-and format repair each receive a new budget. The built-in default is 300 seconds.
-The limit does not include local preparation and does not limit the whole run.
+Council assigns a budget to each model request. Independent answers, peer
+reviews, and format repair are separate requests. The built-in base is 300
+seconds. Local preparation is outside the budget. This is not a deadline for
+the whole Council run.
 
-Set the shared value at the top level of the strict JSON configuration:
+Set a shared base with top-level `timeout_seconds`. A participant's
+`timeout_seconds` takes priority over this value. A launch option
+`--timeout-seconds N` takes priority over both and selects fixed manual limits
+for every model. A budget must be a finite number from 0.05 through 3600
+seconds. Strings and booleans are not accepted.
+
+### Automatic policy
+
+Automatic time limits are enabled by default, including configurations that
+have no `auto_timeout` field. The defaults are:
 
 ```json
 {
-  "schema_version": 1,
   "timeout_seconds": 300,
-  "participants": [
-    {
-      "id": "seat-alpha",
-      "type": "openai-compatible",
-      "model": "selected-model-alpha",
-      "base_url": "https://provider.example/v1",
-      "auth": {"mode": "env", "env": "PROVIDER_KEY"},
-      "timeout_seconds": 600
-    },
-    {
-      "id": "seat-beta",
-      "type": "openai-compatible",
-      "model": "selected-model-beta",
-      "base_url": "https://provider.example/v1",
-      "auth": {"mode": "env", "env": "PROVIDER_KEY"}
-    }
-  ]
+  "auto_timeout": {
+    "enabled": true,
+    "grace_seconds": 300,
+    "max_seconds": 1200,
+    "learn_from_history": true
+  }
 }
 ```
 
-Here, `seat-alpha` receives 600 seconds and `seat-beta` receives 300 seconds.
-Existing participant settings remain valid. Values must be finite numbers from
-0.05 through 3600 seconds. Strings and booleans are not accepted.
+This is a configuration fragment; the usual participant configuration is still
+required. A shared base of 600 seconds keeps the same automatic window and
+ceiling. Use `enabled: false` for fixed configured budgets. Use
+`learn_from_history: false` to keep the answer window but disable learned bases.
 
-The `--timeout-seconds N` option on `preflight`, `start`, or `run` selects one
-limit for all models in that run. It overrides participant and shared settings.
-Pass the same value to preparation and launch. The user's configuration is not
-changed. The detached launch receipt keeps the original configuration hash.
-The launch override is stored in the hashed launch request.
+Use `--auto-timeout` or `--no-auto-timeout` on `preflight`, `start`, or `run` to
+select the automatic policy for one run. Pass the same options to preparation
+and launch. `--timeout-seconds N` always selects fixed limits and disables
+automatic increases. Combining it with `--auto-timeout` is an error. These
+options do not change the user's configuration. The detached launch keeps the
+original configuration hash and stores overrides in the hashed launch request.
+
+Preflight accepts `--mode review` or `--mode architecture` to select the matching
+history groups. Its default is `architecture`. For a review run, pass
+`--mode review` to preflight as well as to launch.
+
+Different resolved participant bases disable the automatic policy for the run.
+The configured budgets remain in force. A base above the automatic ceiling
+also disables automatic increases; Council does not reduce that base. Saved
+status explains why the policy is disabled.
+
+Each round uses its own policy. Council first selects a shared base from the
+configuration and any usable history estimates. It then tries to collect all
+participants. The answer threshold is `max(2, ceil(2 * N / 3))`, where `N` is
+the number of participants in that round. For three participants, the threshold
+is two. Only distinct participants with final status `ok` count. Errors and
+invalid ballots do not count. A successful format repair can make its original
+participant count once.
+
+At the first threshold event, calculate the request budget as follows:
+
+```text
+B = shared base for this round
+Q = elapsed time from the first actual request start to the threshold event
+G = grace_seconds
+C = max_seconds
+budget = min(C, max(B, Q + G))
+```
+
+The window opens once. It cannot reduce an existing budget. With a 600-second
+base, a 300-second window, and a 1200-second ceiling:
+
+- A second valid answer at 180 seconds leaves the budget at 600 seconds.
+- A second valid answer at 540 seconds raises the budget to 840 seconds.
+- If fewer than two valid answers arrive before expiry, there is no window.
+
+Each model measures the common budget from its own actual request start. A
+later start can therefore produce a later stop time. Tool events, log messages,
+and status checks do not renew the window. Council does not start the next
+round at the threshold. It waits for all requests to finish or reach their
+budgets, then follows the normal partial-result rules.
+
+The next round calculates a new base; it does not inherit the previous round's
+window. Format repair receives that round's base or its fixed manual limit.
+It does not receive an additional automatic window. The automatic policy never
+restarts an expired request, retries a provider call, changes a participant,
+or sends a duplicate request.
+
+### Duration history
+
+The local history groups observations by route, model, reasoning effort,
+Council mode, web-search setting, round, and request kind. Main requests and
+format repairs have separate groups. Repair observations do not train the
+main-request base. Only request execution time is measured; local preparation
+and time spent waiting for an execution guard are excluded.
+
+For each group, use at most the latest 200 observations from the last 90 days.
+At least 30 eligible observations are required before the estimate can affect
+a base. The estimate is the 95th percentile (`p95`). The round's shared base is
+the maximum of the configured base and the available model estimates, bounded
+by the automatic ceiling. The selected base is fixed before dispatch. History
+can raise a configured base but cannot lower it.
+
+A completed provider response is a measured duration. This includes a review
+with an invalid ballot format; response quality is separate from elapsed time.
+A timeout is a right-censored observation: the request took longer than the
+observed limit, but its completion time is unknown. The Kaplan-Meier estimate
+accounts for this distinction. Route errors, cancellations, and interrupted
+requests do not train the estimate. If the data cannot establish `p95`, Council
+keeps the configured base and records the reason. The estimate is not a promise
+that 95% of future requests will finish in time.
+
+The history database is `$XDG_STATE_HOME/council/latency.sqlite3`, or
+`~/.local/state/council/latency.sqlite3` when `XDG_STATE_HOME` is not set. It stores
+route fingerprints, request identifiers, outcomes, and timings. It does not
+store questions, answers, or credentials. Transactions prevent lost concurrent
+updates, and request identifiers prevent duplicate observations. Reads from
+preflight do not create a missing database. If history is unavailable or
+invalid, collection continues without learning and records a warning.
+
+The bounded group wait adapts the [Aggregator pattern in Spring
+Integration](https://docs.spring.io/spring-integration/reference/aggregator.html).
+The duration estimate follows the [NIST Kaplan-Meier
+procedure](https://www.itl.nist.gov/div898/handbook/apr/section2/apr215.htm).
+Council keeps separate request budgets rather than one group deadline.
+
+### Manual changes during a run
 
 Increase an active foreground or detached collection with either command:
 
 ```bash
-python3 scripts/council.py extend --run-dir /private/run/path --timeout-seconds 600
+python3 scripts/council.py extend --run-dir /private/run/path --timeout-seconds 900
 python3 scripts/council.py extend --run-dir /private/run/path --add-seconds 300
 ```
 
 The first form sets the full budget from each request's start. If a request has
-run for four minutes, a 600-second budget leaves six minutes. It cannot be less
-than any current participant limit. An equal value makes no change. The second
-form adds time to each participant's budget and preserves differences between
+run for four minutes, a 900-second budget leaves eleven minutes. It cannot be
+less than any current granted limit, including an automatic increase. The
+second form adds time to the granted budgets. It preserves differences between
 participants. The two options cannot be combined. Each result must be at most
 3600 seconds.
 
-An increase applies to active requests and all later requests in the same run.
-It does not restart a request or send another HTTP request. Finished and expired
-requests keep their results. The request loop checks the current budget even
-when a child has closed its output pipes. The outer process owns the API wall
-time limit; the HTTP worker has no separate fixed socket timeout.
+A successful command selects fixed manual limits for the rest of the run,
+even if the requested limit equals the current limit. Further automatic
+increases stop. Manual limits apply to active requests and later rounds,
+including format repair. A rejected command changes neither the limits nor
+the automatic policy. Manual limits can exceed the automatic ceiling.
 
-Timeout control uses an owner lock and `timeouts.json`, separate from the frozen
-configuration. State changes use the existing state lock and atomic writes.
-The command receipt contains the run ID, revision, and effective participant
-limits. `status` also shows sources, active request times, and the change history.
-Saved results include this history. Source values are `default`, `config`,
-`participant`, `launch`, and `runtime`. Time measurements use a monotonic clock;
-wall timestamps are diagnostic only.
+Finished and expired requests keep their results. An increase does not restart
+a request or send another HTTP request. The request loop checks the current
+budget even when a child has closed its output pipes. The outer process owns
+the API wall time limit; the HTTP worker has no separate fixed socket timeout.
 
-Expiry and increases use the same lock. Once the request loop claims expiry,
-an increase cannot revive that request. Cancellation takes priority. A finished
+### State and failure handling
+
+Timeout control uses an owner lock and `timeouts.json`, separate from the
+frozen configuration. Expiry, automatic changes, manual changes, and answer
+registration share the state lock and atomic writes. Once expiry is recorded,
+a change cannot revive the request. Cancellation takes priority. A finished
 or stopped collection cannot be extended. Runs made by older runtimes without
-timeout control also cannot be extended. Unknown owner state is an error.
+timeout control also cannot be extended. Existing saved runs remain readable.
+Unknown owner state is an error.
 
-Codex requests retain the selected login and its original expiry. An increase
-that would exceed an active request's checked login lifetime, including the
-60-second reserve, is rejected for all participants. No credentials are refreshed
-or replaced. Future requests check the current budget during preparation and
-again before dispatch. Other provider failures remain possible after an increase.
-If confirmation fails, inspect `status` before another additive operation.
+`preflight`, `status`, and the report show the configured base, learned estimate,
+effective limits, automatic ceiling, policy state, and reasons for changes or
+disabled behavior. The command receipt confirms a manual change with the run
+ID, revision, and effective participant limits. Saved results include the change
+history. Time measurements use a monotonic clock; wall timestamps are diagnostic
+only. If confirmation fails, inspect `status` before another additive operation.
+
+Codex requests retain the selected login and its original expiry. A manual
+increase that would exceed an active request's checked login lifetime,
+including the 60-second reserve, is rejected for all participants. If a common
+automatic increase cannot fit the checked login lifetime, Council retains the
+current budget and records the reason. No credentials are refreshed or replaced.
+Future requests check the current budget during preparation and again before
+dispatch. Other provider failures remain possible after an increase.

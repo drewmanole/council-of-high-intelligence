@@ -21,6 +21,11 @@ to the result later. Both modes use `start` to launch an independent collection
 worker. Use `status` and `results` to inspect saved work. See the
 [local guide](docs/local-codex.md) for host limits.
 
+Automatic time limits use local duration history and one bounded wait for
+missing answers. Each request keeps its own budget. An explicit launch limit or
+a live manual increase selects fixed limits for that run. See
+[request time limits](docs/local-codex.md#request-time-limits) for defaults and controls.
+
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke
 `$council` in your local Codex project. Python 3.11+ is required; the runner has no

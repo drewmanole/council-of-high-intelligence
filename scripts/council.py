@@ -27,6 +27,8 @@ def main() -> int:
                             ("start", "start a detached collection worker and return its receipt")):
         run = commands.add_parser(name, help=help_text)
         run.add_argument("--timeout-seconds", type=float, help="per-request limit for every model in this run")
+        run.add_argument("--auto-timeout", action=argparse.BooleanOptionalAction, default=None,
+                         help="enable or disable automatic request budgets")
         run.add_argument("--config", type=Path, required=True)
         run.add_argument("--mode", choices=("review", "architecture"), required=True)
         run.add_argument("--question-file", type=Path, required=True)
@@ -55,6 +57,10 @@ def main() -> int:
     validate.add_argument("--config", type=Path, required=True)
     check = commands.add_parser("preflight", help="check local participant readiness without provider calls")
     check.add_argument("--timeout-seconds", type=float, help="per-request limit for every model in this run")
+    check.add_argument("--auto-timeout", action=argparse.BooleanOptionalAction, default=None,
+                       help="enable or disable automatic request budgets")
+    check.add_argument("--mode", choices=("review", "architecture"), default="architecture",
+                       help="select the history group; default: architecture")
     check.add_argument("--config", type=Path, required=True)
     login = commands.add_parser("agy-login", help="sign in to a dedicated Antigravity profile")
     login.add_argument("--profile", type=Path, required=True)
@@ -100,7 +106,8 @@ def main() -> int:
             print(json.dumps({"status": "valid", "participants": len(config["participants"]), "provider_calls": 0}))
             return 0
         if args.command == "preflight":
-            result = preflight(load_config(args.config), timeout_override=args.timeout_seconds)
+            result = preflight(load_config(args.config), timeout_override=args.timeout_seconds,
+                               auto_override=args.auto_timeout, mode=args.mode)
             print(json.dumps(result))
             return 0 if result["status"] == "ready" else 2
         if args.command == "synthesis-sources":
@@ -130,6 +137,7 @@ def main() -> int:
                 repo=args.repo.resolve() if args.repo else None, materials=[p.resolve() for p in args.material],
                 source_paths=[absolute_source(path) for path in args.source_file],
                 diff_ref=args.diff, include=args.include, output=args.output.resolve(), timeout_override=args.timeout_seconds,
+                auto_override=args.auto_timeout,
             )
         if args.command == "start":
             print(json.dumps(result))

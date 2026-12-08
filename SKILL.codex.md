@@ -109,11 +109,31 @@ to the configured providers.
 
 ## Request time limits
 
-Each model request has its own time limit. The built-in default is 300 seconds.
-A top-level `timeout_seconds` sets the shared configuration value. A participant's
-`timeout_seconds` overrides that value. A launch option `--timeout-seconds N`
-overrides both for all models in that run. Pass the same option to `preflight`
-and `start`. Do not edit the user's configuration to change one run.
+Each model request has its own time limit. The built-in base is 300 seconds.
+A top-level `timeout_seconds` sets the shared base. A participant's
+`timeout_seconds` overrides that value. This is a budget for each request, not
+a deadline for the whole run.
+
+Automatic time limits are enabled by default. In each round, Council can raise
+the shared base from local duration history. After enough valid answers arrive,
+it can allow one additional window. The default window is 300 seconds and the
+automatic ceiling is 1200 seconds per request. Council still tries to collect
+every selected participant. It does not move to the next round at the threshold.
+Errors and invalid reviews do not count as valid answers. Tool events and status
+checks do not renew the window. The next round starts with a new base.
+
+Use `auto_timeout` in the configuration to change this policy. Use
+`--no-auto-timeout` to disable it for one run, or `--auto-timeout` to enable it.
+A launch option `--timeout-seconds N` instead selects a fixed limit for all
+models and disables automatic increases. Do not combine it with
+`--auto-timeout`. Pass the same options to `preflight` and `start`. Do not edit
+the user's configuration to change one run. Different participant bases or a
+base above the automatic ceiling disable automatic increases with a saved reason.
+See [the time limit rules](docs/local-codex.md#request-time-limits) for the exact
+window, history, and format repair behavior.
+
+For a review run, pass `--mode review` to `preflight` so it selects the matching
+history group. Preflight uses `architecture` when no mode is supplied.
 
 For a live increase, have the same runner subagent use the saved run path:
 
@@ -124,16 +144,26 @@ python3 "$SKILL_DIR/scripts/council.py" extend --run-dir "$RUN_PARENT/results" -
 
 Use the first form for "wait up to 10 minutes". It sets the full limit from each
 request's start. Use the second for "add 5 minutes". It adds time to each current
-limit. Changes apply to active requests and later rounds, including format
-repair. They do not restart finished or timed-out requests. A live change cannot
-reduce any model's limit. Each resulting limit must be at most 3600 seconds.
-An increase cannot extend a request past its checked Codex login lifetime.
+limit, including time already granted by the automatic policy. A successful
+command selects fixed manual limits and disables further automatic increases
+for the run. Changes apply to active requests and later rounds, including
+format repair. They do not restart finished or timed-out requests. A live
+change cannot reduce any model's limit. Each resulting limit must be at most
+3600 seconds. An increase cannot extend a request past its checked Codex login
+lifetime. A rejected command does not change the automatic policy.
 
 Check the command receipt and then `status`. Confirm an increase only when the
 saved state shows it. If confirmation is unavailable, report the saved state
 and path. Do not repeat an additive change when its outcome is unknown.
 Old runs without timeout control cannot be extended. Do not restart them unless
 the user requests a new run. A change affects this run only.
+
+Report the saved base, effective limit, automatic ceiling, and reason for a
+change or disabled policy. Do not claim that a live process or a tool event
+proves useful progress. Local history contains durations and route fingerprints;
+it does not contain questions, answers, or credentials. A history failure falls
+back to the configured base with a warning. No provider call is repeated or
+replaced to manage its time limit.
 
 ## Web research
 

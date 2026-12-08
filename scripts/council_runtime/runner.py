@@ -22,7 +22,7 @@ from .common import (
     resolve_command, run_process, state_lock, write_private,
 )
 from .config import adapter_for, validate_config
-from .timeouts import DEFAULT_TIMEOUT_SECONDS, TimeoutController, resolved_participants, timeout_status
+from .timeouts import DEFAULT_TIMEOUT_SECONDS, TimeoutController, auto_settings, resolved_participants, timeout_status
 from .context import ContextError, digest, freeze_repository, freeze_sources, initial_context
 from .event_journal import merge_event_journals
 from .protocol import (
@@ -138,20 +138,23 @@ def _snapshot_unchanged(workspace: Path, manifest: dict, owned_files: dict | Non
 
 
 def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, prompt: str, limits: dict,
-            manifest: dict, labels: list[str] | None, cancel_event=None, *, timeout_controller=None) -> dict:
+            manifest: dict, labels: list[str] | None, cancel_event=None, *, timeout_controller=None,
+            request_kind="initial") -> dict:
     if prepared is None:
         return record
     if cancel_event is not None and cancel_event.is_set():
         record.update(status="interrupted", error="Collection stopped before this request.", finished_at=utc_now())
         return redact(record, prepared.secrets)
     record["started_at"] = utc_now()
+    budget = None
     file_mode = manifest.get("scope") == "selected source files"
     try:
         guard = prepared.execution_guard or nullcontext
         with guard() as lock_fd:
             check_cancelled(cancel_event)
             record["attempts"] = 1
-            budget_context = (timeout_controller.request(participant["id"], record["stage"], prepared.credential_expires_at)
+            budget_context = (timeout_controller.request(participant["id"], record["stage"], prepared.credential_expires_at,
+                                                         kind=request_kind)
                               if timeout_controller is not None else nullcontext(None))
             with budget_context as budget:
                 process = run_process(
@@ -161,6 +164,8 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
                     stdin_format=prepared.stdin_format, pass_fds=() if lock_fd is None else (lock_fd,),
                     **({"time_budget": budget} if budget is not None else {}),
                 )
+                if budget is not None:
+                    budget.record_process(process)
         record.update(exit_code=process.exit_code, status=process.status, duration_seconds=process.duration_seconds)
         if prepared.keep_raw_output:
             record.update(stdout=process.stdout, stderr=process.stderr)
@@ -229,6 +234,8 @@ def _invoke(participant: dict, record: dict, prepared: PreparedCommand | None, p
         record.update(status="route_error", error=error)
     except Exception as exc:
         record.update(status="route_error", error=f"Adapter response failed: {type(exc).__name__}")
+    if timeout_controller is not None:
+        timeout_controller.complete(participant, record["stage"], budget, record["status"])
     if event_log := prepared.metadata.get("event_log_path"):
         output = Path(event_log).parent.parent.parent
         stage = record["stage"]
@@ -310,7 +317,7 @@ def _execute_review_repair_unchecked(participant: dict, original: PreparedComman
                            temporary: Path, snapshot: Path, source_env: dict, limits: dict,
                            labels: list[str], cancel_event, event_root: Path | None, timeout_controller=None) -> dict:
     """Run one reserved request. The coordinator alone saves collection checkpoints."""
-    selected = {**(timeout_controller.selected(participant) if timeout_controller is not None else participant),
+    selected = {**(timeout_controller.selected(participant, 2, "format_repair") if timeout_controller is not None else participant),
                 "web_search": False}
     repair_temporary = temporary / "review-repairs" / participant["id"] / "attempt-1"
     repair_temporary.mkdir(parents=True, mode=0o700)
@@ -331,7 +338,8 @@ def _execute_review_repair_unchecked(participant: dict, original: PreparedComman
                       error="The selected credential changed before format repair.", finished_at=utc_now())
         return record
     return _invoke(selected, record, prepared, prompt, limits, {"files": []}, labels, cancel_event,
-                   **({"timeout_controller": timeout_controller} if timeout_controller is not None else {}))
+                   **({"timeout_controller": timeout_controller, "request_kind": "format_repair"}
+                      if timeout_controller is not None else {}))
 
 
 def _execute_review_repair(participant: dict, original: PreparedCommand, prompt: str,
@@ -374,6 +382,7 @@ def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path
               timeout_controller=None) -> list[dict]:
     """Finish all preflights before submitting all paid calls concurrently."""
     if timeout_controller is not None:
+        timeout_controller.begin_stage(participants, stage)
         participants = [timeout_controller.selected(p) for p in participants]
     payload = prompt.encode("utf-8")
     input_sha256 = digest(payload)
@@ -385,6 +394,9 @@ def run_stage(participants: list[dict], stage: int, prompt: str, temporary: Path
                                    "event_limit": limits["max_output_bytes"]} if event_root is not None else {}))
                    for p in participants]
         prepared = [future.result() for future in futures]
+        if timeout_controller is not None:
+            timeout_controller.ready_stage(stage, prepared)
+            participants = [timeout_controller.selected(p, stage) for p in participants]
         if source_files is not None or any(p.get("web_search", False) for p in participants):
             check_cancelled(cancel_event)
             failures = [record for record, command in prepared if command is None]
@@ -505,6 +517,17 @@ def _report(result: dict) -> str:
         lines.extend(["", "## Request time limits", ""])
         for pid, policy in timeout_state["participants"].items():
             lines.append(f"- {pid}: {policy['timeout_seconds']} seconds ({policy['source']}).")
+        if automatic := timeout_state.get("automatic"):
+            lines.append(f"- Automatic budgets: {automatic['reason']}. Ceiling: {automatic['max_seconds']} seconds.")
+        for stage, plan in timeout_state.get("stages", {}).items():
+            lines.append(f"- Stage {stage}: configured {plan['configured_seconds']} seconds; "
+                         f"base {plan['base_seconds']} seconds; effective {plan['budget_seconds']} seconds "
+                         f"({plan['reason']}).")
+            for pid, estimate in plan["estimates"].items():
+                lines.append(f"  - {pid}: p95 {estimate['estimate_seconds']}; "
+                             f"samples {estimate['samples']} ({estimate['reason']}).")
+        for warning in timeout_state.get("warnings", []):
+            lines.append(f"- Warning: {warning}")
         for change in timeout_state["history"]:
             lines.append(f"- Change {change['revision']}: {change['operation']} {change['value']} seconds. "
                          f"Effective limits: {json.dumps(change['current'], sort_keys=True)}.")
@@ -703,9 +726,10 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                 materials: list[Path], diff_ref: str | None, include: list[str],
                 output: Path, source_env: dict | None = None, cancel_event=None,
                 reserved_output: bool = False, source_paths: list[Path] | None = None,
-                timeout_override=None, run_id=None) -> dict:
+                timeout_override=None, run_id=None, auto_override=None) -> dict:
     config = validate_config(config)
     resolved_participants(config, timeout_override)
+    auto_settings(config, timeout_override, auto_override)
     if not question.strip():
         raise RouteError("The question must not be empty")
     if mode == "review" and repo is None:
@@ -717,7 +741,8 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
         output.mkdir(parents=True, exist_ok=False, mode=0o700)
     result = None
     try:
-        with TimeoutController(output, config, timeout_override, run_id) as controller:
+        with TimeoutController(output, config, timeout_override, run_id, auto_override=auto_override,
+                               mode=mode, cancel_event=cancel_event) as controller:
             selected = dict(config, participants=resolved_participants(config, timeout_override))
             result = _collect_council(
                 selected, question=question, mode=mode, repo=repo, materials=materials,

@@ -1,5 +1,5 @@
 schema_version: 1
-version: "2026.12.19-beta"
+version: "2026.12.20-beta"
 skill-dependencies: []
 sources:
   - kind: "repository"
@@ -30,3 +30,11 @@ sources:
     url: "https://github.com/google-gemini/gemini-cli"
     revision: "npm:@google/gemini-cli@0.72.0"
     used_for: "Defines the model and tool contract exercised by the Gemini loopback checks."
+  - kind: "document"
+    url: "https://docs.spring.io/spring-integration/reference/aggregator.html"
+    accessed_on: "2026-12-08"
+    used_for: "Provides the answer threshold and bounded group wait used by the automatic time limit policy. The Council policy keeps a separate budget for each request."
+  - kind: "document"
+    url: "https://www.itl.nist.gov/div898/handbook/apr/section2/apr215.htm"
+    accessed_on: "2026-12-08"
+    used_for: "Defines the Kaplan-Meier estimate used for duration history. Timed-out requests are right-censored observations, not completed answers."

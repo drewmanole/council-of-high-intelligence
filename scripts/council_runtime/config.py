@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .common import RouteError
-from .timeouts import validate_timeout
+from .timeouts import auto_settings, validate_timeout
 
 
 ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
@@ -80,7 +80,7 @@ def load_config(path: Path) -> dict:
 
 def validate_config(config: dict) -> dict:
     """Validate programmatic input and return a configuration with limits."""
-    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair", "timeout_seconds"}:
+    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair", "timeout_seconds", "auto_timeout"}:
         raise RouteError("Unknown configuration fields")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise RouteError("schema_version must be 1")
@@ -162,4 +162,5 @@ def validate_config(config: dict) -> dict:
         value = normalized_limits.setdefault(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 100_000_000:
             raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
+    auto_settings(config)
     return dict(config, participants=normalized_participants, limits=normalized_limits, review_repair=dict(repair))

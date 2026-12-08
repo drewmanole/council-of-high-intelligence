@@ -6,12 +6,14 @@ import concurrent.futures
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
+import time
 from pathlib import Path
 
 from .common import RouteError, clean_environment, resolve_command, run_process
 from .config import adapter_for
-from .timeouts import resolved_participants, resolve_timeout
+from .timeouts import auto_settings, resolved_participants, resolve_timeout, stage_plan
 from .compatibility import CompatibilityError
 
 
@@ -72,6 +74,8 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         # Use the collection route. Compatibility probes use fixture data and a
         # loopback server. Never execute the prepared provider command here.
         prepared = adapter.prepare(selected, 1, workspace, state, env, source_env)
+        if prepared.credential_expires_at is not None:
+            record["credential_expires_at"] = prepared.credential_expires_at
         if command is not None:
             checks["cli_version"] = prepared.metadata.get("version")
         for field in ("binary_sha256", "command_sha256", "compatibility", "warnings"):
@@ -103,19 +107,35 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
     return record
 
 
-def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout_override=None) -> dict:
+def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout_override=None,
+              auto_override=None, mode="architecture") -> dict:
     """Return local readiness for each participant in a validated configuration."""
     environment = dict(os.environ) if source_env is None else source_env
     participants = resolved_participants(config, timeout_override)
+    settings = auto_settings(config, timeout_override, auto_override)
+    warnings = []
+    try:
+        plans = {str(stage): stage_plan(config, participants, stage, mode, settings) for stage in (1, 2)}
+    except (OSError, sqlite3.Error, ValueError):
+        settings["learn_from_history"] = False
+        warnings.append("Latency history is unavailable. The configured base remains in use.")
+        plans = {str(stage): stage_plan(config, participants, stage, mode, settings) for stage in (1, 2)}
     with tempfile.TemporaryDirectory(prefix="council-preflight-") as temporary:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(participants)) as executor:
             root = Path(temporary)
             checks = [executor.submit(_check, participant, root / participant["id"], environment)
                       for participant in participants]
             reports = [check.result() for check in checks]
+    expiries = [report.pop("credential_expires_at") for report in reports if "credential_expires_at" in report]
+    for plan in plans.values():
+        if (plan["base_seconds"] > plan["configured_seconds"]
+                and any(time.time() + plan["base_seconds"] + 60 >= expiry for expiry in expiries)):
+            plan.update(base_seconds=plan["configured_seconds"], budget_seconds=plan["configured_seconds"],
+                        reason="credential_lifetime")
     for report, participant in zip(reports, config["participants"]):
         value, source = resolve_timeout(config, participant, timeout_override)
         report.update(timeout_seconds=value, timeout_source=source)
     ready = sum(report["status"] == "ready" for report in reports)
     status = "ready" if ready == len(reports) else "partial" if ready else "unavailable"
-    return {"status": status, "participants": reports, "provider_calls": 0}
+    return {"status": status, "participants": reports, "provider_calls": 0,
+            "automatic": settings, "stages": plans, "warnings": warnings, "mode": mode}
