@@ -35,7 +35,7 @@ class OpenCodeTests(unittest.TestCase):
             workspace.mkdir()
             state = root / "state"
             env = clean_environment(state)
-            with patch.object(opencode, "verify_version", return_value="2.4.4"), patch.object(opencode, "_reject_managed_config"):
+            with patch.object(opencode.compatibility, "ensure", return_value={"version": "2.4.5"}), patch.object(opencode, "_reject_managed_config"):
                 plan = opencode.prepare(participant(), 1, workspace, state, env, {
                     "MY_VENICE_KEY": "fixture-key", "OPENAI_API_KEY": "must-not-inherit",
                     "OPENCODE_CONFIG_CONTENT": '{"plugins":["danger"]}',
@@ -78,11 +78,29 @@ class OpenCodeTests(unittest.TestCase):
             {"action": "tool.use", "resource": "external_directory:*", "effect": "deny"},
         ])
 
-    def test_version_and_provider_fail_closed(self):
-        for update in ({"version": "1.18.0"}, {"version": "2.4.5"}, {"model": "openrouter/kimi"},
+    def test_explicit_provider_and_command_are_required(self):
+        for update in ({"model": "openrouter/kimi"},
                        {"model": "venice/auto" + "#max"}, {"command": "opencode run"}):
             with self.subTest(update=update), self.assertRaises(RouteError):
                 opencode.validate({**participant(), **update})
+
+    def test_versions_are_baselines_and_do_not_select_a_route(self):
+        for version in ("2.4.4", "2.4.5", "3.0.0"):
+            with self.subTest(version=version):
+                opencode.validate({**participant(), "version": version})
+        selected = participant()
+        selected.pop("version")
+        opencode.validate(selected)
+
+    def test_compatibility_failure_precedes_credential_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (patch.object(opencode, "_reject_managed_config"),
+                  patch.object(opencode.compatibility, "ensure", side_effect=RouteError("Missing run flag")),
+                  patch.object(opencode, "_api_key") as read_key):
+                with self.assertRaisesRegex(RouteError, "Missing run flag"):
+                    opencode.prepare(participant(), 1, root, root / "state", {}, {})
+            read_key.assert_not_called()
 
     def test_explicit_env_has_no_fallback_to_saved_or_other_env(self):
         with self.assertRaises(RouteError):

@@ -32,12 +32,13 @@ DISABLED_FEATURES = (
     "shell_tool", "unified_exec", "code_mode", "code_mode_host",
     "multi_agent", "multi_agent_v2", "apps", "hooks", "plugins", "remote_plugin",
     "browser_use", "computer_use", "skill_search", "sleep_tool", "tool_suggest",
-    "standalone_web_search", "request_permissions_tool",
+    "standalone_web_search", "request_permissions_tool", "goals", "view_image", "image_generation",
+    "default_mode_request_user_input",
 )
 STATUS_NOTIFICATIONS = {
     "account/updated", "account/rateLimits/updated", "thread/started",
     "thread/status/changed", "thread/tokenUsage/updated", "turn/moderationMetadata",
-    "remoteControl/status/changed",
+    "remoteControl/status/changed", "thread/settings/updated",
 }
 TURN_NOTIFICATIONS = {
     "turn/started", "turn/completed", "item/started", "item/completed",
@@ -227,6 +228,7 @@ class _Rpc:
         self.journal = journal
         self.phase = "initialize"
         self.last_message: dict = {}
+        self.expected_settings: dict | None = None
 
     def record(self, kind: str, data: dict) -> None:
         if self.journal is not None:
@@ -283,6 +285,8 @@ class _Rpc:
             params.get("status") != "disabled" or params.get("environmentId") is not None
         ):
             raise WorkerError("policy")
+        if method == "thread/settings/updated":
+            self._check_settings(params)
         if method in {"item/started", "item/completed"}:
             try:
                 _check_item(params.get("item"), file_mode, web_search)
@@ -290,6 +294,20 @@ class _Rpc:
                 exc.error_details.update(safe_details({"phase": self.phase, "method": method}))
                 raise
         return method, params
+
+    def _check_settings(self, params: dict) -> None:
+        expected = self.expected_settings
+        settings = _object(params.get("threadSettings"))
+        mode = _object(settings.get("collaborationMode"))
+        mode_settings = _object(mode.get("settings"))
+        if (expected is None or params.get("threadId") != expected["threadId"]
+                or any(settings.get(key) != expected[key] for key in ("model", "modelProvider", "effort", "cwd"))
+                or settings.get("environments") != [] or settings.get("approvalPolicy") != "never"
+                or settings.get("disabledPluginIds") != []
+                or settings.get("sandboxPolicy") != {"type": "readOnly", "networkAccess": False}
+                or mode.get("mode") != "default" or mode_settings.get("model") != expected["model"]
+                or mode_settings.get("reasoning_effort") != expected["effort"]):
+            raise WorkerError("policy", phase=self.phase, method="thread/settings/updated", check="session_settings")
 
     def request(self, request_id: int, method: str, params: dict, *, file_mode: bool = False, web_search: bool = False) -> dict:
         self.phase = method
@@ -521,20 +539,21 @@ def _collect(rpc: _Rpc, thread_id: str, turn_id: str,
 
 
 def _collect_turn(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
-            source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
+            source_files: dict[str, str] | None = None, web_search: bool = False, *,
+            _model_provider: str = "openai") -> dict:
     rpc.request(1, "initialize", {
         "clientInfo": {"name": "council", "version": "1"},
         "capabilities": {"experimentalApi": True},
     })
     rpc.send("initialized")
     thread_response = rpc.request(2, "thread/start", {
-        "model": model, "modelProvider": "openai", "environments": [],
+        "model": model, "modelProvider": _model_provider, "environments": [],
         "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": True,
         "allowProviderModelFallback": False,
         "dynamicTools": [_read_tool()] if source_files is not None else [],
         "cwd": str(Path.cwd()),
     })
-    if (thread_response.get("model") != model or thread_response.get("modelProvider") != "openai"
+    if (thread_response.get("model") != model or thread_response.get("modelProvider") != _model_provider
             or thread_response.get("reasoningEffort") != effort):
         raise WorkerError("unavailable")
     sandbox = _object(thread_response.get("sandbox"))
@@ -544,8 +563,12 @@ def _collect_turn(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
             or thread_response.get("cwd") not in (str(Path.cwd()), str(Path.cwd().resolve()))):
         raise WorkerError("policy", phase="thread/start", check="sandbox_config")
     thread_id = _identifier(_object(thread_response.get("thread")).get("id"))
+    rpc.expected_settings = {"threadId": thread_id, "model": model, "modelProvider": _model_provider,
+                             "effort": effort, "cwd": thread_response["cwd"]}
     params = {
         "threadId": thread_id, "model": model, "effort": effort, "environments": [],
+        "collaborationMode": {"mode": "default", "settings": {"model": model, "reasoning_effort": effort,
+                                                               "developer_instructions": None}},
         "input": [{"type": "text", "text": prompt, "text_elements": []}],
     }
     if stage == 2:
@@ -564,9 +587,11 @@ def _collect_turn(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
 
 
 def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
-            source_files: dict[str, str] | None = None, web_search: bool = False) -> dict:
+            source_files: dict[str, str] | None = None, web_search: bool = False, *,
+            _model_provider: str = "openai") -> dict:
     try:
-        return _collect_turn(rpc, prompt, model, effort, stage, source_files, web_search)
+        return _collect_turn(rpc, prompt, model, effort, stage, source_files, web_search,
+                             _model_provider=_model_provider)
     except WorkerError as exc:
         params = rpc.last_message.get("params")
         item = params.get("item") if isinstance(params, dict) else None
@@ -577,9 +602,7 @@ def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
         raise
 
 
-def run(binary: str, model: str, effort: str, stage: int, prompt: str,
-        source_files: dict[str, str] | None = None, web_search: bool = False, *,
-        journal: EventJournal | None = None) -> dict:
+def server_command(binary: str, web_search: bool) -> list[str]:
     argv = [
         binary, "app-server", "--stdio", "--strict-config",
         "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
@@ -587,6 +610,13 @@ def run(binary: str, model: str, effort: str, stage: int, prompt: str,
     ]
     for feature in DISABLED_FEATURES:
         argv.extend(["--disable", feature])
+    return argv
+
+
+def run(binary: str, model: str, effort: str, stage: int, prompt: str,
+        source_files: dict[str, str] | None = None, web_search: bool = False, *,
+        journal: EventJournal | None = None) -> dict:
+    argv = server_command(binary, web_search)
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         try:

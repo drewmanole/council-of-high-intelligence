@@ -67,12 +67,14 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         adapter = adapter_for(participant)
         if getattr(adapter, "CONTRACT_STATUS", None):
             checks["policy_contract"] = adapter.CONTRACT_STATUS
-        # Prepare the same isolated route used for first opinions. This checks the
-        # pinned CLI version and system policy before it reads local credentials.
-        # Never start the model command or the HTTP worker returned by prepare().
-        adapter.prepare(selected, 1, workspace, state, env, source_env)
+        # Use the collection route. Compatibility probes use fixture data and a
+        # loopback server. Never execute the prepared provider command here.
+        prepared = adapter.prepare(selected, 1, workspace, state, env, source_env)
         if command is not None:
-            checks["cli_version"] = participant["version"]
+            checks["cli_version"] = prepared.metadata.get("version", participant.get("version"))
+        for field in ("binary_sha256", "command_sha256", "compatibility", "configured_version", "warnings"):
+            if field in prepared.metadata:
+                checks[field] = prepared.metadata[field]
         web_search = participant.get("web_search", False)
         web_tools = {"opencode": ["webfetch", "websearch"], "antigravity": ["search_web"],
                      "codex_exec": ["web_search"]}.get(kind, []) if web_search else []

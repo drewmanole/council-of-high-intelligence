@@ -45,7 +45,11 @@ class PreflightTests(unittest.TestCase):
                       "version": opencode.VERSION, "model": "venice/test-model",
                       "auth": {"mode": "env", "env": "SELECTED_VENICE_KEY"}}
             missing = gemini_seat(str(root / "missing"))
-            with patch.object(opencode, "_reject_managed_config"), patch.dict(os.environ, {"VENICE_API_KEY": "other-key"}):
+            compatibility = {"version": opencode.VERSION, "binary_sha256": "fixture-digest",
+                             "compatibility": {"status": "verified", "cached": False}}
+            with (patch.object(opencode, "_reject_managed_config"),
+                  patch("council_runtime.compatibility.ensure", return_value=compatibility),
+                  patch.dict(os.environ, {"VENICE_API_KEY": "other-key"})):
                 result = preflight({"participants": [missing, venice, api_seat()]},
                                    {"SELECTED_VENICE_KEY": "fixture-venice", "SELECTED_API_KEY": "fixture-api"})
 
@@ -97,6 +101,28 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn("fixture-gemini", json.dumps(ready))
         self.assertEqual(old_node["participants"][0]["failed_check"], "node_version")
         self.assertIn("version contract mismatch", wrong_cli["participants"][0]["error"])
+
+    def test_preflight_reports_the_checked_binary_instead_of_the_configured_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = launcher(Path(directory) / "cli", "#!/bin/sh\nexit 8\n")
+            for kind, baseline, actual in (("opencode", "2.4.4", "2.4.5"), ("codex_exec", "0.173.0", "0.174.0")):
+                participant = {"id": "checked-cli", "type": kind, "command": [executable],
+                               "version": baseline, "model": "fixture-model", "auth": {"mode": "fixture"}}
+                metadata = {"version": actual, "configured_version": baseline, "binary_sha256": "checked-digest",
+                            "compatibility": {"status": "verified", "cached": True},
+                            "warnings": ["The installed version differs from the baseline."]}
+                prepared = PreparedCommand([executable], {}, Path(directory), metadata=metadata)
+                module = "codex_exec" if kind == "codex_exec" else "opencode"
+                with patch(f"council_runtime.{module}.prepare", return_value=prepared):
+                    result = preflight({"participants": [participant]}, {})
+                with self.subTest(kind=kind):
+                    checks = result["participants"][0]["checks"]
+                    self.assertEqual(result["status"], "ready")
+                    self.assertEqual(result["provider_calls"], 0)
+                    self.assertEqual(checks["cli_version"], actual)
+                    self.assertEqual(checks["configured_version"], baseline)
+                    self.assertEqual(checks["binary_sha256"], "checked-digest")
+                    self.assertEqual(checks["compatibility"]["status"], "verified")
 
     def test_api_only_checks_the_selected_local_auth_source(self):
         config = {"participants": [api_seat(), {**api_seat(), "id": "second", "model": "another-model"}]}

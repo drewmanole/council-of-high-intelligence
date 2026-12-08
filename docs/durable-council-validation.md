@@ -170,3 +170,38 @@ suppressed, or hidden. Skillshare was absent locally, so the scan was not rerun.
 
 No credentials, private transcripts, downloaded binaries, or token stores are
 included in the changes. No release or automatic merge is part of this work.
+
+
+## CLI compatibility checks on 2026-12-08
+
+Candidate `2026.12.17-beta` was checked on macOS arm64 with OpenCode `2.4.5`
+and Codex CLI `0.174.0`. A targeted set of 113 tests passed with no skipped tests.
+It covered compatibility/cache rules, configuration, preflight, both adapters,
+Codex event checks, and the affected foreground/background and package boundaries.
+This was not a full repository test run.
+
+The native checks ran the actual executables with local test servers and test
+credentials. Both rounds and all file/web mode combinations were checked.
+OpenCode also checked a second selected model, rejected an unknown model,
+ignored hostile project configuration, and preserved the source snapshot.
+Codex checks included a real signed executable copy and rejection of an unsigned
+executable. Shell and write attempts were rejected. The remaining advertised
+`request_user_input` helper was forced to run; Default mode rejected it without
+a user question. Native network isolation separately rejected an external TCP
+connection while the local test endpoints remained available.
+
+Preflight with the two existing route configurations returned `ready` for
+OpenCode `2.4.5` and Codex `0.174.0`. The previous `2.4.4` and `0.173.0` baselines
+produced warnings. `provider_calls` was `0`; provider authorization remained
+`not_checked`. A second preflight in the ordinary Codex execution sandbox used
+both cached results without a cache write lock or a new compatibility probe.
+
+The Codex native backend was a private test Responses provider, not the built-in
+OpenAI service. Web mode checked flags and synthetic hosted-search events; it
+did not check ChatGPT account access or real public search. OpenCode web mode
+checked tool exposure and local page reads, not a live Exa request.
+
+The Linux bubblewrap path was reviewed but not executed on this host. Bundle
+resource and symbolic-link identity were tested with local fixtures. A real
+signed CLI application bundle was not run. Skill and metadata validators passed
+on a separate staged candidate. The active skill installation was not changed.

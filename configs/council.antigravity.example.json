@@ -15,7 +15,6 @@
       "id": "seat-venice-kimi",
       "type": "opencode",
       "command": ["opencode"],
-      "version": "2.4.4",
       "model": "venice/kimi-k3-1-pro",
       "auth": {
         "mode": "opencode_db",

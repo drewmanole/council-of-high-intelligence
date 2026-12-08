@@ -191,7 +191,7 @@ class ConfigTests(unittest.TestCase):
                 with self.subTest(kind=kind, value=value), self.assertRaises(RouteError):
                     self.load(config)
 
-    def test_cli_prefix_flags_and_unpinned_versions_are_rejected(self):
+    def test_cli_prefix_flags_and_invalid_versions_are_rejected(self):
         for kind in ["gemini", "opencode"]:
             for command in ["gemini --model other", [], [None], ["tool", "bad\x00arg"],
                             ["tool", "--model", "other"], ["node", "--require", "untrusted.js"]]:
@@ -200,12 +200,31 @@ class ConfigTests(unittest.TestCase):
                 config["participants"][0]["command"] = command
                 with self.subTest(kind=kind, command=command), self.assertRaises(RouteError):
                     self.load(config)
-            for version in [None, [], 1, "latest", "^1.2.3", "1.2.3-preview", "0.0.1"]:
+            invalid = [None, [], 1, "latest", "^1.2.3"]
+            if kind == "gemini":
+                invalid.extend(["1.2.3-preview", "0.0.1"])
+            for version in invalid:
                 config = valid_config()
                 config["participants"][0] = cli_seat(kind)
                 config["participants"][0]["version"] = version
                 with self.subTest(kind=kind, version=version), self.assertRaises(RouteError):
                     self.load(config)
+
+    def test_compatible_cli_versions_are_optional_baselines(self):
+        codex = {"id": "codex-seat", "type": "codex_exec", "model": "fixture-model",
+                 "command": ["/missing/uninvoked/codex"], "reasoning_effort": "high",
+                 "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"}}
+        for seat in (cli_seat("opencode"), codex):
+            for version in (None, "2.4.5", "0.174.0", "0.173.0-alpha.4.1"):
+                selected = dict(seat)
+                selected.pop("version", None)
+                if version is not None:
+                    selected["version"] = version
+                config = valid_config()
+                config["participants"][0] = selected
+                with self.subTest(kind=seat["type"], version=version):
+                    loaded = self.load(config)["participants"][0]
+                    self.assertEqual(loaded.get("version"), version)
 
     def test_api_url_auth_or_query_and_insecure_hosts_are_rejected(self):
         values = [None, [], {}, 1, "", "https://api.example.invalid/path with space", "https://[invalid",

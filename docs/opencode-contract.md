@@ -1,9 +1,9 @@
 # OpenCode Venice adapter contract
 
 Audited on 2026-12-03 against **OpenCode 2.4.4**, tag `v2.4.4`, commit
-`5b84793faccfc258d866080ae3d9bdc3586c6ae9`. The adapter requires that exact
-`--version` result. V1 and unreviewed V2 versions are rejected before a model
-request. OpenCode V2 renamed `permission` to `permissions`, `bash` to `shell`,
+`5b84793faccfc258d866080ae3d9bdc3586c6ae9`. This is source provenance, not a
+runtime version requirement. The installed CLI must pass local interface and
+policy checks before a provider request. OpenCode V2 renamed `permission` to `permissions`, `bash` to `shell`,
 and `task` to `subagent`; V1 configuration is not this adapter's contract.
 
 ## Explicit route
@@ -151,7 +151,7 @@ and the [Exa provider](https://github.com/anomalyco/opencode/blob/5b84793faccfc2
 ## Checks and their limits
 
 The adapter has local unit tests for explicit routing, the selected credential,
-no auth fallback, version rejection, settings isolation and output validation.
+no auth fallback, compatibility checks, settings isolation and output validation.
 An optional integration test runs the **real Linux OpenCode 2.4.4 binary**
 against a **fake localhost Venice-compatible streaming endpoint**, with a
 fixture key. No live Venice authorization or paid model was used.
@@ -177,8 +177,9 @@ python3 -m unittest discover -s tests -p 'test_opencode*.py' -v
 
 Result: 12 tests passed in 4.219 seconds. The optional native binary was
 installed outside the project and is not included in the source archive.
-To reproduce, set `COUNCIL_OPENCODE_TEST_BIN` to your audited 2.4.4 executable.
-Without that variable, the three native tests are explicitly skipped.
+For current native checks, set `COUNCIL_OPENCODE_TEST_BIN` to the selected native
+executable. The reusable probe checks its actual interface and policy instead
+of requiring `2.4.4`. Without that variable, native tests are skipped.
 
 macOS execution and live provider authentication were not exercised here.
 The macOS managed-preferences rejection is covered by a unit test; native

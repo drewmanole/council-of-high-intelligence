@@ -1,4 +1,4 @@
-"""Fail-closed OpenCode 2.4.4 -> native Venice adapter.
+"""Restricted OpenCode adapter with local compatibility checks.
 
 Contract source: anomalyco/opencode v2.4.4, commit
 5b84793faccfc258d866080ae3d9bdc3586c6ae9. See docs/opencode-contract.md.
@@ -15,9 +15,10 @@ from contextlib import closing
 from functools import partial
 from pathlib import Path, PurePosixPath
 
+from . import compatibility
 from .common import (
     ParsedResponse, PreparedCommand, RouteError, resolve_command,
-    verify_version, write_private,
+    write_private,
 )
 
 VERSION = "2.4.4"
@@ -31,8 +32,6 @@ AUTH_MODES = {"env", "opencode_db", "opencode_auth_json"}
 def validate(participant: dict) -> None:
     if participant.get("type") != "opencode":
         raise RouteError("OpenCode adapter requires type=opencode")
-    if participant.get("version") != VERSION:
-        raise RouteError(f"OpenCode requires the audited exact version {VERSION}")
     command = participant.get("command")
     if not isinstance(command, list) or not command or not all(
         isinstance(item, str) and item and "\x00" not in item for item in command
@@ -140,7 +139,7 @@ def _reject_managed_config() -> None:
 
 def configuration(model: str, stage: int, *, source_paths: tuple[str, ...] | None = None,
                   web_search: bool = False) -> dict:
-    """Version-specific config, with no project/user config or credentials inside."""
+    """Set the isolated route and tool policy without credentials."""
     if source_paths is not None:
         allow = [("read", path) for path in source_paths]
         scope = "Read local files only from the selected source files. "
@@ -242,6 +241,29 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             base_env: dict, source_env: dict, *, cancel_event=None,
             source_files: dict[str, str] | None = None) -> PreparedCommand:
     validate(participant)
+    _reject_managed_config()
+    resolved = resolve_command(participant["command"])
+    command = [str(Path(resolved[0]).resolve(strict=True)), *resolved[1:]]
+    from .opencode_probe import run as probe
+    profile = {"model": participant["model"], "source_mode": source_files is not None,
+               "web_search": participant.get("web_search", False)}
+    metadata = compatibility.ensure(
+        command, state, source_env, adapter="opencode", baseline=participant.get("version"), profile=profile,
+        probe=lambda: probe(command, model=profile["model"], source_mode=profile["source_mode"],
+                            web_mode=profile["web_search"], cancel_event=cancel_event), cancel_event=cancel_event,
+    )
+    prepared = _prepare_local(participant, stage, workspace, state, base_env, source_env,
+                              cancel_event=cancel_event, source_files=source_files,
+                              command=command, route_metadata=metadata)
+    prepared.execution_guard = lambda: compatibility.execution_guard(metadata)
+    return prepared
+
+
+def _prepare_local(participant: dict, stage: int, workspace: Path, state: Path,
+            base_env: dict, source_env: dict, *, cancel_event=None,
+            source_files: dict[str, str] | None = None,
+            command: list[str], endpoint: str | None = None, route_metadata: dict | None = None) -> PreparedCommand:
+    validate(participant)
     if stage not in (1, 2, 3):
         raise RouteError("Unknown OpenCode council stage")
     _reject_managed_config()
@@ -255,7 +277,6 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             raise RouteError("OpenCode supports selected source reads only in the first two rounds.")
         workspace = workspace.resolve(strict=True)
         source_paths = _source_paths(workspace, source_files)
-    command = resolve_command(participant["command"])
     env = dict(base_env)
     config_dir = state / "opencode-config"
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -263,6 +284,12 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     config = configuration(participant["model"], stage,
                            source_paths=None if source_paths is None else tuple(source_paths),
                            web_search=web_search)
+    if endpoint is not None:
+        from urllib.parse import urlsplit
+        parsed = urlsplit(endpoint)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.username or parsed.password:
+            raise RouteError("The OpenCode compatibility endpoint must use local HTTP.")
+        config["providers"][PROVIDER]["settings"]["baseURL"] = endpoint
     config_path = config_dir / "opencode.json"
     write_private(config_path, json.dumps(config, indent=2) + "\n")
     env.update({
@@ -273,8 +300,6 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_DISABLE_FILEWATCHER": "1",
     })
-    # --version is called with clean configuration and without any credentials.
-    verify_version(command, VERSION, workspace, env, cancel_event=cancel_event)
     key = _api_key(participant["auth"], source_env)
     env["VENICE_API_KEY"] = key
     return PreparedCommand(
@@ -282,8 +307,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
               "--agent", "council", "--title", "Council review", "--archived"],
         env=env, cwd=workspace,
         metadata={
-            "adapter": "opencode", "version": VERSION,
-            "provider": PROVIDER, "model": participant["model"], "endpoint": ENDPOINT,
+            "adapter": "opencode", **(route_metadata or {}),
+            "provider": PROVIDER, "model": participant["model"], "endpoint": endpoint or ENDPOINT,
             "auth_mode": participant["auth"]["mode"],
             "tool_policy": (("selected source reads only" if source_paths is not None else
                              "read,grep,glob only" if stage == 1 else "all denied")

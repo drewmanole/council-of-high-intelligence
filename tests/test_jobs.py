@@ -23,7 +23,7 @@ from council_runtime.event_journal import EventJournal
 from council_runtime.jobs import fcntl, read_results, read_status, start_job
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/council.py"
+SCRIPT = ROOT / "tests/fixtures/council_bootstrap.py"
 FIXTURE = ROOT / "tests/fixtures/fake_cli.py"
 
 

@@ -139,9 +139,13 @@ def validate_config(config: dict) -> dict:
                 raise RouteError("CLI command must be a nonempty argv array")
             if any(argument.startswith("-") for argument in command[1:]):
                 raise RouteError("Command prefixes cannot contain CLI flags; the adapter owns routing and policy flags")
-            if kind != "codex_exec" and (
-                    not isinstance(participant.get("version"), str)
-                    or not re.fullmatch(r"\d+\.\d+\.\d+", participant["version"])):
+            if kind in {"opencode", "codex_exec"}:
+                baseline = participant.get("version")
+                if "version" in participant and (not isinstance(baseline, str) or not re.fullmatch(
+                        r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?", baseline)):
+                    raise RouteError("The optional CLI version baseline must be a version string")
+            elif not isinstance(participant.get("version"), str) or not re.fullmatch(
+                    r"\d+\.\d+\.\d+", participant["version"]):
                 raise RouteError("CLI version must be pinned to an exact stable version")
         try:
             adapter_for(participant).validate(participant)

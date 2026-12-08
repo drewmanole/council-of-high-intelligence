@@ -13,10 +13,11 @@ the result later. See [the synthesis contract](synthesis-contract.md).
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
 Background `start` also requires POSIX process sessions and advisory file locks.
-The checked CLI versions are OpenCode **2.4.4**, Google Gemini CLI **0.72.0**,
-and Google Antigravity CLI **1.5.23**.
-Version mismatches are errors, not a reason to relax tool restrictions or
-automatically upgrade the user's tools. Use separate installations if necessary.
+OpenCode and Codex CLI use local contract checks instead of exact version gates.
+Google Gemini CLI **0.72.0** and Google Antigravity CLI **1.5.23** retain exact
+version checks. OpenCode checks support macOS network isolation and Linux
+bubblewrap (`bwrap`). Codex checks require macOS arm64 and a valid OpenAI signature.
+Council does not install or upgrade these tools.
 Set each model ID in the participant configuration. The runtime checks the
 selected ID against the CLI catalog or response metadata where available.
 See [the Google contract](gemini-contract.md) for its routing configuration.
@@ -49,7 +50,9 @@ with `shell=False`. Keep the strict audit at `HIGH`. Install only after
 
 Copy one of the examples from `configs/` to `~/.config/council/config.json`.
 Edit the copy before a run. For each participant, select the model and one
-authentication source. For a CLI participant, set the executable and exact version.
+authentication source. Set the executable for each CLI participant. For OpenCode
+and Codex, `version` is an optional previous baseline. Other CLI routes require
+an exact version.
 Prefer absolute executable paths if the desktop app has a different PATH from
 your shell. `command -v opencode` and `command -v gemini` show shell locations.
 If a participant uses another name to identify itself, add that name to its
@@ -168,7 +171,6 @@ Add this participant to the list:
   "id": "seat-codex-astra",
   "type": "codex_exec",
   "command": ["/opt/homebrew/bin/codex"],
-  "version": "0.173.0",
   "model": "gpt-6.2-astra",
   "reasoning_effort": "high",
   "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"},
@@ -176,10 +178,11 @@ Add this participant to the list:
 }
 ```
 
-Council verifies the executable signature, checksum and version. It resolves
-the native executable in the global npm installation. The signed CLI bundle
-from ChatGPT Desktop at version `0.173.0-alpha.4.1` is also supported when
-selected explicitly. An unverified build is unavailable.
+Council copies the executable and verifies its OpenAI signature. It records the
+actual version and SHA-256 instead of requiring a checksum from a fixed list.
+It resolves the native executable in a global npm installation. A selected
+signed CLI application bundle uses the same checks. Local protocol and tool
+checks must pass before Council reads the selected login file.
 The file must contain a current ChatGPT sign-in. Council gives the CLI a
 temporary copy of the required login data without a refresh token. It removes
 the copy when the call ends. Refresh the sign-in in Codex if it expires.
@@ -189,8 +192,38 @@ Native live web search is available when `web_search` is enabled.
 Supply inline source excerpts with `--material`. In selected-file mode,
 Council exposes `read_material` for selected local files to this participant. The function reads
 bounded ranges from the private snapshot. Council verifies the session model,
-effort, and permitted read events.
+effort, and permitted read events. Explicit Default mode prevents interactive
+user questions. Some CLI builds still advertise `request_user_input`; the native
+probe forces a call and requires the CLI to reject it without a user request.
 Preflight checks local readiness. The model request checks account access.
+
+### CLI compatibility checks
+
+OpenCode and Codex check the selected model and required file/web mode in both
+rounds. Native tests use private files, test credentials and a loopback server.
+They do not send materials or credentials to a provider. Web checks verify the
+permitted tool contract; they do not establish public search availability.
+
+On macOS, probes use `sandbox-exec` with external network access denied. The host
+must permit this isolation. An outer sandbox can prevent it; run the local
+preflight in a host-approved execution context. On Linux, OpenCode starts the
+server and CLI together in a private bubblewrap network namespace. Missing
+isolation is an environment error, not proof of CLI incompatibility. Council
+does not fall back to an unrestricted probe.
+
+Successful checks are cached in `~/.cache/council/compatibility`. The key includes
+CLI content hashes, adapter code, operating system, model and required tool mode.
+The cached actual version belongs to that binary. A cache hit does not execute
+the CLI again. An updated CLI or adapter requires a new check. Interpreted
+launchers are checked on each preparation because their dependency tree is not
+covered by the native binary hash. An unavailable private cache also causes a
+new check instead of skipping verification.
+
+Preflight and run metadata include the actual version, SHA-256, compatibility
+profile and cache status. A previous `version` baseline is retained as
+`configured_version`. A mismatch produces a warning after successful checks.
+Before dispatch, an execution guard confirms the same command and adapter code.
+The configured model, authentication source and billing route do not change.
 
 ### Direct API participant
 
@@ -454,8 +487,9 @@ Tool restrictions are enforced by the audited CLI permission engines, with
 plugins/delegation/extra tools disabled. They are not just prompt instructions or
 file mode bits, and are not claimed to be an OS sandbox against a malicious CLI
 binary. The selected executables and their installed packages must be trusted.
-Unknown versions or conflicting machine policies fail closed. The original
-repository is never used as a participant working directory.
+A failed contract check or conflicting machine policy makes that route
+unavailable. An unknown version number alone does not cause failure for
+OpenCode or Codex. The original repository is never a participant working directory.
 
 | Collection status | Meaning | Exit code |
 | --- | --- | ---: |

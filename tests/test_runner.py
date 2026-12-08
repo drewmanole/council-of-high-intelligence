@@ -23,6 +23,7 @@ from council_runtime.jobs import read_status
 from council_runtime.protocol import review_prompt, stage1_prompt
 from council_runtime.runner import _invoke, finalize, interrupt_result, run_council
 from synthesis_fixtures import gate_inputs
+from fixtures.council_bootstrap import fixture_compatibility, fixture_guard
 
 FIXTURE = Path(__file__).parent / "fixtures" / "fake_cli.py"
 QUESTION = "Review the change and check important minority findings."
@@ -83,6 +84,10 @@ def api_fixture(behavior="ok"):
 
 class RunnerTests(unittest.TestCase):
     def setUp(self):
+        for name, substitute in (("ensure", fixture_compatibility), ("execution_guard", fixture_guard)):
+            compatibility = patch(f"council_runtime.compatibility.{name}", side_effect=substitute)
+            compatibility.start()
+            self.addCleanup(compatibility.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="council-test-")
         self.root = Path(self.temp.name)
         self.repo = self.root / "repo"

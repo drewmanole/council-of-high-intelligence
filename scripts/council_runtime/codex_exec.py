@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import os
 import platform
@@ -15,17 +14,13 @@ from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
+from . import compatibility
 from .context import exclusion_reason
 from .codex_worker import _valid_model, _web_event, safe_details
 
 
 VERSION = "0.173.0"
 EFFORT = "high"
-_BUNDLED_VERSION = "0.173.0-alpha.4.1"
-_DIGESTS = {
-    VERSION: "c1b28ffe0db1902e6b4e0c8c7df8c028cd0f4509e248ed13e0008bd3923df6f2",
-    _BUNDLED_VERSION: "07d2b5b341ca6ec990d603d0ad616dfb7722c59e04bdc8bcce0de254ba089f38",
-}
 CONTRACT_STATUS = "codex_app_server_without_environment"
 _TOKEN_FIELDS = ("access_token", "id_token", "account_id", "login_owner_id", "oauth_provenance")
 _BUNDLE_EXECUTABLE = Path("Contents/MacOS/codex")
@@ -33,9 +28,6 @@ _SIGNER = 'anchor apple generic and identifier "codex" and certificate leaf[subj
 
 
 def validate(participant: dict) -> None:
-    version = participant.get("version")
-    if not isinstance(version, str) or version not in _DIGESTS:
-        raise RouteError("Codex requires a verified CLI version from the local guide.")
     if not _valid_model(participant.get("model")):
         raise RouteError("Set an explicit Codex model ID without whitespace or control characters (1-200 characters).")
     if participant.get("reasoning_effort") != EFFORT:
@@ -87,16 +79,14 @@ def _read_login(path: Path, minimum_seconds: float) -> tuple[dict, list[str]]:
     ]
 
 
-def _copy_binary(source: Path, state: Path, version: str, workspace: Path,
+def _copy_binary(source: Path, state: Path, workspace: Path,
                  env: dict[str, str], cancel_event=None) -> Path:
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise RouteError("The verified Codex CLI build requires macOS arm64.")
     check_cancelled(cancel_event)
     source = source.resolve()
-    if version == _BUNDLED_VERSION:
-        bundle = source.parent.parent.parent
-        if bundle.suffix != ".app" or source != bundle / _BUNDLE_EXECUTABLE:
-            raise RouteError("Select the Codex executable inside the signed Codex CLI application bundle.")
+    bundle = source.parent.parent.parent
+    if bundle.suffix == ".app" and source == bundle / _BUNDLE_EXECUTABLE:
         origin, target = bundle, state / "CodexCLI.app"
         binary = target / _BUNDLE_EXECUTABLE
     else:
@@ -125,18 +115,15 @@ def _copy_binary(source: Path, state: Path, version: str, workspace: Path,
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 512 * 1024 * 1024:
             raise RouteError("The copied bundle does not contain a supported Codex executable.")
-        digest = hashlib.sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            check_cancelled(cancel_event)
-            digest.update(block)
-        if digest.hexdigest() != _DIGESTS[version]:
-            raise RouteError("The selected Codex CLI build does not match the verified checksum.")
     return binary
 
 
 def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
-                       env: dict[str, str], model_slug: str, cancel_event=None) -> None:
-    result = run_process([str(executable), "debug", "models", "--bundled"], cwd=workspace, env=env,
+                       env: dict[str, str], model_slug: str, cancel_event=None, *, _offline: bool = False) -> None:
+    argv = [str(executable), "debug", "models", "--bundled"]
+    if _offline:
+        argv = compatibility.offline_command(argv)
+    result = run_process(argv, cwd=workspace, env=env,
                          timeout=15, max_output_bytes=4 * 1024 * 1024, cancel_event=cancel_event)
     if result.status == "interrupted":
         raise CollectionCancelled
@@ -151,7 +138,8 @@ def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
 
     # The model's tool mode takes precedence over feature flags in this build.
     model.update(tool_mode="direct", shell_type="disabled", apply_patch_tool_type=None,
-                 experimental_supported_tools=[], supports_search_tool=False)
+                 experimental_supported_tools=[], supports_search_tool=False,
+                 multi_agent_version=None, node_repl_disabled=True)
     catalog = codex_home / "council-models.json"
     write_private(catalog, json.dumps({"models": [model]}))
     write_private(codex_home / "config.toml", f"model_catalog_json = {json.dumps(str(catalog))}\n")
@@ -201,14 +189,17 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                     "COUNCIL_CODEX_EVENT_LIMIT": str(event_limit),
                     "COUNCIL_CODEX_PARTICIPANT_ID": participant["id"]})
         journal_metadata = {"event_log_path": str(event_log_path), "event_limit": event_limit}
-    version = participant["version"]
-    executable = _copy_binary(Path(participant["command"][0]), state, version, workspace, env, cancel_event)
-    result = run_process([str(executable), "--version"], cwd=workspace, env=env,
-                         timeout=15, max_output_bytes=16384, cancel_event=cancel_event)
-    if result.status == "interrupted":
-        raise CollectionCancelled
-    if result.status != "ok" or result.stdout.strip() != f"codex-cli {version}":
-        raise RouteError("The verified Codex executable did not confirm its version.")
+    executable = _copy_binary(Path(participant["command"][0]), state, workspace, env, cancel_event)
+    from .codex_probe import probe
+    checked = compatibility.ensure(
+        [str(executable)], state, source_env, adapter="codex_exec",
+        probe=lambda: probe(executable, state, env, model=participant["model"],
+                            source_mode=source_files is not None,
+                            web_search=participant.get("web_search", False), cancel_event=cancel_event),
+        profile={"model": participant["model"], "source_mode": source_files is not None,
+                 "web_search": participant.get("web_search", False)},
+        baseline=participant.get("version"), cancel_event=cancel_event,
+    )
     model = participant["model"]
     _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event)
     path = _auth_path(participant["auth"]["path"], source_env)
@@ -217,11 +208,12 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
 
     @contextmanager
     def use_login():
-        write_private(auth_file, json.dumps(login))
-        try:
-            yield None
-        finally:
-            auth_file.unlink(missing_ok=True)
+        with compatibility.execution_guard(checked):
+            write_private(auth_file, json.dumps(login))
+            try:
+                yield None
+            finally:
+                auth_file.unlink(missing_ok=True)
 
     argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")),
             str(executable), model, EFFORT, str(stage)]
@@ -238,7 +230,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
 
     return PreparedCommand(
         argv,
-        env, workspace, {"adapter": "codex_exec", "version": version, "binary_sha256": _DIGESTS[version],
+        env, workspace, {"adapter": "codex_exec", **checked,
                          "model": model, "model_evidence": "app-server thread configuration",
                          "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
                          "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",

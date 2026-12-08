@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import sys
@@ -12,10 +13,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from contextlib import nullcontext
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime import codex_exec, runner
-from council_runtime.common import RouteError, write_private
+from council_runtime import codex_exec, codex_probe, compatibility, runner
+from council_runtime.common import RouteError, clean_environment, write_private
 
 
 EXAMPLE_MODEL = "fixture-codex-model"
@@ -26,6 +28,14 @@ class CodexExecTests(unittest.TestCase):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.root = Path(root.name)
+        compatibility = {"version": "0.174.0", "binary_sha256": "checked-build",
+                         "compatibility": {"status": "verified", "cached": False}}
+        check = patch("council_runtime.compatibility.ensure", return_value=compatibility)
+        self.ensure = check.start()
+        self.addCleanup(check.stop)
+        guard = patch("council_runtime.compatibility.execution_guard", side_effect=lambda _metadata: nullcontext())
+        guard.start()
+        self.addCleanup(guard.stop)
         self.auth = self.root / "original.json"
         self.participant = {
             "id": "seat-codex",
@@ -70,7 +80,6 @@ class CodexExecTests(unittest.TestCase):
         model = {"slug": EXAMPLE_MODEL, "supported_reasoning_levels": [{"effort": codex_exec.EFFORT}],
                  "tool_mode":"code_mode_only", "shell_type":"unified_exec", "supports_search_tool": True}
         local_outputs = [
-            SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
             SimpleNamespace(status="ok", stdout=json.dumps({"models": [model]})),
         ] * 2
         with (patch.object(runner, "resolve_command", return_value=["/fixture/codex"]),
@@ -94,6 +103,8 @@ class CodexExecTests(unittest.TestCase):
                 self.assertEqual(selected["tool_mode"], "direct")
                 self.assertEqual(selected["shell_type"], "disabled")
                 self.assertFalse(selected["supports_search_tool"])
+                self.assertIsNone(selected["multi_agent_version"])
+                self.assertTrue(selected["node_repl_disabled"])
         self.assertEqual(self.auth.read_text(), original)
 
     def test_live_search_keeps_shell_and_tool_lookup_disabled_and_passes_audit_contract(self):
@@ -107,8 +118,7 @@ class CodexExecTests(unittest.TestCase):
         state.mkdir()
         with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
               patch.object(codex_exec, "run_process", side_effect=[
-                  SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
-                  SimpleNamespace(status="ok", stdout=json.dumps({"models": [model]})),
+                        SimpleNamespace(status="ok", stdout=json.dumps({"models": [model]})),
               ])):
             prepared = codex_exec.prepare(self.participant, 1, workspace, state, {}, {})
         selected, = json.loads((Path(prepared.env["CODEX_HOME"]) / "council-models.json").read_text())["models"]
@@ -141,8 +151,7 @@ class CodexExecTests(unittest.TestCase):
                 bundled = {"slug": model, "supported_reasoning_levels": [{"effort": "high"}]}
                 with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
                       patch.object(codex_exec, "run_process", side_effect=[
-                          SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}"),
-                          SimpleNamespace(status="ok", stdout=json.dumps({"models": [bundled]})),
+                                        SimpleNamespace(status="ok", stdout=json.dumps({"models": [bundled]})),
                       ])):
                     prepared = codex_exec.prepare(participant, 1, workspace, state, {}, {})
                 catalog, = json.loads((Path(prepared.env["CODEX_HOME"]) / "council-models.json").read_text())["models"]
@@ -167,6 +176,80 @@ class CodexExecTests(unittest.TestCase):
             with self.assertRaisesRegex(RouteError, "did not confirm"):
                 codex_exec._write_tool_policy(Path("/fixture/codex"), home, self.root, {}, "missing-model")
         self.assertFalse((home / "council-models.json").exists())
+
+    def test_native_probe_keeps_safe_failure_details_without_raw_stderr(self):
+        diagnostic = {"error_code": "unsupported_event", "error_details": {
+            "check": "notification_method", "method": "item/futureOperation", "phase": "collect",
+            "token": "PRIVATE_TEST_CREDENTIAL", "command": "PRIVATE_TEST_COMMAND"}}
+        result = SimpleNamespace(status="process_error", stdout="PRIVATE_TEST_STDOUT", stderr=json.dumps(diagnostic))
+        workspace = self.root / "native-diagnostic"
+        workspace.mkdir()
+        with (patch.object(codex_probe, "_fixture_config", return_value={}),
+              patch.object(compatibility, "offline_command", side_effect=lambda command: command),
+              patch.object(codex_probe, "run_process", return_value=result)):
+            with self.assertRaises(RouteError) as caught:
+                codex_probe._exercise(Path("/fixture/codex"), EXAMPLE_MODEL, 1, False, False,
+                                      self.root, workspace, {}, SimpleNamespace(), None)
+        message = str(caught.exception)
+        self.assertIn("error_code=unsupported_event", message)
+        self.assertIn("check=notification_method", message)
+        self.assertIn("method=item/futureOperation", message)
+        self.assertNotIn("PRIVATE_TEST", message)
+
+    def test_native_probe_failure_fallback_does_not_echo_unstructured_or_oversized_output(self):
+        invalid = ["PRIVATE_TEST_CREDENTIAL", "x" * (codex_probe.MAX_DIAGNOSTIC_BYTES + 1),
+                   '{"error_code":"PRIVATE_TEST_CREDENTIAL","error_details":{}}']
+        for stderr in invalid:
+            result = SimpleNamespace(status="process_error", stderr=stderr)
+            with self.subTest(stderr=stderr[:40]), self.assertRaises(RouteError) as caught:
+                codex_probe._native_failure(result, 2, True, True)
+            self.assertIn("error_code=process_error", str(caught.exception))
+            self.assertNotIn("PRIVATE_TEST", str(caught.exception))
+        with self.assertRaisesRegex(RouteError, "error_code=timeout"):
+            codex_probe._native_failure(SimpleNamespace(status="timeout", stderr=""), 1, False, False)
+
+    def test_native_probe_emits_only_filtered_json_worker_diagnostics(self):
+        error = codex_probe.codex_worker.WorkerError("unsupported_event", method="item/futureOperation", check="notification_method")
+        error.error_details["token"] = "PRIVATE_TEST_CREDENTIAL"
+        with (patch.object(codex_probe, "_collect_native", side_effect=error),
+              patch.object(sys, "stderr", io.StringIO()) as stderr):
+            self.assertEqual(codex_probe.main(), 1)
+        diagnostic = json.loads(stderr.getvalue())
+        self.assertEqual(diagnostic["error_code"], "unsupported_event")
+        self.assertEqual(diagnostic["error_details"]["method"], "item/futureOperation")
+        self.assertNotIn("PRIVATE_TEST", stderr.getvalue())
+        with (patch.object(codex_probe, "_collect_native", side_effect=RouteError("PRIVATE_TEST_CREDENTIAL")),
+              patch.object(sys, "stderr", io.StringIO()) as stderr):
+            self.assertEqual(codex_probe.main(), 1)
+        self.assertEqual(json.loads(stderr.getvalue())["error_details"], {"check": "native_route"})
+        self.assertNotIn("PRIVATE_TEST", stderr.getvalue())
+
+    def test_signature_failure_stops_before_compatibility_or_login(self):
+        workspace, state = self.root / "signature-workspace", self.root / "signature-state"
+        workspace.mkdir()
+        state.mkdir()
+        with (patch.object(codex_exec, "_copy_binary", side_effect=RouteError("Signature verification failed.")),
+              patch.object(codex_exec, "_read_login") as login):
+            with self.assertRaisesRegex(RouteError, "Signature verification"):
+                codex_exec.prepare(self.participant, 1, workspace, state, {}, {})
+        self.ensure.assert_not_called()
+        login.assert_not_called()
+
+    def test_copy_keeps_signature_verification_without_a_version_allowlist(self):
+        workspace, state = self.root / "copy-workspace", self.root / "copy-state"
+        workspace.mkdir()
+        state.mkdir()
+        source = self.root / "unsigned"
+        source.write_bytes(b"test binary")
+        outputs = [SimpleNamespace(status="ok"), SimpleNamespace(status="process_error")]
+        with (patch.object(codex_exec.platform, "system", return_value="Darwin"),
+              patch.object(codex_exec.platform, "machine", return_value="arm64"),
+              patch.object(codex_exec, "run_process", side_effect=outputs) as run):
+            with self.assertRaisesRegex(RouteError, "signature verification"):
+                codex_exec._copy_binary(source, state, workspace, {})
+        signature = run.call_args_list[-1].args[0]
+        self.assertEqual(signature[:3], ["/usr/bin/codesign", "--verify", "--strict"])
+        self.assertIn("2DC432GLL2", signature[3])
 
     def test_response_requires_the_exact_model_and_effort(self):
         result = {"model": EXAMPLE_MODEL, "reasoning_effort": codex_exec.EFFORT, "text": "Fixture answer."}
@@ -256,3 +339,56 @@ class CodexExecTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(RouteError):
                 codex_exec.parse(json.dumps({**result, "source_reads": [{**event, **changes}]}),
                                  EXAMPLE_MODEL, 1, source_files=files)
+
+
+@unittest.skipUnless(os.environ.get("COUNCIL_CODEX_TEST_BIN"), "Set COUNCIL_CODEX_TEST_BIN for native local checks")
+class NativeCodexCompatibilityTests(unittest.TestCase):
+    def test_native_policy_in_both_rounds_and_context_modes(self):
+        binary = Path(os.environ["COUNCIL_CODEX_TEST_BIN"])
+        model = os.environ.get("COUNCIL_CODEX_TEST_MODEL", "gpt-6-astra")
+        for stage in (1, 2):
+            for files, web in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(stage=stage, files=files, web=web):
+                    result = codex_probe.exercise(binary, model, stage, source_mode=files, web_search=web)
+                    self.assertEqual(result["status"], "verified")
+
+    def test_native_signed_copy_accepts_old_baseline_and_caches_checked_build(self):
+        with tempfile.TemporaryDirectory(prefix="council-codex-prepare-") as temporary:
+            root = Path(temporary).resolve()
+            auth = root / "fixture-auth.json"
+            payload = base64.urlsafe_b64encode(json.dumps({"exp": int(time.time()) + 3600}).encode()).decode()
+            write_private(auth, json.dumps({"auth_mode": "chatgpt", "last_refresh": "2026-12-08T00:00:00Z",
+                "tokens": {"access_token": "header." + payload + ".fixture", "id_token": "fixture-identity",
+                           "account_id": "fixture-account", "refresh_token": ""}}))
+            participant = {"id": "native-codex", "type": "codex_exec", "command": [os.environ["COUNCIL_CODEX_TEST_BIN"]],
+                           "version": "0.173.0", "model": os.environ.get("COUNCIL_CODEX_TEST_MODEL", "gpt-6-astra"),
+                           "reasoning_effort": "high", "web_search": True,
+                           "auth": {"mode": "chatgpt_file", "path": str(auth)}}
+            checked = []
+            for stage in (1, 2):
+                workspace, state = root / f"workspace-{stage}", root / f"state-{stage}"
+                workspace.mkdir()
+                env = clean_environment(state, participant["command"])
+                plan = codex_exec.prepare(participant, stage, workspace, state, env, {"HOME": str(root)})
+                self.assertEqual(plan.metadata["configured_version"], "0.173.0")
+                self.assertEqual(plan.metadata["model"], participant["model"])
+                self.assertEqual(plan.metadata["compatibility"]["status"], "verified")
+                with plan.execution_guard():
+                    self.assertTrue((Path(plan.env["CODEX_HOME"]) / "auth.json").is_file())
+                self.assertFalse((Path(plan.env["CODEX_HOME"]) / "auth.json").exists())
+                checked.append(plan.metadata)
+            self.assertFalse(checked[0]["compatibility"]["cached"])
+            self.assertTrue(checked[1]["compatibility"]["cached"])
+            self.assertEqual(checked[0]["binary_sha256"], checked[1]["binary_sha256"])
+
+    def test_native_unsigned_binary_is_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="council-codex-unsigned-") as temporary:
+            root = Path(temporary).resolve()
+            workspace, state = root / "workspace", root / "state"
+            workspace.mkdir()
+            state.mkdir()
+            source = root / "unsigned"
+            source.write_text("#!/bin/sh\nexit 0\n")
+            source.chmod(0o700)
+            with self.assertRaisesRegex(RouteError, "signature verification"):
+                codex_exec._copy_binary(source, state, workspace, clean_environment(state, [str(source)]))

@@ -79,6 +79,27 @@ class CodexWorkerTests(unittest.TestCase):
         self.assertIs(initial["ephemeral"], True)
         self.assertEqual(turn["effort"], "high")
         self.assertNotIn("outputSchema", turn)
+        self.assertEqual(turn["collaborationMode"]["mode"], "default")
+
+    def test_settings_notification_must_preserve_the_checked_session_policy(self):
+        expected = {"threadId": THREAD, "model": MODEL, "modelProvider": "openai", "effort": "high", "cwd": "/fixture"}
+        settings = {key: expected[key] for key in ("model", "modelProvider", "effort", "cwd")}
+        settings.update(environments=[], approvalPolicy="never", disabledPluginIds=[],
+                        sandboxPolicy={"type": "readOnly", "networkAccess": False},
+                        collaborationMode={"mode": "default", "settings": {"model": MODEL, "reasoning_effort": "high"}})
+        rpc = worker._Rpc(io.BytesIO(), io.BytesIO())
+        rpc.expected_settings = expected
+        rpc.notification(event("thread/settings/updated", threadSettings=settings))
+        invalid = [{"model": "other"}, {"modelProvider": "other"}, {"effort": "low"}, {"cwd": "/outside"},
+                   {"environments": [{}]}, {"approvalPolicy": "on-request"}, {"disabledPluginIds": ["other"]},
+                   {"sandboxPolicy": {"type": "workspaceWrite", "networkAccess": False}},
+                   {"collaborationMode": {"mode": "plan", "settings": {"model": MODEL, "reasoning_effort": "high"}}}]
+        for changed in invalid:
+            with self.subTest(changed=changed), self.assertRaises(worker.WorkerError) as caught:
+                rpc.notification(event("thread/settings/updated", threadSettings={**settings, **changed}))
+            self.assertEqual(caught.exception.error_code, "policy_violation")
+        with self.assertRaises(worker.WorkerError):
+            rpc.notification(event("thread/settings/updated", threadId="other", threadSettings=settings))
 
     def test_requests_the_peer_review_schema(self):
         _, requests = self.exchange(
@@ -382,7 +403,7 @@ class CodexWorkerTests(unittest.TestCase):
                     worker.run("/fixture/codex", MODEL, "high", 1, "Prompt", web_search=enabled)
                 argv = popen.call_args.args[0]
                 self.assertIn('web_search="live"' if enabled else 'web_search="disabled"', argv)
-                for feature in ("shell_tool", "unified_exec", "apps", "plugins", "standalone_web_search"):
+                for feature in ("shell_tool", "unified_exec", "apps", "plugins", "standalone_web_search", "goals", "view_image", "image_generation"):
                     position = argv.index(feature)
                     self.assertEqual(argv[position - 1], "--disable")
                 self.assertEqual(collect.call_args.args[-1], enabled)
