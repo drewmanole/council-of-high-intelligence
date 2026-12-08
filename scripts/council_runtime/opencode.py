@@ -14,6 +14,7 @@ import sys
 from contextlib import closing
 from functools import partial
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 from . import compatibility
 from .common import (
@@ -26,6 +27,33 @@ ENDPOINT = "https://api.venice.ai/api/v1"
 READ_TOOLS = {"read", "grep", "glob"}
 WEB_TOOLS = {"websearch", "webfetch"}
 AUTH_MODES = {"env", "opencode_db", "opencode_auth_json"}
+KEY_ENV = "COUNCIL_PROVIDER_API_KEY"
+LEGACY_PROVIDER = {"id": PROVIDER, "package": "@opencode/ai/providers/venice", "base_url": ENDPOINT}
+
+
+def provider_config(participant: dict) -> dict:
+    """Read one explicit built-in provider, or preserve the legacy Venice route."""
+    provider = participant.get("provider", LEGACY_PROVIDER)
+    if not isinstance(provider, dict) or set(provider) != {"id", "package", "base_url"}:
+        raise RouteError("OpenCode provider must contain id, package and base_url")
+    identifier, package, endpoint = (provider[key] for key in ("id", "package", "base_url"))
+    if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", identifier):
+        raise RouteError("OpenCode provider.id must be an explicit provider identifier")
+    if not isinstance(package, str) or not re.fullmatch(r"@opencode/ai/providers/[a-z][a-z0-9-]*", package):
+        raise RouteError("OpenCode provider.package must name a built-in @opencode/ai/providers module")
+    try:
+        if not isinstance(endpoint, str) or any(
+                char.isspace() or ord(char) < 32 or ord(char) == 127 or char == "\\" for char in endpoint):
+            raise ValueError
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
+            raise ValueError
+        if parsed.port is not None and not 1 <= parsed.port <= 65535:
+            raise ValueError
+    except ValueError:
+        raise RouteError("OpenCode provider.base_url must be an explicit HTTPS URL without credentials, query or fragment") from None
+    return dict(provider)
 
 
 def validate(participant: dict) -> None:
@@ -37,8 +65,10 @@ def validate(participant: dict) -> None:
     ):
         raise RouteError("OpenCode command must be an explicit argv array")
     model = participant.get("model", "")
-    if not isinstance(model, str) or not re.fullmatch(r"venice/[A-Za-z0-9][A-Za-z0-9._-]*", model):
-        raise RouteError("OpenCode model must be an explicit venice/<model-id>; aliases and variants are unsupported")
+    provider = provider_config(participant)
+    if (not isinstance(model, str)
+            or not re.fullmatch(re.escape(provider["id"]) + r"/[A-Za-z0-9][A-Za-z0-9._:/-]*", model)):
+        raise RouteError("OpenCode model must use the selected provider.id prefix and an explicit model ID")
     auth = participant.get("auth")
     if not isinstance(auth, dict) or auth.get("mode") not in AUTH_MODES:
         raise RouteError("OpenCode auth.mode must explicitly select env, opencode_db or opencode_auth_json")
@@ -52,7 +82,7 @@ def validate(participant: dict) -> None:
         raise RouteError("Unsupported OpenCode authentication fields; secrets must not be in config")
     if mode == "env":
         if not isinstance(auth.get("env"), str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", auth["env"]):
-            raise RouteError("auth.env must explicitly name the Venice key environment variable")
+            raise RouteError("auth.env must explicitly name the selected provider key environment variable")
     else:
         if not isinstance(auth.get("path"), str) or not auth["path"]:
             raise RouteError("Stored OpenCode auth requires its explicit source path")
@@ -75,23 +105,23 @@ def _source_path(value: str, source_env: dict) -> Path:
     return path
 
 
-def _api_key(auth: dict, source_env: dict) -> str:
+def _api_key(auth: dict, source_env: dict, provider_id: str = PROVIDER) -> str:
     mode = auth["mode"]
     if mode == "env":
         key = source_env.get(auth["env"])
         if not key:
-            raise RouteError(f"Configured Venice auth environment variable is unset: {auth['env']}; no auth fallback")
+            raise RouteError(f"Configured OpenCode auth environment variable is unset: {auth['env']}; no auth fallback")
     elif mode == "opencode_auth_json":
         path = _source_path(auth["path"], source_env)
         try:
             if not path.is_file() or path.stat().st_size > 1024 * 1024:
                 raise ValueError("Unavailable or oversized auth source")
-            entry = json.loads(path.read_text(encoding="utf-8")).get(PROVIDER)
+            entry = json.loads(path.read_text(encoding="utf-8")).get(provider_id)
             if not isinstance(entry, dict) or entry.get("type") != "api":
-                raise ValueError("The Venice credential is not an API key")
+                raise ValueError("The selected provider credential is not an API key")
             key = entry.get("key")
         except (OSError, ValueError, TypeError, AttributeError) as exc:
-            raise RouteError("Cannot read the selected Venice API credential from the explicit auth.json source") from exc
+            raise RouteError("Cannot read the selected provider API credential from the explicit auth.json source") from exc
     else:
         path = _source_path(auth["path"], source_env)
         try:
@@ -104,16 +134,16 @@ def _api_key(auth: dict, source_env: dict) -> str:
                 rows = db.execute(
                     "SELECT integration_id, value FROM credential WHERE id = ?", (auth["credential_id"],)
                 ).fetchall()
-            if len(rows) != 1 or rows[0][0] != PROVIDER:
-                raise ValueError("Selected credential does not belong to Venice")
+            if len(rows) != 1 or rows[0][0] != provider_id:
+                raise ValueError("Selected credential does not belong to the selected provider")
             value = json.loads(rows[0][1])
             if value.get("type") != "key" or value.get("metadata") or value.get("configuration"):
-                raise ValueError("Only a plain native Venice API key is supported")
+                raise ValueError("Only a plain native provider API key is supported")
             key = value.get("key")
         except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError) as exc:
-            raise RouteError("Cannot read the selected native Venice API-key credential from the explicit OpenCode database") from exc
+            raise RouteError("Cannot read the selected native provider API-key credential from the explicit OpenCode database") from exc
     if not isinstance(key, str) or not key.strip() or "\x00" in key:
-        raise RouteError("Selected Venice credential is empty or invalid")
+        raise RouteError("Selected provider credential is empty or invalid")
     return key
 
 
@@ -137,8 +167,10 @@ def _reject_managed_config() -> None:
 
 
 def configuration(model: str, stage: int, *, source_paths: tuple[str, ...] | None = None,
-                  web_search: bool = False) -> dict:
+                  web_search: bool = False, provider: dict | None = None) -> dict:
     """Set the isolated route and tool policy without credentials."""
+    provider = provider_config({"provider": provider}) if provider is not None else dict(LEGACY_PROVIDER)
+    provider_id = provider["id"]
     if source_paths is not None:
         allow = [("read", path) for path in source_paths]
         scope = "Read local files only from the selected source files. "
@@ -158,7 +190,7 @@ def configuration(model: str, stage: int, *, source_paths: tuple[str, ...] | Non
     permissions.append({"action": "external_directory", "resource": "*", "effect": "deny"})
     policies = [
         {"action": "provider.use", "resource": "*", "effect": "deny"},
-        {"action": "provider.use", "resource": PROVIDER, "effect": "allow"},
+        {"action": "provider.use", "resource": provider_id, "effect": "allow"},
         {"action": "tool.use", "resource": "*", "effect": "deny"},
     ]
     policies.extend({"action": "tool.use", "resource": f"{tool}:{path}", "effect": "allow"} for tool, path in allow)
@@ -172,7 +204,7 @@ def configuration(model: str, stage: int, *, source_paths: tuple[str, ...] | Non
         policies.append({"action": "websearch.use", "resource": "exa", "effect": "allow"})
     policies.extend([
         {"action": "integration.use", "resource": "*", "effect": "deny"},
-        {"action": "integration.use", "resource": PROVIDER, "effect": "allow"},
+        {"action": "integration.use", "resource": provider_id, "effect": "allow"},
     ])
     if web_search:
         policies.append({"action": "integration.use", "resource": "exa", "effect": "allow"})
@@ -207,9 +239,9 @@ def configuration(model: str, stage: int, *, source_paths: tuple[str, ...] | Non
             "compaction": {"disabled": True},
         },
         "providers": {
-            PROVIDER: {
-                "package": "@opencode/ai/providers/venice",
-                "settings": {"baseURL": ENDPOINT, "apiKey": "{env:VENICE_API_KEY}"},
+            provider_id: {
+                "package": provider["package"],
+                "settings": {"baseURL": provider["base_url"], "apiKey": "{env:" + KEY_ENV + "}"},
             },
         },
         "plugins": [], "mcp": {}, "skills": [], "instructions": [], "references": {},
@@ -245,11 +277,12 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     command = [str(Path(resolved[0]).resolve(strict=True)), *resolved[1:]]
     from .opencode_probe import run as probe
     profile = {"model": participant["model"], "source_mode": source_files is not None,
-               "web_search": participant.get("web_search", False)}
+               "web_search": participant.get("web_search", False), "provider": provider_config(participant)}
     metadata = compatibility.ensure(
         command, state, source_env, adapter="opencode", profile=profile,
         probe=lambda: probe(command, model=profile["model"], source_mode=profile["source_mode"],
-                            web_mode=profile["web_search"], cancel_event=cancel_event), cancel_event=cancel_event,
+                            web_mode=profile["web_search"], provider=profile["provider"],
+                            cancel_event=cancel_event), cancel_event=cancel_event,
     )
     prepared = _prepare_local(participant, stage, workspace, state, base_env, source_env,
                               cancel_event=cancel_event, source_files=source_files,
@@ -280,15 +313,15 @@ def _prepare_local(participant: dict, stage: int, workspace: Path, state: Path,
     config_dir = state / "opencode-config"
     config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     web_search = participant.get("web_search", False)
+    provider = provider_config(participant)
     config = configuration(participant["model"], stage,
                            source_paths=None if source_paths is None else tuple(source_paths),
-                           web_search=web_search)
+                           web_search=web_search, provider=provider)
     if endpoint is not None:
-        from urllib.parse import urlsplit
         parsed = urlsplit(endpoint)
         if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.username or parsed.password:
             raise RouteError("The OpenCode compatibility endpoint must use local HTTP.")
-        config["providers"][PROVIDER]["settings"]["baseURL"] = endpoint
+        config["providers"][provider["id"]]["settings"]["baseURL"] = endpoint
     config_path = config_dir / "opencode.json"
     write_private(config_path, json.dumps(config, indent=2) + "\n")
     env.update({
@@ -299,15 +332,16 @@ def _prepare_local(participant: dict, stage: int, workspace: Path, state: Path,
         "OPENCODE_DISABLE_MODELS_FETCH": "1",
         "OPENCODE_DISABLE_FILEWATCHER": "1",
     })
-    key = _api_key(participant["auth"], source_env)
-    env["VENICE_API_KEY"] = key
+    key = _api_key(participant["auth"], source_env, provider["id"])
+    env[KEY_ENV] = key
     return PreparedCommand(
         argv=[*command, "run", "--standalone", "--format", "json", "--model", participant["model"],
               "--agent", "council", "--title", "Council review", "--archived"],
         env=env, cwd=workspace,
         metadata={
             "adapter": "opencode", **(route_metadata or {}),
-            "provider": PROVIDER, "model": participant["model"], "endpoint": endpoint or ENDPOINT,
+            "provider": provider["id"], "provider_package": provider["package"],
+            "model": participant["model"], "endpoint": endpoint or provider["base_url"],
             "auth_mode": participant["auth"]["mode"],
             "tool_policy": (("selected source reads only" if source_paths is not None else
                              "read,grep,glob only" if stage == 1 else "all denied")

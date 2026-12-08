@@ -27,6 +27,19 @@ class LatencyTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_opencode_provider_endpoint_separates_history_and_legacy_key_survives(self):
+        participant = {"type": "opencode", "model": "venice/test", "command": ["/opt/bin/opencode"]}
+        original = route_key(participant, mode="architecture", stage=1)
+        participant["provider"] = {"id": "venice", "package": "@opencode/ai/providers/venice",
+                                   "base_url": "https://API.VENICE.AI:443/api/v1/"}
+        self.assertEqual(route_key(participant, mode="architecture", stage=1), original)
+        for changes in ({"base_url": "https://other.invalid/v1"},
+                        {"package": "@opencode/ai/providers/openai"}, {"id": "other"}):
+            changed = copy.deepcopy(participant)
+            changed["provider"].update(changes)
+            with self.subTest(changes=changes):
+                self.assertNotEqual(route_key(changed, mode="architecture", stage=1), original)
+
     def record(self, index, duration, outcome="completed", **changes):
         options = {"mode": "architecture", "stage": 1, "kind": "initial", "run_id": "run-1",
                    "request_id": str(index), "duration_seconds": duration, "outcome": outcome}

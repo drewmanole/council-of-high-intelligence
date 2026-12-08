@@ -151,7 +151,7 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
               materials: list[Path], diff_ref: str | None, include: list[str],
               output: Path, source_env: dict[str, str] | None = None,
               startup_timeout: float = 5.0, source_paths: list[Path] | None = None, timeout_override=None,
-              auto_override=None, max_extensions_override=None) -> dict:
+              auto_override=None, max_extensions_override=None, session_overrides=None) -> dict:
     """Return after a bounded worker acknowledgement. Never wait for providers."""
     if fcntl is None or os.name != "posix":
         raise RouteError("Detached Council jobs require POSIX process sessions and advisory file locks")
@@ -171,6 +171,8 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
                "question": question, "mode": mode, "repo": repo_path, "materials": material_paths,
                "diff_ref": revision, "include": include, "timeout_override": timeout_override,
                "auto_override": auto_override, "max_extensions_override": max_extensions_override}
+    if session_overrides is not None:
+        request["session_overrides"] = session_overrides
     if source_paths:
         request["source_paths"] = [str(absolute_source(path)) for path in source_paths]
     request_text = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
@@ -304,6 +306,7 @@ def run_worker(output: Path, lock_fd: int, launch_sha256: str) -> int:
             timeout_override=request.get("timeout_override"), run_id=run_id,
             auto_override=request.get("auto_override"),
             max_extensions_override=request.get("max_extensions_override"),
+            session_overrides=request.get("session_overrides"),
         )
         _finish_from_result(job, result)
         _record_terminal_job(output, job)
@@ -392,8 +395,13 @@ def _read_saved_run(output: Path) -> tuple[dict, dict | None, bool | None, str |
 def _participant_progress(row: dict) -> dict:
     fields = ("participant_id", "stage", "status", "error", "error_code", "error_details",
               "tool_events", "source_reads", "compaction_events", "journal_issue", "journal_events",
-              "review_error_code", "review_error_details", "review_processing", "effective_review_attempt")
+              "review_error_code", "review_error_details", "review_processing", "effective_review_attempt",
+              "prompt_bytes", "prompt_limit_bytes")
     progress = {key: row[key] for key in fields if key in row}
+    if "delivery" in row:
+        delivery_fields = ("method", "logical_prompt_bytes", "inline_prompt_bytes", "effective_inline_limit_bytes",
+                           "effective_limits", "capabilities", "artifact_path")
+        progress["delivery"] = {key: row["delivery"][key] for key in delivery_fields if key in row["delivery"]}
     if "review_attempts" in row:
         attempt_fields = ("attempt", "kind", "status", "attempts", "reserved_at", "started_at", "finished_at",
                           "error", "error_code", "review_error_code", "review_error_details", "request_outcome",
@@ -420,11 +428,11 @@ def read_status(output: Path) -> dict:
     timestamps = [value for value in (job.get("updated_at"), (result or {}).get("updated_at"),
                                      (result or {}).get("finished_at")) if isinstance(value, str)]
     input_issues = [
-        {key: record[key] for key in ("participant_id", "stage", "status", "error",
-                                     "prompt_bytes", "prompt_limit_bytes") if key in record}
+        {key: value for key, value in _participant_progress(record).items()
+         if key in {"participant_id", "stage", "status", "error", "prompt_bytes", "prompt_limit_bytes", "delivery"}}
         for stage in ("stage1", "stage2")
         for record in (result or {}).get(stage, [])
-        if record.get("status") in {"input_too_large", "input_incomplete"}
+        if record.get("status") in {"input_too_large", "input_unavailable", "input_incomplete"}
     ]
     return {"run_dir": str(output), "run_id": job.get("run_id"), "job_status": job["job_status"],
             "launch_acknowledged": job.get("launch_acknowledged", False), "worker_alive": alive,

@@ -31,6 +31,8 @@ REQUIRED_FLAGS = frozenset({"--settings", "--input-format", "--model", "--agent"
                             "--output-format", "--disable-slash-commands"})
 CONTRACT_STATUS = "managed_hook_controls_tool_execution"
 READ_TOOLS = {"read_file"}
+READ_LIMIT_LINES = 800
+READ_LIMIT_BYTES = 8192
 DENIED_TOOL_MESSAGE = f"tool call denied by pre-tool hook: {TOOL_DENIED_REASON}"
 PROBE_CANCELLED = "Antigravity probe was cancelled. No prompt or credential was sent."
 MISSING_PROFILE = "Antigravity route unavailable. Set auth.profile_home to a profile prepared with agy-login."
@@ -170,6 +172,10 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         raise RouteError("Antigravity needs a private snapshot outside any Git worktree.")
     source_mode = source_files is not None
     web_search = participant.get("web_search", False)
+    requested_prompt_bytes = participant.get("limits", {}).get("max_prompt_bytes")
+    if requested_prompt_bytes is not None and (type(requested_prompt_bytes) is not int or requested_prompt_bytes < 1):
+        raise RouteError("Set max_prompt_bytes to a positive integer or null.")
+    prompt_bytes = max(PROMPT_LIMIT_BYTES, requested_prompt_bytes or PROMPT_LIMIT_BYTES)
     if stage == 2 and not source_mode and any(workspace.iterdir()):
         raise RouteError("Antigravity peer review needs an empty workspace.")
     if source_files is not None:
@@ -189,12 +195,29 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     try:
         digest = _copy_verified_probe(Path(participant["command"][0]), binary, cancel_event=cancel_event)
         from .antigravity_probe import run as probe
-        checked = compatibility.ensure(
-            [str(binary)], state, source_env, adapter="antigravity",
-            profile={"model": participant["model"], "source_mode": source_mode, "web_search": web_search},
-            probe=lambda: probe([str(binary)], model=participant["model"], source_mode=source_mode,
-                                web_mode=web_search, cancel_event=cancel_event), cancel_event=cancel_event,
-        )
+        def verify_prompt_limit(size):
+            return compatibility.ensure(
+                [str(binary)], state, source_env, adapter="antigravity",
+                profile={"model": participant["model"], "source_mode": source_mode, "web_search": web_search,
+                         "prompt_bytes": size},
+                probe=lambda: probe([str(binary)], model=participant["model"], source_mode=source_mode,
+                                    web_mode=web_search, prompt_bytes=size,
+                                    cancel_event=cancel_event), cancel_event=cancel_event,
+            )
+        requested_limit_verified = True
+        try:
+            checked = verify_prompt_limit(prompt_bytes)
+        except compatibility.CompatibilityError as error:
+            check_cancelled(cancel_event)
+            # A missing payload is a measured transport failure. Other failures
+            # can indicate a changed CLI or unavailable isolation and must stop.
+            if prompt_bytes == PROMPT_LIMIT_BYTES or not str(error).endswith("complete prompt capture."):
+                raise
+            prompt_bytes = PROMPT_LIMIT_BYTES
+            checked = verify_prompt_limit(prompt_bytes)
+            requested_limit_verified = False
+            checked["warnings"] = [*checked.get("warnings", []),
+                                   "The CLI did not preserve the requested inline limit. Use the verified limit or file delivery."]
     except RouteError:
         check_cancelled(cancel_event)
         raise
@@ -227,6 +250,10 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         env=env, cwd=workspace,
         metadata={**checked, "adapter": "antigravity", "binary_sha256": digest,
                   "model": participant["model"], "model_evidence": "CLI init model",
+                  "transport_capabilities": {"max_prompt_bytes": prompt_bytes, "source": "local_full_payload_test",
+                                             "cli_version": checked["version"],
+                                             "requested_max_prompt_bytes": requested_prompt_bytes,
+                                             "requested_limit_verified": requested_limit_verified},
                   "auth_mode": "google_subscription", "useG1Credits": False,
                   "tool_policy": tool_policy, "web_search": web_search},
         stdin_format="antigravity_ndjson", keep_raw_output=False,
@@ -295,7 +322,9 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
             or info.get("name") != name):
         raise RouteError("Antigravity reported an invalid tool event.")
     path = _tool_path(info, workspace) if name in READ_TOOLS else None
-    call = (name, path)
+    parameters = info.get("parameters", {})
+    requested_range = (parameters.get("StartLine"), parameters.get("EndLine")) if isinstance(parameters, dict) else (None, None)
+    call = (name, path, requested_range)
     if state == "ACTIVE":
         if pending.setdefault(index, call) != call:
             raise RouteError("Antigravity changed a pending tool event.")
@@ -320,7 +349,22 @@ def _tool_step(step, workspace: Path, stage: int, pending: dict, completed: set,
         raise RouteError("Antigravity reported a tool outside the allowed snapshot reads.")
     if state == "DONE" and error:
         raise RouteError("Antigravity reported conflicting tool results.")
-    return {**record, "status": "completed" if state == "DONE" else "failed"}
+    record["status"] = "completed" if state == "DONE" else "failed"
+    if state == "DONE" and source_id is not None:
+        try:
+            data = path.read_bytes()
+            line_count = data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
+        except OSError:
+            raise RouteError("Cannot verify the Antigravity source line count.") from None
+        start = parameters.get("StartLine", 1)
+        end = parameters.get("EndLine", start + READ_LIMIT_LINES - 1) if type(start) is int else None
+        if type(start) is int and type(end) is int and 1 <= start <= min(end, line_count):
+            end = min(end, line_count, start + READ_LIMIT_LINES - 1)
+            offsets = [0, *(match.end() for match in re.finditer(b"\n", data))]
+            end_offset = offsets[end] if end < len(offsets) else len(data)
+            if end_offset - offsets[start - 1] <= READ_LIMIT_BYTES:
+                record.update(start_line=start, end_line=end, read_evidence="verified_cli_requested_range")
+    return record
 
 
 def parse(stdout: str, expected_model: str, stage: int, *, expected_conversation: str,

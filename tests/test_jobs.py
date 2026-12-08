@@ -354,6 +354,7 @@ class JobTests(unittest.TestCase):
                 "id": "seat-agy", "type": "antigravity", "command": [str(self.root / "unused-agy")],
                 "version": "1.5.23", "model": "gemini-4-neon-medium",
                 "auth": {"mode": "google_subscription"},
+                "limits": {"max_context_bytes": 180_000},
             }
             path.write_text(json.dumps(config))
             material = self.root / "large-material.txt"
@@ -367,8 +368,8 @@ class JobTests(unittest.TestCase):
             self.assertTrue(status["worker_alive"])
             self.assertFalse(server.gates[1].is_set())
             self.assertEqual((issue["participant_id"], issue["stage"], issue["status"]),
-                             ("seat-agy", 1, "input_too_large"))
-            self.assertGreater(issue["prompt_bytes"], issue["prompt_limit_bytes"])
+                             ("seat-agy", 1, "input_unavailable"))
+            self.assertIn("max_context_bytes", issue["error"])
             result = self.finish(server)
             self.assertEqual(result["counts"], {"configured": 3, "answers": 2, "valid_reviews": 2})
             self.assertEqual(result["status"], "partial")
@@ -377,6 +378,9 @@ class JobTests(unittest.TestCase):
     def test_source_file_cli_preserves_selection_and_stops_before_provider_requests(self):
         with held_api() as server:
             config = self.config(server)
+            selected = json.loads(config.read_text())
+            selected["overflow_policy"] = "require_all"
+            config.write_text(json.dumps(selected))
             source = self.root / "selected.md"
             source.write_text("Selected source.\n", encoding="utf-8")
             command = [sys.executable, str(SCRIPT), "start", "--config", str(config), "--mode", "architecture",

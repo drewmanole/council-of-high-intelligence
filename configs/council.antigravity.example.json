@@ -6,6 +6,7 @@
     "learn_from_history": true
   },
   "chairman": {"type": "codex-chat"},
+  "overflow_policy": "continue_partial",
   "participants": [
     {
       "id": "seat-google-antigravity",
@@ -19,6 +20,11 @@
       "type": "opencode",
       "command": ["opencode"],
       "model": "venice/kimi-k3-1-pro",
+      "provider": {
+        "id": "venice",
+        "package": "@opencode/ai/providers/venice",
+        "base_url": "https://api.venice.ai/api/v1"
+      },
       "auth": {
         "mode": "opencode_db",
         "path": "~/.local/share/opencode/opencode.db",

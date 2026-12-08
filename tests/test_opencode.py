@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,7 +50,7 @@ class OpenCodeTests(unittest.TestCase):
             self.assertNotIn("OPENAI_API_KEY", plan.env)
             self.assertNotIn("OPENCODE_CONFIG_CONTENT", plan.env)
             self.assertNotIn("OPENCODE_SERVER", plan.env)
-            self.assertEqual(plan.env["VENICE_API_KEY"], "fixture-key")
+            self.assertEqual(plan.env["COUNCIL_PROVIDER_API_KEY"], "fixture-key")
             cfg_path = Path(plan.env["OPENCODE_CONFIG_DIR"]) / "opencode.json"
             self.assertNotIn("fixture-key", cfg_path.read_text())
             self.assertEqual(cfg_path.stat().st_mode & 0o777, 0o600)
@@ -84,6 +85,69 @@ class OpenCodeTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaises(RouteError):
                 opencode.validate({**participant(), **update})
 
+    def test_selected_provider_controls_route_policy_and_probe_profile(self):
+        provider = {"id": "openai", "package": "@opencode/ai/providers/openai-compatible",
+                    "base_url": "https://api.openai.com/v1"}
+        selected = {**participant(), "model": "openai/gpt-4o", "provider": provider}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(opencode, "_reject_managed_config"), patch.object(
+                    opencode.compatibility, "ensure", return_value={}) as ensure:
+                plan = opencode.prepare(selected, 1, root, root / "state", {}, {"MY_VENICE_KEY": "selected-key"})
+            self.assertEqual(ensure.call_args.kwargs["profile"]["provider"], provider)
+            self.assertEqual(plan.metadata["provider"], "openai")
+            self.assertEqual(plan.metadata["provider_package"], provider["package"])
+            self.assertEqual(plan.metadata["endpoint"], provider["base_url"])
+            self.assertEqual(plan.env[opencode.KEY_ENV], "selected-key")
+            self.assertNotIn("VENICE_API_KEY", plan.env)
+            config = json.loads((root / "state/opencode-config/opencode.json").read_text())
+            self.assertEqual(set(config["providers"]), {"openai"})
+            self.assertEqual(config["providers"]["openai"]["settings"]["apiKey"],
+                             "{env:COUNCIL_PROVIDER_API_KEY}")
+            for action in ("provider.use", "integration.use"):
+                allowed = [rule["resource"] for rule in config["policies"]
+                           if rule["action"] == action and rule["effect"] == "allow"]
+                self.assertEqual(allowed, ["openai"])
+
+    def test_provider_requires_a_builtin_package_and_https_endpoint(self):
+        valid = {"id": "openai", "package": "@opencode/ai/providers/openai-compatible",
+                 "base_url": "https://api.openai.com/v1"}
+        for update in ({"package": "third-party-package"}, {"package": "@opencode/ai/providers/../evil"},
+                       {"base_url": "http://api.openai.com/v1"}, {"base_url": "https://key@example.com"},
+                       {"base_url": "https://example.com/?key=value"}, {"base_url": "https://example.com/#secret"},
+                       {"base_url": "https://example.com:bad"}, {"base_url": "https://example.com/path\n"},
+                       {"id": "openai/other"}, {"extra": True}):
+            with self.subTest(update=update), self.assertRaises(RouteError):
+                opencode.validate({**participant(), "model": "openai/gpt-4o", "provider": {**valid, **update}})
+        with self.assertRaises(RouteError):
+            opencode.validate({**participant(), "provider": valid})
+        opencode.validate({**participant(), "model": "openai/team/model:version", "provider": valid})
+        self.assertEqual(opencode.provider_config(participant()), opencode.LEGACY_PROVIDER)
+
+    def test_selected_provider_auth_has_no_cross_provider_fallback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "auth.json"
+            path.write_text(json.dumps({"venice": {"type": "api", "key": "other-key"},
+                                        "openai": {"type": "api", "key": "chosen-key"}}))
+            auth = {"mode": "opencode_auth_json", "path": str(path)}
+            self.assertEqual(opencode._api_key(auth, {}, "openai"), "chosen-key")
+            with self.assertRaises(RouteError):
+                opencode._api_key(auth, {}, "missing")
+            database = root / "opencode.db"
+            with closing(sqlite3.connect(database)) as db:
+                db.execute("BEGIN")
+                db.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT)")
+                db.execute("INSERT INTO credential VALUES (?, ?, ?)",
+                           ("cred_selected", "openai", json.dumps({"type": "key", "key": "db-key"})))
+                db.commit()
+            before = database.read_bytes()
+            auth = {"mode": "opencode_db", "path": str(database), "credential_id": "cred_selected"}
+            self.assertEqual(opencode._api_key(auth, {}, "openai"), "db-key")
+            with self.assertRaises(RouteError):
+                opencode._api_key(auth, {}, "venice")
+            self.assertEqual(database.read_bytes(), before)
+
     def test_legacy_versions_do_not_select_a_route(self):
         for version in ("2.4.4", "2.4.5", "3.0.0"):
             with self.subTest(version=version):
@@ -109,13 +173,15 @@ class OpenCodeTests(unittest.TestCase):
     def test_only_selected_stored_credential_is_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             database = Path(tmp) / "opencode.db"
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db:
+                db.execute("BEGIN")
                 db.execute("CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, value TEXT)")
                 db.executemany("INSERT INTO credential VALUES (?, ?, ?)", [
                     ("cred_chosen", "venice", json.dumps({"type": "key", "key": "chosen-fixture-key"})),
                     ("cred_other", "venice", json.dumps({"type": "key", "key": "other-fixture-key"})),
                     ("cred_openai", "openai", json.dumps({"type": "key", "key": "not-venice"})),
                 ])
+                db.commit()
             before = database.read_bytes()
             auth = {"mode": "opencode_db", "path": str(database), "credential_id": "cred_chosen"}
             connection = sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)

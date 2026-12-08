@@ -74,7 +74,7 @@ log["finished"] = time.time()
 Path(log_dir).mkdir(parents=True, exist_ok=True)
 (Path(log_dir) / f"{kind}-{stage}.json").write_text(json.dumps(log))
 if behavior == "fail" and stage == 1:
-    print("Unauthorized fake credential: " + os.environ.get("VENICE_API_KEY", ""), file=sys.stderr)
+    print("Unauthorized fake credential: " + os.environ.get("COUNCIL_PROVIDER_API_KEY", ""), file=sys.stderr)
     sys.exit(7)
 if behavior == "hang" and stage == 1:
     time.sleep(30)

@@ -47,10 +47,10 @@ def turn_result(status: str, items: list | None = None) -> dict:
 
 class CodexWorkerTests(unittest.TestCase):
     def exchange(self, *events: dict, stage: int = 1, thread: dict | None = None, source_files=None,
-                 web_search=False, journal=None):
+                 web_search=False, journal=None, effort="high"):
         outgoing = io.BytesIO()
-        rpc = worker._Rpc(stream(reply(1, {}), reply(2, thread or thread_result()), *events), outgoing, journal)
-        result = worker.collect(rpc, "Synthetic prompt.", MODEL, "high", stage, source_files, web_search)
+        rpc = worker._Rpc(stream(reply(1, {}), reply(2, thread or thread_result(reasoningEffort=effort)), *events), outgoing, journal)
+        result = worker.collect(rpc, "Synthetic prompt.", MODEL, effort, stage, source_files, web_search)
         return result, [json.loads(line) for line in outgoing.getvalue().splitlines()]
 
     def test_accepts_only_disabled_remote_control(self):
@@ -387,6 +387,35 @@ class CodexWorkerTests(unittest.TestCase):
                 self.assertEqual(worker.main(), 0)
                 self.assertEqual(run.call_args.args[1], model)
                 self.assertTrue(run.call_args.args[-1])
+
+    def test_selected_effort_reaches_worker_server_and_turn(self):
+        for effort in ("medium", "xhigh"):
+            with self.subTest(effort=effort):
+                result, requests = self.exchange(
+                    reply(3, {"turn": turn_result("inProgress")}),
+                    event("item/completed", turnId=TURN, item=ANSWER),
+                    event("turn/completed", turn=turn_result("completed", [ANSWER])), effort=effort)
+                self.assertEqual(result["reasoning_effort"], effort)
+                turn = requests[-1]["params"]
+                self.assertEqual(turn["effort"], effort)
+                self.assertEqual(turn["collaborationMode"]["settings"]["reasoning_effort"], effort)
+                argv = ["worker.py", "/fixture/codex", MODEL, effort, "1"]
+                with (patch.object(sys, "argv", argv),
+                      patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"Prompt"), encoding="utf-8")),
+                      patch.object(sys, "stdout", io.StringIO()), patch.object(worker, "run", return_value={}) as run):
+                    self.assertEqual(worker.main(), 0)
+                    self.assertEqual(run.call_args.args[2], effort)
+                with (patch.object(worker.subprocess, "Popen") as popen,
+                      patch.object(worker, "collect", return_value={})):
+                    worker.run("/fixture/codex", MODEL, effort, 1, "Prompt")
+                self.assertIn('model_reasoning_effort="' + effort + '"', popen.call_args.args[0])
+                with self.assertRaises(worker.WorkerError):
+                    self.exchange(thread=thread_result(reasoningEffort="high"), effort=effort)
+
+    def test_server_command_rejects_invalid_effort_before_launch(self):
+        for effort in ("", "bad effort", "high\n", None):
+            with self.subTest(effort=effort), self.assertRaises(worker.WorkerError):
+                worker.server_command("/fixture/codex", False, effort)
 
     def test_worker_rejects_invalid_model_ids_before_starting_server(self):
         for model in ("", "bad model", "bad\nmodel", "x" * 201, "\ud800"):

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import copy
 import json
+import math
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -14,14 +16,32 @@ from .timeouts import auto_settings, validate_timeout
 
 ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
             "codex_exec": "codex_exec", "openai-compatible": "api"}
-COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases", "web_search"}
+COMMON_FIELDS = {"id", "type", "model", "auth", "timeout_seconds", "identity_aliases", "web_search", "limits"}
 EXTRA_FIELDS = {
-    "opencode": {"command", "version"},
+    "opencode": {"command", "version", "provider"},
     "gemini": {"command", "version"},
     "antigravity": {"command", "version"},
     "codex_exec": {"command", "version", "reasoning_effort"},
     "openai-compatible": {"base_url", "allow_http_loopback", "max_tokens"},
 }
+LIMIT_DEFAULTS = {"max_context_bytes": 1_000_000, "max_file_bytes": 2_000_000,
+                  "max_snapshot_bytes": 50_000_000, "max_output_bytes": 4 * 1024 * 1024,
+                  "max_prompt_bytes": None, "max_input_tokens": None}
+PARTICIPANT_LIMITS = {"max_context_bytes", "max_prompt_bytes", "max_input_tokens", "max_output_bytes"}
+
+
+def validate_limits(limits: dict, *, participant: bool = False) -> dict:
+    allowed = PARTICIPANT_LIMITS if participant else LIMIT_DEFAULTS.keys()
+    if not isinstance(limits, dict) or set(limits) - set(allowed):
+        raise RouteError("Unknown participant limits" if participant else "Unknown limits")
+    result = dict(limits) if participant else dict(LIMIT_DEFAULTS, **limits)
+    for name, value in result.items():
+        if name in {"max_prompt_bytes", "max_input_tokens"}:
+            if value is not None and (type(value) is not int or value <= 0):
+                raise RouteError(f"Invalid {name}; must be a positive integer or null")
+        elif type(value) is not int or not 1024 <= value <= 100_000_000:
+            raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
+    return result
 
 
 def adapter_for(participant: dict):
@@ -69,18 +89,98 @@ def _api_route(participant: dict) -> tuple:
     return (parsed.scheme, parsed.hostname, port or default_port, parsed.path.rstrip("/"))
 
 
-def load_config(path: Path) -> dict:
+def _model_route(participant: dict) -> tuple:
+    kind = participant["type"]
+    if kind == "openai-compatible":
+        endpoint = _api_route(participant)
+    elif kind == "opencode":
+        provider = adapter_for(participant).provider_config(participant)
+        url = urlsplit(provider["base_url"])
+        endpoint = (provider["id"], provider["package"], url.scheme, url.hostname,
+                    url.port or 443, url.path.rstrip("/"))
+    else:
+        endpoint = ""
+    return kind, endpoint, participant["model"]
+
+
+def _read_config_json(path: Path):
+    def finite_float(text):
+        value = float(text)
+        if not math.isfinite(value):
+            raise RouteError("Non-finite JSON number")
+        return value
+
     try:
         config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object,
+                            parse_float=finite_float,
                             parse_constant=lambda value: (_ for _ in ()).throw(RouteError("Non-finite JSON number")))
     except (OSError, ValueError) as exc:
         raise RouteError(f"Cannot read JSON configuration: {type(exc).__name__}") from None
-    return validate_config(config)
+    return config
+
+
+def load_config(path: Path) -> dict:
+    return validate_config(_read_config_json(path))
+
+
+def apply_session_config(config: dict, session: dict) -> dict:
+    """Apply one launch's explicit changes without mutating either input."""
+    if (not isinstance(session, dict)
+            or set(session) - {"schema_version", "participants", "limits", "overflow_policy"}
+            or type(session.get("schema_version")) is not int or session["schema_version"] != 1):
+        raise RouteError("Session configuration requires schema_version 1 and known fields")
+    if not isinstance(config, dict) or not isinstance(config.get("participants"), list):
+        raise RouteError("The base configuration must contain explicit participants")
+    result = copy.deepcopy(config)
+    participants = result["participants"]
+    if any(not isinstance(p, dict) or not isinstance(p.get("id"), str) for p in participants):
+        raise RouteError("Base participants must have explicit ids")
+    by_id = {p["id"]: index for index, p in enumerate(participants)}
+    if len(by_id) != len(participants):
+        raise RouteError("Base participant ids must be distinct")
+    changes = session.get("participants", [])
+    if not isinstance(changes, list):
+        raise RouteError("Session participants must be a list of overrides")
+    seen = set()
+    for change in changes:
+        if not isinstance(change, dict) or not isinstance(change.get("id"), str):
+            raise RouteError("Each session participant needs an existing id")
+        pid = change["id"]
+        if pid not in by_id or pid in seen:
+            raise RouteError("Session participant ids must be existing and distinct")
+        seen.add(pid)
+        previous = participants[by_id[pid]]
+        if "type" in change and change["type"] != previous.get("type"):
+            selected = copy.deepcopy(change)
+        else:
+            selected = dict(previous, **copy.deepcopy(change))
+            if "limits" in change:
+                if not isinstance(previous.get("limits", {}), dict):
+                    raise RouteError("Base participant limits must be an object")
+                selected["limits"] = {**previous.get("limits", {}),
+                                      **validate_limits(change["limits"], participant=True)}
+        participants[by_id[pid]] = selected
+    if "limits" in session:
+        validate_limits(session["limits"])
+        if not isinstance(result.get("limits", {}), dict):
+            raise RouteError("Base limits must be an object")
+        result["limits"] = {**result.get("limits", {}), **session["limits"]}
+    if "overflow_policy" in session:
+        result["overflow_policy"] = session["overflow_policy"]
+    return validate_config(result)
+
+
+def load_session_config(base_path: Path, session_path: Path | None = None) -> tuple[dict, dict | None]:
+    config = _read_config_json(base_path)
+    if session_path is None:
+        return validate_config(config), None
+    session = _read_config_json(session_path)
+    return apply_session_config(config, session), session
 
 
 def validate_config(config: dict) -> dict:
     """Validate programmatic input and return a configuration with limits."""
-    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair", "timeout_seconds", "auto_timeout"}:
+    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair", "timeout_seconds", "auto_timeout", "overflow_policy"}:
         raise RouteError("Unknown configuration fields")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise RouteError("schema_version must be 1")
@@ -92,6 +192,9 @@ def validate_config(config: dict) -> dict:
         raise RouteError("review_repair must contain max_requests with the integer 0 or 1")
     if "timeout_seconds" in config:
         validate_timeout(config["timeout_seconds"])
+    overflow_policy = config.get("overflow_policy", "continue_partial")
+    if overflow_policy not in ("continue_partial", "require_all"):
+        raise RouteError("overflow_policy must be continue_partial or require_all")
     participants = config.get("participants")
     if not isinstance(participants, list) or not 2 <= len(participants) <= 12:
         raise RouteError("Configure between 2 and 12 explicit participants")
@@ -122,12 +225,14 @@ def validate_config(config: dict) -> dict:
         aliases = participant.get("identity_aliases", [])
         if not isinstance(aliases, list) or not all(_plain_string(alias) and alias.strip() for alias in aliases):
             raise RouteError("identity_aliases must be a list of nonempty UTF-8 strings without control characters")
-        route = (kind, _api_route(participant) if kind == "openai-compatible" else "", model)
+        route = _model_route(participant)
         if route in routes:
             raise RouteError("Duplicate model route: repeated personas do not create real model diversity")
         routes.add(route)
         if "timeout_seconds" in participant:
             validate_timeout(participant["timeout_seconds"])
+        if "limits" in participant:
+            participant["limits"] = validate_limits(participant["limits"], participant=True)
         if not isinstance(participant.get("auth"), dict) or not participant["auth"]:
             raise RouteError("Each participant needs an explicit auth object")
         if not all(_plain_string(value) for value in participant["auth"].values()):
@@ -152,15 +257,7 @@ def validate_config(config: dict) -> dict:
         except (TypeError, ValueError, AttributeError):
             raise RouteError(f"Malformed {kind} route configuration") from None
         normalized_participants.append(participant)
-    limits = config.get("limits", {})
-    defaults = {"max_context_bytes": 1_000_000, "max_file_bytes": 2_000_000,
-                "max_snapshot_bytes": 50_000_000, "max_output_bytes": 4 * 1024 * 1024}
-    if not isinstance(limits, dict) or set(limits) - defaults.keys():
-        raise RouteError("Unknown limits")
-    normalized_limits = dict(limits)
-    for name, default in defaults.items():
-        value = normalized_limits.setdefault(name, default)
-        if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 100_000_000:
-            raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
+    normalized_limits = validate_limits(config.get("limits", {}))
     auto_settings(config)
-    return dict(config, participants=normalized_participants, limits=normalized_limits, review_repair=dict(repair))
+    return dict(config, participants=normalized_participants, limits=normalized_limits,
+                review_repair=dict(repair), overflow_policy=overflow_policy)

@@ -61,7 +61,38 @@ your shell. `command -v opencode` and `command -v gemini` show shell locations.
 If a participant uses another name to identify itself, add that name to its
 `identity_aliases` array. For example, use `"identity_aliases": ["Model X"]`.
 
-### OpenCode and Venice
+### Session configuration
+
+Use `--session-config PATH` with `preflight`, `start`, or foreground `run` to
+change one launch. Pass the same file to preflight and launch. For example:
+
+```json
+{
+  "schema_version": 1,
+  "overflow_policy": "continue_partial",
+  "limits": {"max_context_bytes": 2000000, "max_prompt_bytes": null},
+  "participants": [
+    {"id": "seat-codex-astra", "model": "gpt-6.2-astra", "reasoning_effort": "xhigh"}
+  ]
+}
+```
+
+The participant ID must exist in the base file. IDs cannot repeat. The file can
+contain `participants`, `limits`, and `overflow_policy`; other root fields fail.
+For the same participant type, supplied fields replace the old fields. `auth`
+and `provider` are atomic objects: supply the complete object to change either.
+Root and participant `limits` merge by key. A new `type` replaces the whole route
+and retains only its ID. Supply its model, command, auth, and other required fields.
+The runtime checks the final merged configuration. Duplicate JSON keys and
+non-finite numbers fail in either file before route validation.
+
+The base file is not changed. These options affect new launches, not active runs.
+The run saves private `effective-config.json` and `config-provenance.json` files.
+A detached launch also saves its selected configuration and override in
+`config.json` and `launch.json`. Secrets must remain in their selected credential
+source. Do not put a key in either configuration file.
+
+### OpenCode providers
 
 The local example explicitly reads the legacy Venice API credential from
 `~/.local/share/opencode/auth.json`; it never falls back to another auth source.
@@ -78,9 +109,26 @@ If your existing OpenCode 2.x setup uses SQLite instead, replace that participan
 
 Obtain the nonsecret credential ID from your separately configured OpenCode
 installation with `opencode auth list --format json`. The adapter reads only the
-selected native Venice API-key row, with SQLite in read-only mode. Custom gateways,
-OAuth adapters and provider plugins are not imported. The generated configuration
-uses the native Venice provider and `https://api.venice.ai/api/v1` explicitly.
+selected provider API-key row, with SQLite in read-only mode. OAuth adapters and
+external provider plugins are not imported. Select the built-in provider and
+HTTPS endpoint explicitly:
+
+```json
+{
+  "provider": {
+    "id": "venice",
+    "package": "@opencode/ai/providers/venice",
+    "base_url": "https://api.venice.ai/api/v1"
+  },
+  "model": "venice/kimi-k3-1-pro"
+}
+```
+
+The model must have the selected provider ID prefix. The package must be a
+built-in `@opencode/ai/providers/` module. Local checks verify the selected model,
+endpoint, package, and required tools. Changing a provider does not change the
+authentication source. Select that source separately. Existing configurations
+without `provider` retain the Venice route above for compatibility.
 
 To use a selected environment variable instead:
 
@@ -198,6 +246,12 @@ effort, and permitted read events. Explicit Default mode prevents interactive
 user questions. Some CLI builds still advertise `request_user_input`; the native
 probe forces a call and requires the CLI to reject it without a user request.
 Preflight checks local readiness. The model request checks account access.
+
+The example model and effort are choices, not a fixed allowlist. Each Codex
+participant must supply an explicit model ID and `reasoning_effort`. The local
+app-server model list must advertise both the selected model and effort.
+An unknown combination fails before a provider request. The runtime does not
+replace the model or lower the effort to make a request pass.
 
 ### CLI compatibility checks
 
@@ -434,13 +488,70 @@ and all required evidence. For example, keep every entry on a required reading
 list and select only the relevant records from a large supporting catalogue.
 Give the user enough source identifiers to check the selection.
 
-Leave space for the Stage 2 instructions and complete anonymous answers.
-Council checks the final UTF-8 byte count in each round. The general
-`max_context_bytes` limit applies to the complete prompt in both rounds.
-The Antigravity adapter also has a Council limit of 180,000 bytes per prompt.
-When only this route exceeds its limit, Council skips it for that round and
-continues with the other routes. A usable Stage 1 answer remains in the ballot
-if only the review exceeds the limit. Council keeps the complete answers.
+Council plans delivery for the complete request in each round. The request
+includes the question, instructions, materials, and complete anonymous answers
+in Stage 2. It separates user budgets from measured transport capability:
+
+| Limit | Meaning | Default |
+| --- | --- | --- |
+| `max_context_bytes` | Maximum UTF-8 bytes in the complete logical request, including file delivery | 1,000,000 |
+| `max_prompt_bytes` | User cap on the inline prompt; `null` adds no user cap | `null` |
+| `max_input_tokens` | Input token budget; `null` adds no user cap | `null` |
+| `max_output_bytes` | Captured output budget for each request | 4,194,304 |
+| `max_file_bytes` | Snapshot budget for one file; root configuration only | 2,000,000 |
+| `max_snapshot_bytes` | Total snapshot budget; root configuration only | 50,000,000 |
+
+Set these in root `limits`. A participant can override the first four per key
+through its own `limits`. The existing byte budgets keep their range of 1,024
+to 100,000,000. The two optional caps accept positive integers or `null`.
+A token count is not a byte count. If `max_input_tokens` is set and the route
+has no verified model-specific token counter, Council reports that it cannot
+enforce the budget and does not send that request. An unknown model context
+window is reported as unknown, not replaced with an estimate.
+
+Preflight reports each route's model settings, delivery methods, and known
+transport and model capabilities. The Antigravity baseline is 180,000 inline
+UTF-8 bytes, based on local truncation tests. A larger requested inline size
+must pass the corresponding local transport check before use. Raising a user
+cap alone does not establish transport support.
+
+If the inline request is too large and the route supports file reads, Council
+writes the complete request to a private file and sends short read instructions.
+OpenCode, Antigravity, and Codex can use this delivery method. Gemini and direct
+API routes cannot. The logical byte and token budgets still apply. The runtime
+requires confirmed reads that cover every line of the complete request before
+it accepts the answer. It does not shorten answers, use excerpts automatically,
+or ask another model to compress them.
+
+File delivery keeps UTF-8 text unchanged when each LF line is at most 2,048
+bytes. For longer lines, Council writes a JSON array of strings with at most
+256 characters per string, one string per line. The reader decodes the strings
+and joins them in order without separators. This restores the exact request,
+including every anonymous answer. The instructions require consecutive reads
+of at most four lines. Codex uses the continuation line and byte offset returned
+by `read_material` when another read is needed.
+
+The canonical hash identifies the original request. `packet_encoding`,
+`packet_sha256`, `packet_bytes`, and `packet_lines` identify the file that the
+reader receives. Its source manifest uses the packet hash and size. The saved
+`full-request.txt` always contains the original request; encoded delivery also
+saves `full-request.json`. The Codex reader has a known 100,000,000-byte file
+bound. A larger derived packet is rejected before dispatch. Other file reader
+bounds remain unknown. Snapshot `max_file_bytes` does not limit this derived
+packet. These checks establish local delivery and confirmed line coverage;
+they do not establish that a model understood the request.
+
+With the default `overflow_policy: "continue_partial"`, a route that cannot
+prepare or accept the input is recorded with its reason and zero attempts.
+Eligible routes continue. With `"require_all"`, any such failure stops that round
+before provider requests. Both policies preserve complete answers from earlier
+rounds. A usable Stage 1 answer remains in the ballot if only its peer review
+cannot run. Aggregate ranks still need at least two valid ballots.
+
+Each request record includes delivery method, byte counts, effective limits,
+capabilities and read evidence. File delivery also saves its complete request
+and delivery manifest in the private run directory. These records explain why
+a route could run or why it was excluded.
 
 ### Selected local files
 
@@ -450,9 +561,9 @@ once and keeps their IDs and SHA-256 values in the run. Models use the private
 snapshot in both rounds. OpenCode and Antigravity use their read tools. Codex
 CLI uses Council's read function through app-server.
 
-In this mode, every selected route must pass local preparation before
-`context_ready_at` and the first provider request. A route that cannot read
-selected files stops preparation. If a round fails its size or preparation
+In this mode, Council checks local preparation before `context_ready_at` and
+the first provider request. `overflow_policy` controls whether an unavailable
+route is excluded or stops the round. If a round fails its size or preparation
 check, Council records the reason and keeps the prior results. Peer reviews
 can read the selected files and receive the complete anonymous answers as
 text. They use fresh sessions with no repository or author map.

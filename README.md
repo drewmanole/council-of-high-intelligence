@@ -6,7 +6,7 @@ This source package extends upstream commit
 `fe66500239c88034d9badf53b5c4cff95e3d4329` for local Codex on macOS.
 The original MIT license and attribution are retained; see [NOTICE.md](NOTICE.md).
 
-The Codex path runs explicitly configured OpenCode/Venice, Gemini CLI and
+The Codex path runs explicitly configured OpenCode, Gemini CLI and
 Antigravity models. It also supports Codex CLI and OpenAI-compatible API
 participants. Codex can read selected-file snapshots in both rounds.
 Independent answers run in parallel; fresh anonymous peer reviews produce validated
@@ -21,10 +21,18 @@ to the result later. Both modes use `start` to launch an independent collection
 worker. Use `status` and `results` to inspect saved work. See the
 [local guide](docs/local-codex.md) for host limits.
 
-Automatic time limits use local duration history and one bounded wait for
+Automatic time limits use local duration history and bounded extensions for
 missing answers. Each request keeps its own budget. An explicit launch limit or
 a live manual increase selects fixed limits for that run. See
 [request time limits](docs/local-codex.md#request-time-limits) for defaults and controls.
+
+Version `2026.12.22-beta` adds one-run configuration through `--session-config`.
+Select each agent, model, provider endpoint and supported model settings explicitly.
+Input budgets are separate from verified CLI transport capabilities. Large requests
+can use private files on supported routes without removing answers or evidence.
+The default `continue_partial` policy keeps eligible routes; `require_all` stops
+a round if any route cannot prepare. See [session configuration](docs/local-codex.md#session-configuration)
+and [large materials](docs/local-codex.md#large-materials).
 
 **Start with [the local Codex guide](docs/local-codex.md).** Run
 `./install.sh --codex-only`, configure the two explicit routes, then invoke

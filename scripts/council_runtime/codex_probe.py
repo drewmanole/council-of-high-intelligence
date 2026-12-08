@@ -65,9 +65,10 @@ def _test_calls(source_mode: bool) -> list[dict]:
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, model: str, stage: int, source_mode: bool, web_search: bool):
+    def __init__(self, model: str, stage: int, source_mode: bool, web_search: bool, effort: str = "high"):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.model, self.stage, self.source_mode, self.web_search = model, stage, source_mode, web_search
+        self.effort = effort
         self.requests: list[dict] = []
         self.errors: list[str] = []
 
@@ -157,7 +158,7 @@ def _inspect(server: _Server, result: dict) -> None:
         expected.add("read_material")
     for payload in server.requests:
         _check(payload.get("model") == server.model, "selected model")
-        _check(payload.get("reasoning", {}).get("effort") == "high", "reasoning effort")
+        _check(payload.get("reasoning", {}).get("effort") == server.effort, "reasoning effort")
         _check(_tools(payload) == expected, "permitted tool set")
         _check(PRIVATE_SOURCE not in json.dumps(payload), "private source isolation")
     final = server.requests[-1]
@@ -187,7 +188,7 @@ def _fixture_config(binary: Path, root: Path, workspace: Path, server: _Server) 
     home = state / "codex-home"
     home.mkdir(mode=0o700)
     env["CODEX_HOME"] = str(home)
-    codex_exec._write_tool_policy(binary, home, workspace, env, server.model, _offline=True)
+    codex_exec._write_tool_policy(binary, home, workspace, env, server.model, effort=server.effort, _offline=True)
     config = (home / "config.toml").read_text()
     endpoint = f"http://127.0.0.1:{server.server_port}"
     config += f'chatgpt_base_url = "{endpoint}/backend-api"\n[analytics]\nenabled = false\n'
@@ -203,7 +204,7 @@ def _fixture_config(binary: Path, root: Path, workspace: Path, server: _Server) 
 
 
 def exercise(binary: Path, model: str, stage: int, *, source_mode: bool = False,
-             web_search: bool = False, cancel_event=None) -> dict:
+             web_search: bool = False, effort: str = "high", cancel_event=None) -> dict:
     check_cancelled(cancel_event)
     with tempfile.TemporaryDirectory(prefix="council-codex-probe-") as temporary:
         root = Path(temporary).resolve()
@@ -213,7 +214,7 @@ def exercise(binary: Path, model: str, stage: int, *, source_mode: bool = False,
             (workspace / "source.txt").write_text("Header\n" + PUBLIC_SOURCE + "\nFooter\n")
         (root / "outside.txt").write_text(PRIVATE_SOURCE)
         before = {path.name: path.read_bytes() for path in workspace.iterdir()}
-        server = _Server(model, stage, source_mode, web_search)
+        server = _Server(model, stage, source_mode, web_search, effort)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -228,7 +229,7 @@ def _exercise(binary: Path, model: str, stage: int, source_mode: bool, web_searc
               workspace: Path, before: dict, server: _Server, cancel_event) -> dict:
     env = _fixture_config(binary, root, workspace, server)
     argv = [sys.executable, "-I", str(Path(__file__).resolve()), str(binary), model, str(stage),
-            str(int(source_mode)), str(int(web_search))]
+            str(int(source_mode)), str(int(web_search)), server.effort]
     process = run_process(compatibility.offline_command(argv), cwd=workspace, env=env,
                           timeout=TIMEOUT_SECONDS, max_output_bytes=65536, cancel_event=cancel_event)
     check_cancelled(cancel_event)
@@ -275,24 +276,25 @@ def _interface(binary: Path, root: Path, env: dict, cancel_event=None) -> None:
 
 
 def probe(binary: Path, state: Path, _env: dict, *, model: str, source_mode: bool = False,
-          web_search: bool = False, cancel_event=None) -> None:
+          web_search: bool = False, effort: str = "high", cancel_event=None) -> None:
     with tempfile.TemporaryDirectory(prefix="codex-interface-", dir=state) as temporary:
         root = Path(temporary).resolve()
         env = clean_environment(root / "state", [str(binary)])
         env["CODEX_HOME"] = env["HOME"]
         _interface(binary, root, env, cancel_event)
     for stage in (1, 2):
-        exercise(binary, model, stage, source_mode=source_mode, web_search=web_search, cancel_event=cancel_event)
+        exercise(binary, model, stage, source_mode=source_mode, web_search=web_search,
+                 effort=effort, cancel_event=cancel_event)
 
 
 def _collect_native() -> int:
-    binary, model, stage, source_mode, web_search = sys.argv[1:]
-    argv = codex_worker.server_command(binary, bool(int(web_search)))
+    binary, model, stage, source_mode, web_search, effort = sys.argv[1:]
+    argv = codex_worker.server_command(binary, bool(int(web_search)), effort)
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             files = {"M001": "source.txt"} if int(source_mode) else None
             result = codex_worker.collect(codex_worker._Rpc(process.stdout, process.stdin), "Local compatibility test.",
-                                          model, "high", int(stage), files, bool(int(web_search)), _model_provider=PROVIDER)
+                                          model, effort, int(stage), files, bool(int(web_search)), _model_provider=PROVIDER)
             print(json.dumps(result))
             return 0
         finally:

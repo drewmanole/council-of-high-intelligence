@@ -82,6 +82,19 @@ ID and report an unavailable model without substituting another model.
 If the user requests a subset of configured participants, use a private config
 for that run. Keep the selected routes, existing limits, and at least two seats.
 
+For one-run changes, create a private JSON file with `schema_version: 1` and pass
+the same `--session-config PATH` to `preflight` and `start`. It can override
+`participants` by existing `id`, root `limits`, and `overflow_policy`.
+Use explicit participant `type`, `command`, `model`, and authentication settings.
+For OpenCode, an explicit `provider` selects its ID, built-in package and endpoint.
+For Codex, select the model and `reasoning_effort`; do not restrict either to a
+hard-coded model family. Local checks must accept the selected combination.
+Same-type changes replace fields; `auth` and `provider` are complete replacements.
+Limit objects merge by key. A type change requires a complete replacement route;
+only the existing seat ID remains. These changes apply before route validation.
+They do not change the base file or an active run. Do not silently use a different
+route if an override fails. See [session configuration](docs/local-codex.md#session-configuration).
+
 Have the launcher run `preflight` first. It checks the selected executable, version, local
 authentication source and tool policy without calling a provider. CLI checks
 use test servers on loopback with test credentials. On a cache miss,
@@ -207,9 +220,10 @@ For a task about explicitly selected local text files outside Git, use
 `--mode architecture` and one `--source-file` per file. Supply the original
 paths to the launcher. Council copies those files, then provides a shared list
 of source IDs and snapshot paths. Use this mode with OpenCode, Antigravity, and
-Codex CLI. Require all selected routes to pass local preparation in this mode.
-If one route fails, report its reason and stop before any model receives a
-request. Follow the user-selected route and file scope.
+Codex CLI. Follow `overflow_policy` for routes that cannot prepare or accept the
+input. The default `continue_partial` keeps eligible routes and reports failures.
+With `require_all`, a failed route stops the round before provider requests.
+Follow the user-selected route and file scope.
 
 If the selected materials are large, prepare one compact package from the
 materials the user selected when they use inline input. Keep the question, criteria, and all required
@@ -217,7 +231,11 @@ items. Use excerpts or a selection with source identifiers for large
 supporting files. Tell the user what you included, shortened, or omitted.
 If the user requires the full materials, supply them in full. See
 [the local guide](docs/local-codex.md#large-materials) for the input limit and
-how to leave space for the anonymous answers.
+how Council checks the complete request and can deliver it through private files.
+Do not truncate anonymous answers. User budgets and verified transport capabilities
+are separate: a configured number does not prove that a CLI can carry that input.
+If full input cannot be delivered, report the route failure and preserve its
+earlier answer. Use saved delivery metadata to explain input failures.
 
 The desktop session needs read access to the selected credential source, write
 access to temporary files and run results, and network access to the selected
@@ -298,9 +316,11 @@ The runner performs these stages:
    repair an invalid ballot. This request has no tools or new research. Wait
    for this request to finish before synthesis. Never count two votes from one
    participant. Explain any recorded normalization or author repair.
-   If the peer prompt exceeds the context limit, retain the independent answers
-   and report the reason. Publish aggregate ranks only with two or more valid
-   ballots.
+   Before dispatch, check the complete peer prompt against each route's effective
+   budgets and transport capability. Use private file delivery where supported
+   and require confirmed reads of the complete request. If a route cannot receive
+   the full input, follow `overflow_policy`, retain the independent answers, and
+   report the reason. Publish aggregate ranks only with two or more valid ballots.
 3. Hand structured results to this chat. No separate paid chairman is dispatched.
 
 Anti-conformity directive: evaluate evidence, not repeated assertions. Preserve

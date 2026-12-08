@@ -170,8 +170,8 @@ def _snapshot(workspace: Path) -> dict:
     return {p.relative_to(workspace).as_posix(): p.read_bytes() for p in workspace.rglob("*") if p.is_file()}
 
 
-def _participant(command: list[str], web_mode: bool, model: str = MODEL) -> dict:
-    return {"id": "local-probe", "type": "opencode", "command": command, "model": model,
+def _participant(command: list[str], web_mode: bool, model: str = MODEL, provider: dict | None = None) -> dict:
+    return {**({"provider": provider} if provider is not None else {}),"id": "local-probe", "type": "opencode", "command": command, "model": model,
             "auth": {"mode": "env", "env": "FIXTURE_KEY"}, "web_search": web_mode}
 
 
@@ -215,7 +215,7 @@ def _inspect_snapshot(parsed, serialized: str, stage: int) -> None:
 
 
 def exercise(command: list[str], stage: int, *, source_mode: bool = False, web_mode: bool = False,
-             model: str = MODEL, cancel_event=None) -> dict:
+             model: str = MODEL, provider: dict | None = None, cancel_event=None) -> dict:
     check_cancelled(cancel_event)
     with tempfile.TemporaryDirectory(prefix="council-opencode-probe-") as temporary:
         root = Path(temporary).resolve()
@@ -227,7 +227,7 @@ def exercise(command: list[str], stage: int, *, source_mode: bool = False, web_m
         thread.start()
         try:
             return _exercise(command, stage, root, workspace, plugin_marker, source_files, before,
-                             server, answer, source_mode, web_mode, cancel_event)
+                             server, answer, source_mode, web_mode, provider, cancel_event)
         finally:
             server.shutdown()
             server.server_close()
@@ -236,8 +236,8 @@ def exercise(command: list[str], stage: int, *, source_mode: bool = False, web_m
 
 def _exercise(command: list[str], stage: int, root: Path, workspace: Path, plugin_marker: Path,
               source_files: dict | None, before: dict, server: _Server, answer: str,
-              source_mode: bool, web_mode: bool, cancel_event) -> dict:
-    participant = _participant(command, web_mode, server.model)
+              source_mode: bool, web_mode: bool, provider: dict | None, cancel_event) -> dict:
+    participant = _participant(command, web_mode, server.model, provider)
     state = root / "state"
     plan = opencode._prepare_local(
         participant, stage, workspace, state, clean_environment(state, command), {"FIXTURE_KEY": FIXTURE_KEY},
@@ -247,7 +247,10 @@ def _exercise(command: list[str], stage: int, root: Path, workspace: Path, plugi
                          prompt="Use the local test server tool calls.", timeout=TIMEOUT_SECONDS,
                          cancel_event=cancel_event)
     check_cancelled(cancel_event)
-    _check(result.status == "ok", f"CLI execution in stage {stage}, files={source_mode}, web={web_mode}")
+    selected = opencode.provider_config(participant)
+    _check(result.status == "ok",
+           f"offline CLI request for {server.model} with {selected['package']} in stage {stage}, "
+           f"files={source_mode}, web={web_mode}")
     parse = plan.parse_response or opencode.parse
     parsed = parse(result.stdout, server.model, stage)
     _check(parsed.text == answer, "final response")
@@ -262,15 +265,17 @@ def _exercise(command: list[str], stage: int, root: Path, workspace: Path, plugi
             "requests": len(server.requests), "status": "verified"}
 
 
-def unknown_model(command: list[str], *, cancel_event=None) -> None:
+def unknown_model(command: list[str], *, provider: dict | None = None, cancel_event=None) -> None:
     check_cancelled(cancel_event)
+    selected = opencode.provider_config({"provider": provider}) if provider is not None else opencode.provider_config({})
+    unknown = selected["id"] + "/council-definitely-unknown-model"
     with tempfile.TemporaryDirectory(prefix="council-opencode-model-") as temporary:
         root = Path(temporary).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
         state = root / "state"
         plan = opencode._prepare_local(
-            _participant(command, False, UNKNOWN_MODEL), 1, workspace, state,
+            _participant(command, False, unknown, selected), 1, workspace, state,
             clean_environment(state, command), {"FIXTURE_KEY": FIXTURE_KEY}, command=command,
             endpoint="http://127.0.0.1:1/v1",
         )
@@ -283,7 +288,7 @@ def unknown_model(command: list[str], *, cancel_event=None) -> None:
         except ValueError:
             raise RouteError("OpenCode compatibility check failed: unknown model event format.") from None
         errors = [event for event in events if event.get("type") == "error"]
-        _check(bool(errors) and UNKNOWN_MODEL.split("/", 1)[1] in json.dumps(errors), "unknown model diagnostic")
+        _check(bool(errors) and unknown.split("/", 1)[1] in json.dumps(errors), "unknown model diagnostic")
         _check("connection" not in json.dumps(errors).lower(), "unknown model fallback")
 
 
@@ -301,9 +306,9 @@ def _interface(command: list[str], *, cancel_event=None) -> None:
 
 
 def run(command: list[str], *, model: str = MODEL, source_mode: bool = False,
-        web_mode: bool = False, cancel_event=None) -> None:
+        web_mode: bool = False, provider: dict | None = None, cancel_event=None) -> None:
     _interface(command, cancel_event=cancel_event)
     for stage in (1, 2):
         exercise(command, stage, source_mode=source_mode, web_mode=web_mode,
-                 model=model, cancel_event=cancel_event)
-    unknown_model(command, cancel_event=cancel_event)
+                 model=model, provider=provider, cancel_event=cancel_event)
+    unknown_model(command, provider=provider, cancel_event=cancel_event)

@@ -30,6 +30,18 @@ def route_key(participant: dict, *, mode: str, stage: int, kind: str = "initial"
     else:
         command = participant.get("command", [])
         route = list(command)
+    provider = participant.get("provider") if participant.get("type") == "opencode" else None
+    if provider is not None:
+        url = urlsplit(provider["base_url"])
+        endpoint = [url.scheme.lower(), (url.hostname or "").lower(),
+                    url.port or (443 if url.scheme.lower() == "https" else 80),
+                    url.path.rstrip("/"), url.query]
+        descriptor = [provider["id"], provider["package"], endpoint]
+        legacy = ["venice", "@opencode/ai/providers/venice",
+                  ["https", "api.venice.ai", 443, "/api/v1", ""]]
+        # An explicit description of the legacy route keeps its existing history.
+        if descriptor != legacy:
+            route = [route, descriptor]
     properties = [participant["type"], participant["model"], participant.get("reasoning_effort"),
                   route, mode, bool(participant.get("web_search", False)), stage, kind]
     return hashlib.sha256(json.dumps(properties, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()

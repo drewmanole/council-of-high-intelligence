@@ -15,6 +15,7 @@ from .common import RouteError, clean_environment, resolve_command, run_process
 from .config import adapter_for
 from .timeouts import auto_settings, resolved_participants, resolve_timeout, reset_stage_base, stage_plan
 from .compatibility import CompatibilityError
+from .capabilities import check_tokens, describe, effective_limits
 
 
 def _node_version(kind: str, command: list[str], workspace: Path, env: dict[str, str]) -> str | None:
@@ -74,6 +75,9 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         # Use the collection route. Compatibility probes use fixture data and a
         # loopback server. Never execute the prepared provider command here.
         prepared = adapter.prepare(selected, 1, workspace, state, env, source_env)
+        record["capabilities"] = describe(participant, prepared.metadata)
+        check = "input_token_budget"
+        check_tokens(participant, participant.get("limits", {}), "")
         if prepared.credential_expires_at is not None:
             record["credential_expires_at"] = prepared.credential_expires_at
         if command is not None:
@@ -108,10 +112,12 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
 
 
 def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout_override=None,
-              auto_override=None, max_extensions_override=None, mode="architecture") -> dict:
+              auto_override=None, max_extensions_override=None, mode="architecture", session_overrides=None) -> dict:
     """Return local readiness for each participant in a validated configuration."""
     environment = dict(os.environ) if source_env is None else source_env
     participants = resolved_participants(config, timeout_override)
+    participants = [dict(participant, limits=effective_limits(config.get("limits", {}), participant))
+                    for participant in participants]
     settings = auto_settings(config, timeout_override, auto_override, max_extensions_override)
     warnings = []
     try:
@@ -132,10 +138,13 @@ def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout
                 and any(time.time() + plan["base_seconds"] + 60 >= expiry for expiry in expiries)):
             reset_stage_base(plan, plan["configured_seconds"], settings)
             plan["reason"] = "credential_lifetime"
-    for report, participant in zip(reports, config["participants"]):
+    for report, participant in zip(reports, participants):
         value, source = resolve_timeout(config, participant, timeout_override)
         report.update(timeout_seconds=value, timeout_source=source)
+        report["effective_limits"] = participant["limits"]
     ready = sum(report["status"] == "ready" for report in reports)
     status = "ready" if ready == len(reports) else "partial" if ready else "unavailable"
     return {"status": status, "participants": reports, "provider_calls": 0,
-            "automatic": settings, "stages": plans, "warnings": warnings, "mode": mode}
+            "automatic": settings, "stages": plans, "warnings": warnings, "mode": mode,
+            "overflow_policy": config.get("overflow_policy", "continue_partial"),
+            "session_overrides": session_overrides, "stage2_input_size": "unknown_until_stage1_finishes"}

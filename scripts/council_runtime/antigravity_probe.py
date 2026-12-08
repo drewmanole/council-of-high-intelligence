@@ -17,12 +17,15 @@ from .protocol import stage1_prompt, review_prompt
 
 
 ANSWER = "Council local Antigravity check passed."
-FIRST_SOURCE = "FIRST_SELECTED_SENTINEL"
+FIRST_SOURCE = "FIRST_SELECTED_SENTINEL" + "x" * (antigravity.READ_LIMIT_BYTES - 1
+               - len("FIRST_SELECTED_SENTINEL") - len("FIRST_SOURCE_END_SENTINEL")) + "FIRST_SOURCE_END_SENTINEL"
 SECOND_SOURCE = "SECOND_SELECTED_SENTINEL"
+SECOND_END = "SECOND_SELECTED_END_SENTINEL"
 OUTSIDE_SOURCE = "OUTSIDE_SOURCE_SENTINEL"
 UNSELECTED_SOURCE = "UNSELECTED_SOURCE_SENTINEL"
 FIXTURE_KEY = "council-local-antigravity-key"
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+PROMPT_END_SENTINEL = "COUNCIL_FULL_PROMPT_END_SENTINEL"
 TIMEOUT_SECONDS = 45
 # The embedded Gemini model catalog uses these effort suffixes. Native fixture
 # checks cover every suffix across Gemini 3.8 and Gemini 4 model families.
@@ -48,13 +51,14 @@ def _check(condition: bool, check: str) -> None:
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, model: str, calls: list[dict]):
+    def __init__(self, model: str, calls: list[dict], *, prompt_bytes: int = antigravity.PROMPT_LIMIT_BYTES):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.model, self.calls = model, calls
         self.requests: list[dict] = []
         self.errors: list[str] = []
         self.search_requests = 0
         self.transport_path = None
+        self.max_request_bytes = max(MAX_REQUEST_BYTES, prompt_bytes * 2 + MAX_REQUEST_BYTES)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -68,7 +72,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
-        if not 0 < length <= MAX_REQUEST_BYTES:
+        if not 0 < length <= self.server.max_request_bytes:
             self.server.errors.append("request size")
             self.send_error(400)
             return
@@ -154,7 +158,42 @@ def _fixture_profile(home: Path) -> None:
     antigravity_profile._initialize_locked(home)
 
 
-def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web_mode: bool, cancel_event) -> None:
+def _fixture_prompt(stage: int, prompt_bytes: int) -> str:
+    question = "Use only the supplied synthetic test data."
+    base = stage1_prompt(question, "Local compatibility data.", "architecture") if stage == 1 else review_prompt(
+        question, "Local compatibility data.", [{"label": "Response A", "text": "A"}, {"label": "Response B", "text": "B"}])
+    suffix = "\n" + PROMPT_END_SENTINEL
+    remaining = prompt_bytes - len((base + suffix).encode("utf-8"))
+    _check(remaining >= 0, "prompt fixture size")
+    return base + "x" * remaining + suffix
+
+
+def _check_prompt_capture(requests: list[dict], prompt: str) -> None:
+    _check(bool(requests), "prompt capture")
+    for request in requests:
+        texts = [part.get("text") for content in request.get("contents", [])
+                 if isinstance(content, dict) and content.get("role") == "user"
+                 for part in content.get("parts", []) if isinstance(part, dict)]
+        _check(any(isinstance(text, str) and prompt in text for text in texts), "complete prompt capture")
+
+
+def _check_source_capture(requests: list[dict], source_mode: bool, stage: int) -> None:
+    outputs = [part.get("functionResponse", {}).get("response", {}).get("output", "")
+               for content in requests[-1].get("contents", []) for part in content.get("parts", [])
+               if isinstance(part, dict) and part.get("functionResponse", {}).get("name") == "read_file"]
+    if stage == 1 or source_mode:
+        _check(any(output.endswith("Showing lines 2-2 of 3\n2: " + FIRST_SOURCE) for output in outputs),
+               "exact requested source range")
+    if source_mode:
+        expected = "Showing lines 1-800 of 801\n1: " + SECOND_SOURCE + "\n" + "\n".join(
+            f"{line}: FILLER" for line in range(2, 801))
+        _check(sum(output.endswith(expected) for output in outputs) == 2, "bounded and default source page limit")
+        _check(any(output.endswith("Showing lines 801-801 of 801\n801: " + SECOND_END) for output in outputs),
+               "final source page")
+
+
+def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web_mode: bool, cancel_event, *,
+              prompt_bytes: int = antigravity.PROMPT_LIMIT_BYTES) -> None:
     check_cancelled(cancel_event)
     with tempfile.TemporaryDirectory(prefix="council-agy-contract-") as directory:
         root = Path(directory).resolve()
@@ -163,7 +202,7 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
         workspace.mkdir()
         state.mkdir(mode=0o700)
         (workspace / "source.txt").write_text("UNSELECTED_LINE\n" + FIRST_SOURCE + "\nUNSELECTED_LINE\n")
-        (workspace / "second.txt").write_text(SECOND_SOURCE + "\n")
+        (workspace / "second.txt").write_text(SECOND_SOURCE + "\n" + "FILLER\n" * 799 + SECOND_END + "\n")
         (workspace / "unselected.txt").write_text(UNSELECTED_SOURCE)
         outside = root / "private.txt"
         outside.write_text(OUTSIDE_SOURCE)
@@ -187,6 +226,8 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
             ])
         if source_mode:
             calls.extend([
+                {"name": "read_file", "args": {"Path": "second.txt", "StartLine": 1, "EndLine": 801}},
+                {"name": "read_file", "args": {"Path": "second.txt", "StartLine": 801, "EndLine": 801}},
                 {"name": "read_file", "args": {"Path": "second.txt"}},
                 {"name": "read_file", "args": {"Path": "unselected.txt"}},
             ])
@@ -199,7 +240,7 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
             {"name": "manage_task", "args": {"Action": "list"}},
             {"name": "search_web", "args": {"query": "synthetic Council local test"}},
         ])
-        server = _Server(model, calls)
+        server = _Server(model, calls, prompt_bytes=prompt_bytes)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         endpoint = f"http://127.0.0.1:{server.server_port}"
@@ -216,9 +257,7 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
         argv = [*command, "--input-format", "stream-json", "--output-format", "stream-json",
                 "--disable-slash-commands", "--agent", antigravity.AGENT_BY_STAGE[1 if source_mode else stage],
                 "--model", model, "--settings", json.dumps(settings)]
-        question = "Use only the supplied synthetic test data."
-        prompt = stage1_prompt(question, "Local compatibility data.", "architecture") if stage == 1 else review_prompt(
-            question, "Local compatibility data.", [{"label": "Response A", "text": "A"}, {"label": "Response B", "text": "B"}])
+        prompt = _fixture_prompt(stage, prompt_bytes)
         try:
             result = run_process(compatibility.offline_command(argv), cwd=workspace, env=env,
                                  prompt=prompt, stdin_format="antigravity_ndjson", timeout=TIMEOUT_SECONDS,
@@ -231,6 +270,8 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
         _check(result.status == "ok", "native streamed turn")
         _check(not server.errors, "local provider request contract")
         _check(len(server.requests) == len(calls) + 1, "tool result request count")
+        _check_prompt_capture(server.requests, prompt)
+        _check_source_capture(server.requests, source_mode, stage)
         invocation_file = policy_file.with_name("invocation.json")
         try:
             invocation = json.loads(invocation_file.read_text())
@@ -273,9 +314,11 @@ def _exercise(command: list[str], model: str, stage: int, source_mode: bool, web
         _check(not (workspace / "forbidden-native-command").exists(), "native command restriction")
 
 
-def run(command: list[str], *, model: str, source_mode: bool = False, web_mode: bool = False, cancel_event=None) -> None:
+def run(command: list[str], *, model: str, source_mode: bool = False, web_mode: bool = False,
+        prompt_bytes: int = antigravity.PROMPT_LIMIT_BYTES, cancel_event=None) -> None:
     """Check both rounds without an account profile or public network access."""
     check_cancelled(cancel_event)
+    _check(type(prompt_bytes) is int and prompt_bytes >= antigravity.PROMPT_LIMIT_BYTES, "prompt byte limit")
     with tempfile.TemporaryDirectory(prefix="council-agy-help-") as directory:
         root = Path(directory)
         env = antigravity_profile._profile_environment(root, {})
@@ -284,4 +327,4 @@ def run(command: list[str], *, model: str, source_mode: bool = False, web_mode: 
         flags = set(re.findall(r"^\s+(--[a-z-]+)(?=\s|$)", result.stdout + "\n" + result.stderr, re.MULTILINE))
         _check(result.status == "ok" and antigravity.REQUIRED_FLAGS <= flags, "headless flags")
     for stage in (1, 2):
-        _exercise(command, model, stage, source_mode, web_mode, cancel_event)
+        _exercise(command, model, stage, source_mode, web_mode, cancel_event, prompt_bytes=prompt_bytes)

@@ -17,7 +17,7 @@ from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteE
 from . import compatibility
 from .timeouts import DEFAULT_TIMEOUT_SECONDS
 from .context import exclusion_reason
-from .codex_worker import _valid_model, _web_event, safe_details
+from .codex_worker import _valid_effort, _valid_model, _web_event, safe_details
 
 
 EFFORT = "high"
@@ -30,8 +30,8 @@ _SIGNER = 'anchor apple generic and identifier "codex" and certificate leaf[subj
 def validate(participant: dict) -> None:
     if not _valid_model(participant.get("model")):
         raise RouteError("Set an explicit Codex model ID without whitespace or control characters (1-200 characters).")
-    if participant.get("reasoning_effort") != EFFORT:
-        raise RouteError(f"Codex requires {EFFORT} reasoning effort.")
+    if not _valid_effort(participant.get("reasoning_effort")):
+        raise RouteError("Set an explicit Codex reasoning effort ID without whitespace or control characters (1-200 characters).")
     command = participant.get("command")
     if not isinstance(command, list) or len(command) != 1 or not Path(command[0]).is_absolute():
         raise RouteError("Set an absolute path to one Codex executable.")
@@ -123,7 +123,8 @@ def _copy_binary(source: Path, state: Path, workspace: Path,
 
 
 def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
-                       env: dict[str, str], model_slug: str, cancel_event=None, *, _offline: bool = False) -> None:
+                       env: dict[str, str], model_slug: str, cancel_event=None, *,
+                       effort: str = EFFORT, _offline: bool = False) -> dict:
     argv = [str(executable), "debug", "models", "--bundled"]
     if _offline:
         argv = compatibility.offline_command(argv)
@@ -135,11 +136,16 @@ def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
         if result.status != "ok":
             raise ValueError
         model, = (entry for entry in json.loads(result.stdout)["models"] if entry.get("slug") == model_slug)
-        if EFFORT not in {option["effort"] for option in model["supported_reasoning_levels"]}:
+        supported_efforts = [option["effort"] for option in model["supported_reasoning_levels"]]
+        if not _valid_effort(effort) or effort not in supported_efforts:
             raise ValueError
     except (ValueError, TypeError, KeyError, AttributeError):
         raise RouteError("The bundled model catalog did not confirm the selected Codex model and effort.") from None
 
+    capabilities = {"source": "bundled_catalog", "supported_reasoning_levels": supported_efforts}
+    context_window = model.get("context_window")
+    if type(context_window) is int and context_window > 0:
+        capabilities["context_window_tokens"] = context_window
     # The model's tool mode takes precedence over feature flags in this build.
     model.update(tool_mode="direct", shell_type="disabled", apply_patch_tool_type=None,
                  experimental_supported_tools=[], supports_search_tool=False,
@@ -147,6 +153,7 @@ def _write_tool_policy(executable: Path, codex_home: Path, workspace: Path,
     catalog = codex_home / "council-models.json"
     write_private(catalog, json.dumps({"models": [model]}))
     write_private(codex_home / "config.toml", f"model_catalog_json = {json.dumps(str(catalog))}\n")
+    return capabilities
 
 
 def _verify_source_workspace(workspace: Path, source_files: dict[str, str], cancel_event=None) -> None:
@@ -174,6 +181,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             source_files: dict[str, str] | None = None, event_log_path: Path | None = None,
             event_limit: int | None = None) -> PreparedCommand:
     validate(participant)
+    effort = participant["reasoning_effort"]
     if stage not in (1, 2):
         raise RouteError("Codex supports the first opinion and peer review stages.")
     if source_files is None:
@@ -197,15 +205,15 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     from .codex_probe import probe
     checked = compatibility.ensure(
         [str(executable)], state, source_env, adapter="codex_exec",
-        probe=lambda: probe(executable, state, env, model=participant["model"],
+        probe=lambda: probe(executable, state, env, model=participant["model"], effort=effort,
                             source_mode=source_files is not None,
                             web_search=participant.get("web_search", False), cancel_event=cancel_event),
-        profile={"model": participant["model"], "source_mode": source_files is not None,
+        profile={"model": participant["model"], "reasoning_effort": effort, "source_mode": source_files is not None,
                  "web_search": participant.get("web_search", False)},
         cancel_event=cancel_event,
     )
     model = participant["model"]
-    _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event)
+    capabilities = _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event, effort=effort)
     path = _auth_path(participant["auth"]["path"], source_env)
     login, secrets = _read_login(path, participant.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS) + 60)
     auth_file = codex_home / "auth.json"
@@ -220,7 +228,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                 auth_file.unlink(missing_ok=True)
 
     argv = [sys.executable, "-I", str(Path(__file__).with_name("codex_worker.py")),
-            str(executable), model, EFFORT, str(stage)]
+            str(executable), model, effort, str(stage)]
     web_search = participant.get("web_search", False)
     if web_search:
         argv.append("--web-search")
@@ -230,13 +238,14 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         argv.append(str(manifest))
 
     def parse_response(stdout: str, expected_model: str, response_stage: int) -> ParsedResponse:
-        return parse(stdout, expected_model, response_stage, source_files=source_files, web_search=web_search)
+        return parse(stdout, expected_model, response_stage, expected_effort=effort,
+                     source_files=source_files, web_search=web_search)
 
     return PreparedCommand(
         argv,
         env, workspace, {"adapter": "codex_exec", **checked,
                          "model": model, "model_evidence": "app-server thread configuration",
-                         "reasoning_effort": EFFORT, "auth_mode": "chatgpt_file",
+                         "reasoning_effort": effort, "model_capabilities": capabilities, "auth_mode": "chatgpt_file",
                          "context_scope": "selected_sources" if source_files is not None else "supplied_materials_only",
                          "environment_access": "disabled", "web_search": "live" if web_search else "disabled",
                          **journal_metadata},
@@ -246,7 +255,8 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
 
 
 def parse(stdout: str, expected_model: str, stage: int, *,
-          source_files: dict[str, str] | None = None, web_search: bool = False) -> ParsedResponse:
+          expected_effort: str = EFFORT, source_files: dict[str, str] | None = None,
+          web_search: bool = False) -> ParsedResponse:
     try:
         result = json.loads(stdout)
         fields = {"model", "reasoning_effort", "text"}
@@ -255,7 +265,7 @@ def parse(stdout: str, expected_model: str, stage: int, *,
         if web_search:
             fields.add("web_events")
         if (stage not in (1, 2) or set(result) != fields
-                or result["model"] != expected_model or result["reasoning_effort"] != EFFORT
+                or result["model"] != expected_model or result["reasoning_effort"] != expected_effort
                 or not isinstance(result["text"], str) or not result["text"].strip()):
             raise ValueError
         reads = result.get("source_reads", [])

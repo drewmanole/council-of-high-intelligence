@@ -123,12 +123,31 @@ both rounds. The invocation policy ties that list to the current session.
 The current hook requires managed profile version 4. Use `agy-profile refresh` to
 update the hook and keep the existing Google sign-in and Keychain access.
 
-Council limits the complete prompt to 180,000 UTF-8 bytes in both rounds.
+The baseline inline transport capability is 180,000 UTF-8 bytes in both rounds.
 This leaves space for the text that the verified 1.5.23 build adds to the
 request. Local tests found that the CLI can cut the end of a larger request
-before it sends it and still report success. In a normal run, Council skips
-this route for the affected round when the prompt exceeds the limit. In
-selected-file mode, the limit applies to the whole group.
+before it sends it and still report success. A configured `max_prompt_bytes`
+above the baseline requires a local complete-payload check at that size. The
+check verifies the beginning, middle and end markers in both rounds. Its cache
+key includes the requested size, CLI and adapter. A failed check rejects that
+route instead of assuming that a larger number makes the transport reliable.
+
+If the complete request exceeds the verified inline capability, Council can
+place it in a private selected file and send short read instructions. The
+logical `max_context_bytes` budget still applies. A result is accepted only
+when confirmed reads cover the complete request. No answer is shortened.
+Requests with LF lines above 2,048 bytes use a lossless JSON string array.
+Each string has at most 256 characters. The read instructions require
+consecutive ranges of at most four lines, then JSON decoding and exact
+concatenation. This keeps a long answer paragraph below the bounded response
+size of a file read. Normal short lines remain unchanged. The delivery record
+keeps separate hashes for the canonical request and the actual packet. The
+private run directory retains the original request and any encoded packet.
+Local packet tests establish exact reconstruction and line coverage. They do
+not establish live provider acceptance, model comprehension, or an unknown
+Antigravity file-size limit.
+`overflow_policy` determines whether a route failure excludes that route or
+stops the round before provider requests. See [large materials](local-codex.md#large-materials).
 
 An Apple Silicon test used the real 1.5.23 executable with a local provider
 fixture. The second-round agent still declared `manage_task`. The managed

@@ -133,7 +133,7 @@ class ReviewRepairTests(unittest.TestCase):
         self.assertEqual(result[0]["review_attempts"][1]["error_code"], "auth_identity_unverified")
 
     def test_oversized_repair_prompt_is_not_cut_or_dispatched(self):
-        self.limits["max_context_bytes"] = 16
+        self.limits["max_context_bytes"] = 100
         result = self.run_stage()
         self.assertEqual(len(self.calls), 2)
         attempt = result[0]["review_attempts"][1]

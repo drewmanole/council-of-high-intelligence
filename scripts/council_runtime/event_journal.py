@@ -247,6 +247,12 @@ def merge_event_journals(output: Path, result: dict, *, active: bool | None = No
     if type(limit) is not int or not 1 <= limit <= 100_000_000:
         merged["journal_error"] = "Invalid event journal size limit."
         return merged
+    participant_limits = merged.get("event_journal_participant_limits", {})
+    if (not isinstance(participant_limits, dict)
+            or any(not isinstance(pid, str) or type(value) is not int or not 1 <= value <= 100_000_000
+                   for pid, value in participant_limits.items())):
+        merged["journal_error"] = "Invalid participant event journal size limits."
+        return merged
     # Resolve the trusted run root, including macOS /var and /tmp aliases.
     # Keep no-follow checks on every component below this root.
     output = Path(output).resolve()
@@ -267,7 +273,8 @@ def merge_event_journals(output: Path, result: dict, *, active: bool | None = No
                 _scope(pid, stage)
             except ValueError:
                 continue
-            events, issue = read_event_journal(output / "events" / f"stage-{stage}" / f"{pid}.jsonl", limit, pid, stage,
+            events, issue = read_event_journal(output / "events" / f"stage-{stage}" / f"{pid}.jsonl",
+                                               participant_limits.get(pid, limit), pid, stage,
                                                allow_incomplete_tail=active)
             if not events and not issue:
                 continue

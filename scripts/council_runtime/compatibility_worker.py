@@ -28,13 +28,18 @@ def run_probe(request: dict) -> None:
     command, profile = request["command"], request["profile"]
     if not isinstance(command, list) or not command or not all(isinstance(value, str) and value for value in command):
         raise RouteError("The offline CLI command is invalid.")
-    if not isinstance(profile, dict) or set(profile) != {"model", "source_mode", "web_search"}:
+    fields = {"model", "source_mode", "web_search"}
+    optional = {"provider"} if adapter == "opencode" else {"prompt_bytes"} if adapter == "antigravity" else set()
+    if not isinstance(profile, dict) or not fields <= set(profile) or set(profile) - fields - optional:
         raise RouteError("The offline check profile is invalid.")
     if not isinstance(profile["model"], str) or not profile["model"] or any(
             type(profile[field]) is not bool for field in ("source_mode", "web_search")):
         raise RouteError("The offline model and tool modes are invalid.")
     probe = importlib.import_module("council_runtime." + PROBE_MODULES[adapter])
-    probe.run(command, model=profile["model"], source_mode=profile["source_mode"], web_mode=profile["web_search"])
+    options = {field: profile[field] for field in optional if field in profile}
+    if "prompt_bytes" in options and (type(options["prompt_bytes"]) is not int or options["prompt_bytes"] < 180000):
+        raise RouteError("The offline prompt size is invalid.")
+    probe.run(command, model=profile["model"], source_mode=profile["source_mode"], web_mode=profile["web_search"], **options)
 
 
 def main() -> int:

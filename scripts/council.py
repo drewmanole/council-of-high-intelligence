@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from council_runtime.common import RouteError, write_private
-from council_runtime.config import load_config
+from council_runtime.config import load_config, load_session_config
 from council_runtime.context import absolute_source
 from council_runtime.preflight import preflight
 from council_runtime.jobs import collection_exit_code, read_results, read_status, request_stop, run_worker, start_job
@@ -32,6 +32,7 @@ def main() -> int:
         run.add_argument("--max-extensions", type=int,
                          help="maximum automatic budget increases per round")
         run.add_argument("--config", type=Path, required=True)
+        run.add_argument("--session-config", type=Path, help="configuration changes for this run only")
         run.add_argument("--mode", choices=("review", "architecture"), required=True)
         run.add_argument("--question-file", type=Path, required=True)
         run.add_argument("--repo", type=Path)
@@ -66,6 +67,7 @@ def main() -> int:
     check.add_argument("--mode", choices=("review", "architecture"), default="architecture",
                        help="select the history group; default: architecture")
     check.add_argument("--config", type=Path, required=True)
+    check.add_argument("--session-config", type=Path, help="configuration changes for this run only")
     login = commands.add_parser("agy-login", help="sign in to a dedicated Antigravity profile")
     login.add_argument("--profile", type=Path, required=True)
     login.add_argument("--command", dest="agy_command", required=True, help="path to the verified agy executable")
@@ -110,9 +112,11 @@ def main() -> int:
             print(json.dumps({"status": "valid", "participants": len(config["participants"]), "provider_calls": 0}))
             return 0
         if args.command == "preflight":
-            result = preflight(load_config(args.config), timeout_override=args.timeout_seconds,
+            config, session = (load_session_config(args.config, args.session_config) if args.session_config
+                               else (load_config(args.config), None))
+            result = preflight(config, timeout_override=args.timeout_seconds,
                                auto_override=args.auto_timeout, max_extensions_override=args.max_extensions,
-                               mode=args.mode)
+                               mode=args.mode, session_overrides=session)
             print(json.dumps(result))
             return 0 if result["status"] == "ready" else 2
         if args.command == "synthesis-sources":
@@ -135,7 +139,8 @@ def main() -> int:
             result = finalize(run_dir, args.synthesis_file.resolve(), args.verification_file.resolve(),
                               args.coverage_file.resolve(), args.fidelity_file.resolve())
         else:
-            config = load_config(args.config)
+            config, session = (load_session_config(args.config, args.session_config) if args.session_config
+                               else (load_config(args.config), None))
             collect = start_job if args.command == "start" else run_council
             result = collect(
                 config, question=args.question_file.read_text(encoding="utf-8"), mode=args.mode,
@@ -143,6 +148,7 @@ def main() -> int:
                 source_paths=[absolute_source(path) for path in args.source_file],
                 diff_ref=args.diff, include=args.include, output=args.output.resolve(), timeout_override=args.timeout_seconds,
                 auto_override=args.auto_timeout, max_extensions_override=args.max_extensions,
+                session_overrides=session,
             )
         if args.command == "start":
             print(json.dumps(result))

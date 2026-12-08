@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import opencode, opencode_probe
-from council_runtime.common import clean_environment
+from council_runtime.common import RouteError, clean_environment
 
 NATIVE_BIN = os.environ.get("COUNCIL_OPENCODE_TEST_BIN")
 
@@ -68,6 +68,22 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
     def test_probe_checks_the_selected_model_without_an_unrelated_catalog_dependency(self):
         result = opencode_probe.exercise([NATIVE_BIN], 1, model="venice/deepseek-v4-1-flash-1017-uncensored")
         self.assertEqual(result["status"], "verified")
+
+    def test_selected_builtin_openai_compatible_module_preserves_source_isolation(self):
+        provider = {"id": "openai", "package": "@opencode/ai/providers/openai-compatible",
+                    "base_url": "https://api.openai.com/v1"}
+        for stage in (1, 2):
+            with self.subTest(stage=stage):
+                result = opencode_probe.exercise([NATIVE_BIN], stage, model="openai/gpt-6-astra",
+                                                provider=provider, source_mode=True)
+                self.assertEqual(result["status"], "verified")
+        opencode_probe.unknown_model([NATIVE_BIN], provider=provider)
+
+    def test_missing_builtin_provider_module_fails_the_offline_check(self):
+        provider = {"id": "openai", "package": "@opencode/ai/providers/council-module-not-installed",
+                    "base_url": "https://api.openai.com/v1"}
+        with self.assertRaises(RouteError):
+            opencode_probe.exercise([NATIVE_BIN], 1, model="openai/gpt-6-astra", provider=provider)
 
     def test_unknown_selected_model_fails_without_fallback(self):
         opencode_probe.unknown_model([NATIVE_BIN])

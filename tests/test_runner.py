@@ -289,19 +289,11 @@ class RunnerTests(unittest.TestCase):
                 result = self.run_council(config, name)
                 output = self.root / name
                 self.assertEqual(result["stage1"], answers)
-                if limit < size:
-                    self.assertEqual(collect.call_count, 1)
-                    self.assertFalse((output / "stage2-prompt.txt").exists())
-                    self.assertEqual(result["status"], "partial")
-                    self.assertEqual(result["chairman"]["status"], "awaiting_codex")
-                    self.assertIn(f"{size} bytes", result["stage2_skip_reason"])
-                    self.assertIn(result["stage2_skip_reason"], (output / "report.md").read_text())
-                    self.assertEqual(json.loads((output / "run.json").read_text())["stage1"], answers)
-                else:
-                    self.assertEqual(collect.call_count, 2)
-                    self.assertEqual((output / "stage2-prompt.txt").stat().st_size, size)
-                    self.assertCountEqual([item["text"] for item in result["anonymous_ballot"]], visible_texts)
-                    self.assertIsNone(result["stage2_skip_reason"])
+                self.assertEqual(collect.call_count, 2)
+                self.assertEqual((output / "stage2-prompt.txt").stat().st_size, size)
+                self.assertCountEqual([item["text"] for item in result["anonymous_ballot"]], visible_texts)
+                self.assertIsNone(result["stage2_skip_reason"])
+                self.assertEqual(json.loads((output / "run.json").read_text())["stage1"], answers)
 
     def test_stage1_global_limit_counts_question_and_instructions(self):
         config = self.config("http://127.0.0.1:54321/v1")
@@ -454,16 +446,16 @@ class RunnerTests(unittest.TestCase):
         stage1_size = baseline["stage1"][0]["prompt_bytes"]
         self.assertGreater(baseline["stage2"][0]["prompt_bytes"], stage1_size)
         for stage, limit in ((1, stage1_size - 1), (2, stage1_size)):
-            with self.subTest(stage=stage), patch("council_runtime.runner.PROMPT_LIMIT_BYTES", limit):
+            with (self.subTest(stage=stage), patch("council_runtime.antigravity.PROMPT_LIMIT_BYTES", limit),
+                  patch("council_runtime.capabilities.FILE_ROUTES", {"opencode", "codex_exec"})):
                 result, verified, transcript = self._antigravity_and_opencode(
                     third_seat=True, name=f"skip-agy-{stage}",
                 )
                 self.assertEqual(verified, list(range(1, stage)))
                 blocked = result[f"stage{stage}"][0]
-                self.assertEqual(blocked["status"], "input_too_large")
+                self.assertEqual(blocked["status"], "input_unavailable")
                 self.assertEqual(blocked["attempts"], 0)
-                self.assertEqual(blocked["prompt_limit_bytes"], limit)
-                self.assertGreater(blocked["prompt_bytes"], limit)
+                self.assertIn(f"the limit is {limit}", blocked["error"])
                 self.assertEqual(result["status"], "partial")
                 self.assertEqual(result["stage2_skipped"], ["agy"])
                 self.assertEqual(result["counts"], {"configured": 3, "answers": stage + 1, "valid_reviews": 2})

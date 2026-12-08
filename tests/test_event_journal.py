@@ -251,6 +251,33 @@ os.kill(os.getpid(), signal.SIGKILL)
         self.assertEqual([row["participant_id"] for row in merged["stage1"]], ["seat-astra"])
         self.assertEqual(merged["stage2"], [])
 
+    def test_participant_output_budget_controls_journal_recovery(self):
+        writer = self.writer()
+        for index in range(3):
+            writer.append("web", {**self.web, "id": f"web-{index}"})
+        self.assertGreater(self.path.stat().st_size, 512)
+        result = self.result()
+        result["event_journal_limit_bytes"] = 512
+        result["event_journal_participant_limits"] = {"seat-astra": 4096}
+        recovered = merge_event_journals(self.root, result)
+        row = recovered["stage1"][0]
+        self.assertEqual(row["journal_events"], 3)
+        self.assertNotIn("journal_issue", row)
+        result["event_journal_limit_bytes"] = 4096
+        result["event_journal_participant_limits"]["seat-astra"] = 512
+        row = merge_event_journals(self.root, result)["stage1"][0]
+        self.assertLess(row["journal_events"], 3)
+        self.assertEqual(row["journal_issue"]["error_code"], "journal_limit")
+        result.pop("event_journal_participant_limits")
+        self.assertEqual(merge_event_journals(self.root, result)["stage1"][0]["journal_events"], 3)
+
+    def test_invalid_participant_journal_budgets_are_reported(self):
+        for limits in ([], None, {"seat-astra": True}, {"seat-astra": 0}, {"seat-astra": 100_000_001}):
+            result = self.result()
+            result["event_journal_participant_limits"] = limits
+            with self.subTest(limits=limits):
+                self.assertIn("journal_error", merge_event_journals(self.root, result))
+
     def test_legacy_other_route_rows_do_not_receive_codex_evidence(self):
         self.writer().append("web", self.web)
         result = self.result()

@@ -92,6 +92,10 @@ def _valid_model(value) -> bool:
     return True
 
 
+def _valid_effort(value) -> bool:
+    return _valid_model(value)
+
+
 def _read_tool() -> dict:
     return {
         "type": "function",
@@ -602,11 +606,14 @@ def collect(rpc: _Rpc, prompt: str, model: str, effort: str, stage: int,
         raise
 
 
-def server_command(binary: str, web_search: bool) -> list[str]:
+def server_command(binary: str, web_search: bool, effort: str = "high") -> list[str]:
+    if not _valid_effort(effort):
+        raise WorkerError("policy")
     argv = [
         binary, "app-server", "--stdio", "--strict-config",
         "-c", 'forced_login_method="chatgpt"', "-c", 'cli_auth_credentials_store="file"',
-        "-c", 'web_search="live"' if web_search else 'web_search="disabled"', "-c", 'model_reasoning_effort="high"',
+        "-c", 'web_search="live"' if web_search else 'web_search="disabled"',
+        "-c", "model_reasoning_effort=" + json.dumps(effort),
     ]
     for feature in DISABLED_FEATURES:
         argv.extend(["--disable", feature])
@@ -616,7 +623,7 @@ def server_command(binary: str, web_search: bool) -> list[str]:
 def run(binary: str, model: str, effort: str, stage: int, prompt: str,
         source_files: dict[str, str] | None = None, web_search: bool = False, *,
         journal: EventJournal | None = None) -> dict:
-    argv = server_command(binary, web_search)
+    argv = server_command(binary, web_search, effort)
     with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         try:
@@ -639,7 +646,7 @@ def main() -> int:
         if web_search:
             source_manifest.pop(0)
         if (not Path(binary).is_absolute() or not _valid_model(model)
-                or effort != "high" or raw_stage not in ("1", "2") or len(source_manifest) > 1):
+                or not _valid_effort(effort) or raw_stage not in ("1", "2") or len(source_manifest) > 1):
             raise WorkerError("policy")
         event_path = os.environ.get("COUNCIL_CODEX_EVENT_LOG")
         if event_path:

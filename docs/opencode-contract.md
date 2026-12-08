@@ -1,4 +1,4 @@
-# OpenCode Venice adapter contract
+# OpenCode adapter contract
 
 Audited on 2026-12-03 against **OpenCode 2.4.4**, tag `v2.4.4`, commit
 `5b84793faccfc258d866080ae3d9bdc3586c6ae9`. This is source provenance, not a
@@ -22,8 +22,22 @@ shell string. `--standalone` ensures that the process's isolated configuration
 and credentials belong to this run. CLI errors, malformed output, an absent
 terminal `stop`, and policy violations fail that participant.
 
-The native Venice endpoint is `https://api.venice.ai/api/v1`, using the bundled
-`@opencode/ai/providers/venice` implementation. The example
+Select the route with the participant's complete `provider` object:
+
+```json
+{
+  "id": "venice",
+  "package": "@opencode/ai/providers/venice",
+  "base_url": "https://api.venice.ai/api/v1"
+}
+```
+
+`id` selects the provider prefix in `model`. `package` selects a built-in
+`@opencode/ai/providers/` module. `base_url` is an explicit HTTPS endpoint without
+credentials, query or fragment. External packages and provider plugins are not
+loaded. Local contract checks use the selected provider and model before a live
+request. The selected provider must expose the model through its bundled catalog.
+Existing configurations without `provider` keep the Venice route above. The example
 `venice/kimi-k3-1-pro` exists in the audited binary's bundled catalog with tool
 support. Model-catalog fetching is disabled. The adapter does not invent model
 aliases or map unknown IDs. An unavailable explicit ID fails in OpenCode's
@@ -57,10 +71,10 @@ opencode debug paths db
 opencode auth list --format json
 ```
 
-Copy the `connections[].id` for the intended `venice` credential. Paths can
+Copy the `connections[].id` for the intended provider credential. Paths can
 vary with XDG settings or release channels. The adapter opens the selected
 SQLite database read-only and selects only that credential's `integration_id`
-and `value`. It requires provider `venice`, type `key`, and no custom metadata.
+and `value`. It requires the selected provider ID, type `key`, and no custom metadata.
 It does not start the user's OpenCode server, modify the database, or copy
 other credentials, sessions, plugins, or remote Console configuration.
 
@@ -70,9 +84,9 @@ A separately retained OpenCode V1 API-key login is also supported explicitly:
 {"mode": "opencode_auth_json", "path": "~/.local/share/opencode/auth.json"}
 ```
 
-Only `venice` with `type: "api"` and its key is read. OAuth/external methods,
+Only the selected provider entry with `type: "api"` and its key is read. OAuth/external methods,
 credential metadata, missing keys, and unknown database schemas fail closed.
-The selected key is passed as `VENICE_API_KEY` only to the isolated subprocess.
+The selected key is passed as `COUNCIL_PROVIDER_API_KEY` only to the isolated subprocess.
 Generated configuration contains an environment reference, never the key.
 Known keys echoed in captured output are redacted by the runner.
 
@@ -97,7 +111,7 @@ Stage 1 uses both ordered `permissions` and hard `policies`: deny everything,
 then allow only `read`, `grep`, and `glob`; explicitly deny
 `external_directory`. `tool.use` policies remain effective after saved
 approvals or agent permissions. MCP, external plugins, skills and new integration connections are denied.
-Web tools are denied unless the participant has `web_search: true`. Only the Venice model provider is allowed. The Exa search integration is
+Web tools are denied unless the participant has `web_search: true`. Only the selected model provider is allowed. The Exa search integration is
 also allowed when web search is enabled. LSP, formatters, snapshots, sharing and automations are disabled.
 
 OpenCode checks an external path before reading or searching it. The
@@ -134,8 +148,8 @@ The generated configuration explicitly selects the built-in `exa` search
 provider. Search queries go to `https://mcp.exa.ai/mcp`. The pinned provider
 implementation supports requests without an API key. Council imports no Exa
 credentials and selects no other provider after an error. Service availability
-and rate limits can cause a search to fail. The Venice key continues to go
-only to the configured Venice endpoint. Native `webfetch` reads HTTP or HTTPS
+and rate limits can cause a search to fail. The selected model key goes
+only to its configured provider endpoint. Native `webfetch` reads HTTP or HTTPS
 pages and checks redirect destinations against its URL permissions.
 
 Council records the web tool, query or URL, completion status and selected

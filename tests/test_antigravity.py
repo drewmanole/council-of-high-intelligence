@@ -178,7 +178,8 @@ class AntigravityTests(unittest.TestCase):
                 order.append("compatibility")
                 self.assertEqual(kwargs["adapter"], "antigravity")
                 self.assertNotIn("baseline", kwargs)
-                self.assertEqual(kwargs["profile"], {"model": seat()["model"], "source_mode": False, "web_search": False})
+                self.assertEqual(kwargs["profile"], {"model": seat()["model"], "source_mode": False,
+                                                     "web_search": False, "prompt_bytes": 180000})
                 return checked
             def profile(*args, **kwargs):
                 order.append("profile")
@@ -208,6 +209,87 @@ class AntigravityTests(unittest.TestCase):
                     self.assertEqual(fd, 42)
             binary_guard.assert_called_once_with(checked)
             profile_guard.assert_called_once_with(home, require_file_mode=False)
+
+    def test_higher_prompt_limit_is_bound_to_probe_profile_and_capability(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            participant = {**seat("/fixture/agy", profile_home=root / "profile"),
+                           "limits": {"max_prompt_bytes": 300000}}
+            checked = {"version": "9.20.7", "compatibility": {"status": "verified"}}
+            def ensure(*args, **kwargs):
+                kwargs["probe"]()
+                return checked
+            with (patch.object(antigravity, "_copy_verified_probe", return_value="fixture-hash"),
+                  patch.object(compatibility, "ensure", side_effect=ensure) as ensure_call,
+                  patch.object(antigravity_probe, "run") as probe,
+                  patch.object(antigravity, "prepare_profile", return_value=({"HOME": str(root)}, lambda: "session"))):
+                prepared = antigravity.prepare(participant, 2, workspace, root / "state", {}, {})
+            self.assertEqual(ensure_call.call_args.kwargs["profile"]["prompt_bytes"], 300000)
+            self.assertEqual(probe.call_args.kwargs["prompt_bytes"], 300000)
+            self.assertEqual(prepared.metadata["transport_capabilities"], {
+                "max_prompt_bytes": 300000, "source": "local_full_payload_test", "cli_version": "9.20.7",
+                "requested_max_prompt_bytes": 300000, "requested_limit_verified": True})
+
+    def test_truncated_higher_limit_uses_a_separate_verified_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            participant = {**seat("/fixture/agy", profile_home=root / "profile"),
+                           "limits": {"max_prompt_bytes": 250000}}
+            failed = compatibility.CompatibilityError("CLI 1.5.23: Antigravity compatibility check failed: complete prompt capture.", {})
+            checked = {"version": "1.5.23", "compatibility": {"status": "verified", "profile": {"prompt_bytes": 180000}}}
+            with (patch.object(antigravity, "_copy_verified_probe", return_value="fixture-hash"),
+                  patch.object(compatibility, "ensure", side_effect=[failed, checked]) as ensure,
+                  patch.object(antigravity, "prepare_profile", return_value=({"HOME": str(root)}, lambda: "session"))):
+                prepared = antigravity.prepare(participant, 2, workspace, root / "state", {}, {})
+            self.assertEqual([call.kwargs["profile"]["prompt_bytes"] for call in ensure.call_args_list], [250000, 180000])
+            cap = prepared.metadata["transport_capabilities"]
+            self.assertEqual(cap["max_prompt_bytes"], 180000)
+            self.assertEqual(cap["requested_max_prompt_bytes"], 250000)
+            self.assertIs(cap["requested_limit_verified"], False)
+            self.assertIn("file delivery", prepared.metadata["warnings"][0])
+
+    def test_higher_limit_does_not_hide_isolation_or_other_contract_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            participant = {**seat("/fixture/agy", profile_home=root / "profile"),
+                           "limits": {"max_prompt_bytes": 250000}}
+            for index, error in enumerate((RouteError("Offline isolation is not available."),
+                    compatibility.CompatibilityError("CLI 1.5.23: Antigravity compatibility check failed: headless flags.", {}))):
+                workspace = root / f"workspace-{index}"
+                workspace.mkdir()
+                with (patch.object(antigravity, "_copy_verified_probe", return_value="fixture-hash"),
+                      patch.object(compatibility, "ensure", side_effect=error) as ensure,
+                      patch.object(antigravity, "prepare_profile") as profile):
+                    with self.assertRaises(RouteError):
+                        antigravity.prepare(participant, 2, workspace, root / f"state-{index}", {}, {})
+                    self.assertEqual(ensure.call_count, 1)
+                    profile.assert_not_called()
+
+    def test_prompt_fixture_has_exact_size_and_checks_the_complete_payload(self):
+        for stage in (1, 2):
+            prompt = antigravity_probe._fixture_prompt(stage, 300000)
+            self.assertEqual(len(prompt.encode("utf-8")), 300000)
+            self.assertTrue(prompt.endswith(antigravity_probe.PROMPT_END_SENTINEL))
+            def request(text):
+                return {"contents": [{"role": "user", "parts": [{"text": text}]}]}
+            antigravity_probe._check_prompt_capture([request(prompt), request("CLI prefix\n" + prompt)], prompt)
+            for invalid in ([], [request(prompt[:-1])], [request(prompt.replace("x", "y", 1))],
+                            [request(prompt), request(prompt[:180000])]):
+                with self.subTest(stage=stage), self.assertRaisesRegex(RouteError, "prompt capture"):
+                    antigravity_probe._check_prompt_capture(invalid, prompt)
+
+    def test_probe_uses_full_prompt_size_in_both_rounds(self):
+        help_text = "\n".join("  " + flag + "  option" for flag in antigravity.REQUIRED_FLAGS)
+        with (patch.object(compatibility, "offline_command", side_effect=lambda command: command),
+              patch.object(antigravity_probe, "run_process", return_value=ProcessResult(help_text, "", 0, "ok", 0)),
+              patch.object(antigravity_probe, "_exercise") as exercise):
+            antigravity_probe.run(["/fixture/agy"], model=seat()["model"], prompt_bytes=300000)
+        self.assertEqual([call.args[2] for call in exercise.call_args_list], [1, 2])
+        self.assertTrue(all(call.kwargs["prompt_bytes"] == 300000 for call in exercise.call_args_list))
 
     def test_pre_cancelled_runtime_stops_collection(self):
         cancelled = threading.Event()
@@ -306,15 +388,57 @@ class AntigravityTests(unittest.TestCase):
         parameters = {"Path": "materials/M001.md", "StartLine": 2, "EndLine": 2}
         steps = [tool("read_file", "ACTIVE", parameters=parameters),
                  tool("read_file", "DONE", parameters=parameters, output="3 lines, 29 bytes")]
-        for stage in (1, 2):
-            with self.subTest(stage=stage):
-                output = stream(stage, steps, init={"agent": "council-read"})
-                parsed = antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
-                                           source_files={"M001": "materials/M001.md"})
-                self.assertEqual(parsed.tools, [{"name": "read_file", "source_id": "M001", "status": "completed"}])
-                with self.assertRaisesRegex(RouteError, "outside"):
-                    antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
-                                      source_files={"M002": "materials/M002.md"})
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            path = workspace / "materials/M001.md"
+            path.parent.mkdir()
+            path.write_text("First\nSecond\nThird\n")
+            for stage in (1, 2):
+                with self.subTest(stage=stage):
+                    output = stream(stage, steps, init={"agent": "council-read", "cwd": str(workspace)})
+                    parsed = antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
+                                               source_files={"M001": "materials/M001.md"})
+                    self.assertEqual(parsed.tools, [{"name": "read_file", "source_id": "M001", "status": "completed",
+                                                    "start_line": 2, "end_line": 2,
+                                                    "read_evidence": "verified_cli_requested_range"}])
+                    with self.assertRaisesRegex(RouteError, "outside"):
+                        antigravity.parse(output, seat()["model"], stage, expected_conversation="fixture-session",
+                                          source_files={"M002": "materials/M002.md"})
+
+    def test_source_ranges_use_verified_page_limit_and_lf_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            (workspace / "source.txt").write_text("x\u2028\n" * 1000, encoding="utf-8")
+            for parameters, expected in (({"Path": "source.txt"}, (1, 800)),
+                    ({"Path": "source.txt", "StartLine": 1, "EndLine": 1000}, (1, 800)),
+                    ({"Path": "source.txt", "StartLine": 801, "EndLine": 2000}, (801, 1000))):
+                steps = [tool("read_file", "ACTIVE", parameters=parameters),
+                         tool("read_file", "DONE", parameters=parameters, output="1000 lines, 12000 bytes")]
+                output = stream(2, steps, init={"agent": "council-read", "cwd": str(workspace)})
+                parsed = antigravity.parse(output, seat()["model"], 2, expected_conversation="fixture-session",
+                                           source_files={"M001": "source.txt"})
+                record, = parsed.tools
+                self.assertEqual((record["start_line"], record["end_line"]), expected)
+            steps = [tool("read_file", "ACTIVE", parameters={"Path": "source.txt", "StartLine": 1, "EndLine": 1}),
+                     tool("read_file", "DONE", parameters={"Path": "source.txt", "StartLine": 1, "EndLine": 2})]
+            with self.assertRaisesRegex(RouteError, "incomplete tool event"):
+                antigravity.parse(stream(2, steps, init={"agent": "council-read", "cwd": str(workspace)}),
+                                   seat()["model"], 2, expected_conversation="fixture-session",
+                                   source_files={"M001": "source.txt"})
+
+    def test_large_read_ranges_do_not_claim_complete_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            for text, parameters in (("x" * 8192 + "\n", {"Path": "source.txt", "StartLine": 1, "EndLine": 1}),
+                                     ("x" * 1024 + "\n", {"Path": "source.txt"})):
+                (workspace / "source.txt").write_text(text if "EndLine" in parameters else text * 9)
+                steps = [tool("read_file", "ACTIVE", parameters=parameters),
+                         tool("read_file", "DONE", parameters=parameters, output="File summary")]
+                parsed = antigravity.parse(stream(2, steps, init={"agent": "council-read", "cwd": str(workspace)}),
+                                           seat()["model"], 2, expected_conversation="fixture-session",
+                                           source_files={"M001": "source.txt"})
+                self.assertNotIn("start_line", parsed.tools[0])
+                self.assertNotIn("read_evidence", parsed.tools[0])
 
     def test_parser_rejects_unapproved_activity_and_unverified_denials(self):
         error = {"type": "TOOL_ERROR", "message": antigravity.DENIED_TOOL_MESSAGE}

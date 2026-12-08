@@ -177,6 +177,61 @@ class CodexExecTests(unittest.TestCase):
                 codex_exec._write_tool_policy(Path("/fixture/codex"), home, self.root, {}, "missing-model")
         self.assertFalse((home / "council-models.json").exists())
 
+    def test_selected_effort_is_preserved_in_both_stages_and_cache_profile(self):
+        write_private(self.auth, json.dumps(self.login()))
+        for stage, effort in ((1, "medium"), (2, "xhigh")):
+            participant = {**self.participant, "reasoning_effort": effort}
+            workspace, state = self.root / f"effort-{stage}", self.root / f"state-{stage}"
+            workspace.mkdir()
+            state.mkdir()
+            bundled = {"slug": EXAMPLE_MODEL, "context_window": 123456,
+                       "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "xhigh"}]}
+            with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
+                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(
+                      status="ok", stdout=json.dumps({"models": [bundled]}))),
+                  patch.object(codex_probe, "probe") as probe):
+                prepared = codex_exec.prepare(participant, stage, workspace, state, {}, {})
+                self.ensure.call_args.kwargs["probe"]()
+                self.assertEqual(probe.call_args.kwargs["effort"], effort)
+            self.assertEqual(prepared.argv[5], effort)
+            self.assertEqual(prepared.metadata["reasoning_effort"], effort)
+            self.assertEqual(prepared.metadata["model_capabilities"], {
+                "source": "bundled_catalog", "supported_reasoning_levels": ["medium", "xhigh"],
+                "context_window_tokens": 123456})
+            self.assertEqual(self.ensure.call_args.kwargs["profile"]["reasoning_effort"], effort)
+            response = {"model": EXAMPLE_MODEL, "reasoning_effort": effort, "text": "Answer"}
+            self.assertEqual(prepared.parse_response(json.dumps(response), EXAMPLE_MODEL, stage).text, "Answer")
+            with self.assertRaises(RouteError):
+                prepared.parse_response(json.dumps({**response, "reasoning_effort": "high"}), EXAMPLE_MODEL, stage)
+
+    def test_effort_requires_an_explicit_identifier_and_catalog_support(self):
+        for effort in (None, "", "bad effort", "bad\n", 4, "x" * 201):
+            with self.subTest(effort=effort), self.assertRaises(RouteError):
+                codex_exec.validate({**self.participant, "reasoning_effort": effort})
+        codex_exec.validate({**self.participant, "reasoning_effort": "future_effort-2"})
+        codex_exec.validate({**self.participant, "reasoning_effort": "Future/Effort.2"})
+        home = self.root / "unsupported-effort"
+        home.mkdir()
+        catalog = {"models": [{"slug": EXAMPLE_MODEL, "supported_reasoning_levels": [{"effort": "high"}]}]}
+        with patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout=json.dumps(catalog))):
+            with self.assertRaisesRegex(RouteError, "did not confirm"):
+                codex_exec._write_tool_policy(Path("/fixture/codex"), home, self.root, {}, EXAMPLE_MODEL, effort="medium")
+            capabilities = codex_exec._write_tool_policy(Path("/fixture/codex"), home, self.root, {}, EXAMPLE_MODEL)
+        self.assertNotIn("context_window_tokens", capabilities)
+
+    def test_native_probe_passes_selected_effort_to_child(self):
+        workspace = self.root / "native-effort"
+        workspace.mkdir()
+        server = SimpleNamespace(effort="medium")
+        result = SimpleNamespace(status="ok", stdout="{}")
+        with (patch.object(codex_probe, "_fixture_config", return_value={}),
+              patch.object(compatibility, "offline_command", side_effect=lambda command: command),
+              patch.object(codex_probe, "run_process", return_value=result) as run,
+              patch.object(codex_probe, "_inspect")):
+            codex_probe._exercise(Path("/fixture/codex"), EXAMPLE_MODEL, 2, False, False,
+                                  self.root, workspace, {}, server, None)
+        self.assertEqual(run.call_args.args[0][-1], "medium")
+
     def test_native_probe_keeps_safe_failure_details_without_raw_stderr(self):
         diagnostic = {"error_code": "unsupported_event", "error_details": {
             "check": "notification_method", "method": "item/futureOperation", "phase": "collect",
@@ -189,7 +244,7 @@ class CodexExecTests(unittest.TestCase):
               patch.object(codex_probe, "run_process", return_value=result)):
             with self.assertRaises(RouteError) as caught:
                 codex_probe._exercise(Path("/fixture/codex"), EXAMPLE_MODEL, 1, False, False,
-                                      self.root, workspace, {}, SimpleNamespace(), None)
+                                      self.root, workspace, {}, SimpleNamespace(effort="high"), None)
         message = str(caught.exception)
         self.assertIn("error_code=unsupported_event", message)
         self.assertIn("check=notification_method", message)
