@@ -14,7 +14,6 @@
       "id": "seat-google-gemini",
       "type": "gemini",
       "command": ["gemini"],
-      "version": "0.72.0",
       "model": "gemini-3.8-flash",
       "auth": {"mode": "api_key", "env": "GEMINI_API_KEY"},
       "timeout_seconds": 240

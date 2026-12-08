@@ -1,5 +1,5 @@
 schema_version: 1
-version: "2026.12.17-beta"
+version: "2026.12.18-beta"
 skill-dependencies: []
 sources:
   - kind: "repository"
@@ -26,3 +26,7 @@ sources:
     url: "https://github.com/openai/codex"
     accessed_on: "2026-12-05"
     used_for: "Defines hosted live web search and app-server webSearch events in the Codex CLI adapter."
+  - kind: "repository"
+    url: "https://github.com/google-gemini/gemini-cli"
+    revision: "npm:@google/gemini-cli@0.72.0"
+    used_for: "Defines the model and tool contract exercised by the Gemini loopback checks."

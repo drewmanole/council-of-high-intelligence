@@ -21,7 +21,6 @@ from .common import (
     write_private,
 )
 
-VERSION = "2.4.4"
 PROVIDER = "venice"
 ENDPOINT = "https://api.venice.ai/api/v1"
 READ_TOOLS = {"read", "grep", "glob"}
@@ -248,7 +247,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     profile = {"model": participant["model"], "source_mode": source_files is not None,
                "web_search": participant.get("web_search", False)}
     metadata = compatibility.ensure(
-        command, state, source_env, adapter="opencode", baseline=participant.get("version"), profile=profile,
+        command, state, source_env, adapter="opencode", profile=profile,
         probe=lambda: probe(command, model=profile["model"], source_mode=profile["source_mode"],
                             web_mode=profile["web_search"], cancel_event=cancel_event), cancel_event=cancel_event,
     )

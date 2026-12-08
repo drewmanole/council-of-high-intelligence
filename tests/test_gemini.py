@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime import gemini
+from council_runtime import gemini, gemini_probe
 from council_runtime.common import RouteError, clean_environment, redact, run_process
 from council_runtime.protocol import stage1_prompt, review_prompt
 
@@ -20,8 +20,8 @@ from council_runtime.protocol import stage1_prompt, review_prompt
 MODEL = "fixture-gemini-model"
 
 def participant(command=None):
-    return {"id": "google", "type": "gemini", "command": command or ["gemini"],
-            "version": gemini.VERSION, "model": MODEL,
+    return {"id": "google", "type": "gemini", "command": command or [sys.executable],
+            "model": MODEL,
             "auth": {"mode": "api_key", "env": "TEST_GOOGLE_KEY"}}
 
 
@@ -38,8 +38,33 @@ def output(**changes):
 
 
 class GeminiAdapterTests(unittest.TestCase):
-    def test_rejects_unverified_version_and_model_before_launch(self):
-        for key, value in (("version", "0.73.0"), ("model", "auto"),
+    def test_compatibility_failure_stops_before_selected_credentials_are_read(self):
+        p = participant()
+        p["auth"] = {"mode": "oauth", "credentials_file": "/unread/private/credentials.json"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch.object(gemini.compatibility, "ensure", side_effect=RouteError("incompatible tool policy")), \
+                    patch.object(gemini, "_prepare_local", side_effect=AssertionError("Credentials must not be read")):
+                with self.assertRaisesRegex(RouteError, "incompatible tool policy"):
+                    gemini.prepare(p, 1, root, root / "state", {}, {})
+
+    def test_actual_version_metadata_and_execution_guard_are_preserved(self):
+        checked = {"version": "0.99.1", "binary_sha256": "checked-test-build", "compatibility": {"status": "verified"}}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = root / "state"
+            with patch.object(gemini.compatibility, "ensure", return_value=checked) as ensure:
+                prepared = gemini.prepare(participant(), 1, root, state, clean_environment(state),
+                                          {"TEST_GOOGLE_KEY": "fixture-test-key"})
+            self.assertEqual(prepared.metadata["version"], "0.99.1")
+            self.assertEqual(ensure.call_args.kwargs["adapter"], "gemini")
+            self.assertNotIn("baseline", ensure.call_args.kwargs)
+            with patch.object(gemini.compatibility, "execution_guard") as guard:
+                prepared.execution_guard()
+            guard.assert_called_once_with(checked)
+
+    def test_rejects_automatic_model_and_command_flags_before_launch(self):
+        for key, value in (("model", "auto"),
                            ("model", "bad model id"),
                            ("command", ["gemini", "--yolo"])):
             with self.subTest(key=key, value=value):
@@ -58,7 +83,7 @@ class GeminiAdapterTests(unittest.TestCase):
             original = {"TEST_GOOGLE_KEY": "dummy-selected-key", "GEMINI_API_KEY": "wrong-key",
                         "GOOGLE_APPLICATION_CREDENTIALS": "/wrong/adc.json",
                         "GOOGLE_GEMINI_BASE_URL": "https://wrong.invalid"}
-            with patch.object(gemini, "verify_version", return_value=gemini.VERSION):
+            with patch.object(gemini.compatibility, "ensure", return_value={"version": "0.73.0"}):
                 prepared = gemini.prepare(participant(), 1, workspace, state, env, original)
             self.assertEqual(prepared.env["GEMINI_API_KEY"], "dummy-selected-key")
             self.assertNotIn("GOOGLE_GEMINI_BASE_URL", prepared.env)
@@ -90,7 +115,7 @@ class GeminiAdapterTests(unittest.TestCase):
             workspace = root / "workspace"
             workspace.mkdir()
             state = root / "state"
-            with patch.object(gemini, "verify_version", return_value=gemini.VERSION):
+            with patch.object(gemini.compatibility, "ensure", return_value={"version": "0.73.0"}):
                 prepared = gemini.prepare(p, 1, workspace, state, clean_environment(state),
                                           {"TEST_GOOGLE_KEY": "fixture-key"})
             self.assertEqual(prepared.argv[prepared.argv.index("--model") + 1], selected)
@@ -135,7 +160,7 @@ class GeminiAdapterTests(unittest.TestCase):
             workspace = root / "workspace"
             workspace.mkdir()
             state = root / "state"
-            with patch.object(gemini, "verify_version", return_value=gemini.VERSION):
+            with patch.object(gemini.compatibility, "ensure", return_value={"version": "0.73.0"}):
                 prepared = gemini.prepare(p, 1, workspace, state, clean_environment(state),
                                           {"HOME": str(root / "original"), "GEMINI_API_KEY": "unselected"})
             copied = Path(prepared.env["GEMINI_CLI_HOME"]) / ".gemini/oauth_creds.json"
@@ -155,7 +180,7 @@ class GeminiAdapterTests(unittest.TestCase):
             p["auth"] = {"mode": "oauth", "credentials_file": str(root / "missing.json")}
             state, workspace = root / "state", root / "workspace"
             workspace.mkdir()
-            with patch.object(gemini, "verify_version", return_value=gemini.VERSION):
+            with patch.object(gemini.compatibility, "ensure", return_value={"version": "0.73.0"}):
                 with self.assertRaisesRegex(RouteError, "no auth fallback"):
                     gemini.prepare(p, 1, workspace, state, clean_environment(state), {"GEMINI_API_KEY": "available"})
 
@@ -185,9 +210,9 @@ class GeminiAdapterTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.environ.get("COUNCIL_NATIVE_GEMINI_COMMAND"),
-                     "Set COUNCIL_NATIVE_GEMINI_COMMAND to a JSON argv array for an installed Gemini 0.72.0")
+                     "Set COUNCIL_NATIVE_GEMINI_COMMAND to a JSON argv array for an installed Gemini CLI")
 class GeminiNativeContractTests(unittest.TestCase):
-    """Runs the REAL pinned CLI against a local protocol fixture, never Google."""
+    """Runs the real selected CLI against a local protocol fixture, never Google."""
 
     def invoke(self, stage, first_parts=None, quota=False, prompt=None):
         command = json.loads(os.environ["COUNCIL_NATIVE_GEMINI_COMMAND"])
@@ -249,16 +274,20 @@ class GeminiNativeContractTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         p = participant(command)
-        prepared = gemini.prepare(p, stage, workspace, state, clean_environment(state, command),
+        prepared = gemini._prepare_local(p, stage, workspace, state, clean_environment(state, command),
                                   {"TEST_GOOGLE_KEY": "local-protocol-fixture-key"})
         # Test-only override. The production adapter deliberately never inherits
         # GOOGLE_GEMINI_BASE_URL or exposes a Gemini endpoint override.
         prepared.env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{server.server_port}"
-        result = run_process(prepared.argv, cwd=workspace, env=prepared.env,
+        result = run_process(gemini.compatibility.offline_command(prepared.argv), cwd=workspace, env=prepared.env,
                              prompt=prompt or "Inspect the provided request and answer.", timeout=35)
         return result, requests, workspace, private
 
-    def test_native_cli_stdin_and_pinned_model(self):
+    def test_native_runtime_probe_checks_both_rounds_without_provider_calls(self):
+        command = json.loads(os.environ["COUNCIL_NATIVE_GEMINI_COMMAND"])
+        self.assertEqual(gemini_probe.run(command, model=MODEL), {"status": "verified", "provider_calls": 0})
+
+    def test_native_cli_stdin_and_selected_model(self):
         result, requests, _, _ = self.invoke(1)
         self.assertEqual(result.status, "ok", (result.stdout, result.stderr))
         self.assertEqual(gemini.parse(result.stdout, MODEL, 1).text, "NATIVE_RESULT_OK")

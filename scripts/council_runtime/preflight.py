@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .common import RouteError, clean_environment, resolve_command, run_process
 from .config import adapter_for
+from .compatibility import CompatibilityError
 
 
 def _node_version(kind: str, command: list[str], workspace: Path, env: dict[str, str]) -> str | None:
@@ -71,8 +72,8 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
         # loopback server. Never execute the prepared provider command here.
         prepared = adapter.prepare(selected, 1, workspace, state, env, source_env)
         if command is not None:
-            checks["cli_version"] = prepared.metadata.get("version", participant.get("version"))
-        for field in ("binary_sha256", "command_sha256", "compatibility", "configured_version", "warnings"):
+            checks["cli_version"] = prepared.metadata.get("version")
+        for field in ("binary_sha256", "command_sha256", "compatibility", "warnings"):
             if field in prepared.metadata:
                 checks[field] = prepared.metadata[field]
         web_search = participant.get("web_search", False)
@@ -92,6 +93,9 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
             checks["peer_review_tools"] = web_tools
         record["status"] = "ready"
     except RouteError as error:
+        if isinstance(error, CompatibilityError):
+            checks.update(error.metadata)
+            checks["cli_version"] = checks.pop("version")
         record.update(failed_check=check, error=str(error))
     except Exception:
         record.update(failed_check=check, error="Cannot complete the local route check")

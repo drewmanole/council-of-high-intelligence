@@ -15,11 +15,12 @@ FIXTURE = Path(__file__).with_name("fake_cli.py").resolve()
 BOOTSTRAP = Path(__file__).resolve()
 
 
-def fixture_compatibility(command, state, source_env, *, adapter, probe, baseline=None,
+def fixture_compatibility(command, state, source_env, *, adapter, probe,
                           profile=None, cancel_event=None):
-    if adapter != "opencode" or len(command) < 3 or Path(command[1]).resolve() != FIXTURE or command[2] != "opencode":
-        raise AssertionError("The compatibility substitute accepts only the test OpenCode process.")
-    return {"version": "2.4.4", "configured_version": baseline,
+    versions = {"opencode": "2.4.4", "gemini": "0.72.0"}
+    if adapter not in versions or len(command) < 3 or Path(command[1]).resolve() != FIXTURE or command[2] != adapter:
+        raise AssertionError("The compatibility substitute accepts only the selected test CLI process.")
+    return {"version": versions[adapter],
             "compatibility": {"status": "test_fixture", "cached": False}}
 
 

@@ -2,8 +2,10 @@
 
 Audited on 2026-12-03 against official `@google/gemini-cli` **0.72.0**, tag
 `v0.72.0`, commit `6b254d01e029c1e5bef86cd321f8abdd762e577f`.
-Node.js 20 or newer is required by that package. The runner checks `--version`
-and rejects every other version before giving the CLI credentials or a prompt.
+Node.js 20 or newer is required by that package. This version records the source
+used for the original adapter. It is not a runtime version requirement.
+Before it reads selected credentials, the runner checks the installed CLI with
+test data and a loopback API. A compatible build can use another version.
 No CLI is installed or upgraded by a council run.
 
 ## Explicit supported route
@@ -13,7 +15,6 @@ No CLI is installed or upgraded by a council run.
   "id": "google",
   "type": "gemini",
   "command": ["gemini"],
-  "version": "0.72.0",
   "model": "gemini-3.8-flash",
   "auth": {
     "mode": "oauth",
@@ -32,7 +33,7 @@ each invocation. The original credential file and user settings are not changed.
 No extension, MCP server, hook, history, agent, skill or policy from that user
 profile is copied. A login stored only in a keychain is not supported by this
 adapter. A missing/expired login fails; it does not select an API key. Log in
-interactively with the pinned official CLI before running the skill if needed.
+interactively with the selected official CLI before running the skill if needed.
 For an OAuth account that requires an explicit project, `auth.project_env` can
 name the environment variable holding that project ID.
 
@@ -69,8 +70,8 @@ alias entry. Other alias overrides are removed. Plan mode is disabled.
 Output is rejected if `stats.models` contains another ID or no model evidence.
 These statistics describe the CLI's requested model. They cannot establish
 which model the upstream provider executes behind an API ID. A configuration
-change selects another model without a code change. The CLI version remains
-pinned to the checked routing and tool contract.
+change selects another model without a code change. The compatibility check uses
+that selected model and rejects a change in the requested model.
 
 ## Invocation and tool enforcement
 
@@ -125,7 +126,7 @@ answer. The coordinator captures stdout/stderr, timeout, exit code and route.
 
 ## Separate Antigravity route
 
-The `antigravity` adapter runs both rounds with the official `agy 1.5.23`
+The `antigravity` adapter runs both rounds with the selected official `agy`
 binary and a dedicated Google account profile. It limits reads to the snapshot
 in the first round and denies all tool calls in peer review. The adapter keeps
 the selected model and sign-in method. See the
@@ -151,7 +152,7 @@ Primary sources:
 * [Official agy permissions](https://antigravity.google/docs/permissions/)
 
 `tests/test_gemini.py` includes adapter tests without any installed CLI. Its
-optional native-contract tests execute the actual 0.72.0 package against a
+optional native-contract tests execute a selected installed package against a
 localhost fake Google API, including tool calls and quota failures. These
 verify CLI behavior, **not live Google access**. API keys, OAuth authorization,
 subscription entitlements and macOS execution were not tested against live
@@ -164,5 +165,20 @@ COUNCIL_NATIVE_GEMINI_COMMAND='["/absolute/path/to/gemini"]' \
   python3 -m unittest discover -s tests -p test_gemini.py -v
 ```
 
-The local HTTP endpoint override is set only inside those tests; the production
-adapter never inherits it.
+The runtime compatibility probe uses the same local test transport. Its temporary
+profile has only generated test credentials. OS network isolation permits only
+loopback connections. A missing isolation mechanism is an environment error;
+it does not allow an unrestricted retry. The production provider invocation
+never inherits the local endpoint override.
+
+The check covers both rounds: read tools and workspace boundaries, forbidden
+writes and shell calls, the JSON response and model telemetry, encoded file
+references, and quota failure without a model or payment fallback. These checks
+do not establish OAuth validity or account entitlements. Interpreter launchers
+are checked on every preparation because their dependency tree is not included
+in the native binary cache. The actual version and executable hashes are saved
+in run metadata. The execution guard rejects a changed command before dispatch.
+
+The quota fixture uses API-key authentication. It does not test OAuth
+overage billing. OAuth settings are checked in adapter tests without live
+Google authorization or payment requests.

@@ -10,23 +10,23 @@ import re
 import stat
 import tempfile
 from pathlib import Path
+from contextlib import contextmanager
+
+from . import compatibility
 
 from .antigravity_hook import WEB_TOOLS, source_fingerprint
 from .antigravity_profile import AGENT_BY_STAGE, TOOL_DENIED_REASON, prepare_profile, profile_run_guard
 from .common import (
     CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled,
-    clean_environment, run_process, verify_version,
+    clean_environment, run_process,
 )
 
 
-VERSION = "1.5.23"
-# Keep space for the text that this CLI build adds before it sends the request.
+# Keep space for the text that the CLI adds before it sends the request.
 PROMPT_LIMIT_BYTES = 180_000
-# Use the executable hashes from the verified Google updater archives.
-PROBE_SHA256 = {
-    ("Linux", "x86_64"): "df8abb2cbdec63537fef6ff2dc4b9cc5791b5de73630dfcc0e6c83339d18d6c9",
-    ("Darwin", "arm64"): "11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744",
-}
+GOOGLE_TEAM_ID = "EQHXZ8M8AV"
+_NATIVE_HEADERS = {b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                   b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
 REQUIRED_FLAGS = frozenset({"--settings", "--input-format", "--model", "--agent",
                             "--output-format", "--disable-slash-commands"})
 CONTRACT_STATUS = "managed_hook_controls_tool_execution"
@@ -37,8 +37,6 @@ MISSING_PROFILE = "Antigravity route unavailable. Set auth.profile_home to a pro
 
 
 def validate(participant: dict) -> None:
-    if participant.get("version") != VERSION:
-        raise RouteError(f"Antigravity requires the inspected exact CLI version {VERSION}")
     command = participant.get("command")
     if not isinstance(command, list) or len(command) != 1 or not isinstance(command[0], str) \
             or not command[0] or any(ord(c) < 32 or ord(c) == 127 for c in command[0]):
@@ -58,23 +56,25 @@ def validate(participant: dict) -> None:
 
 
 def _copy_verified_probe(source: Path, target: Path, *, cancel_event=None) -> str:
-    system = platform.system(), platform.machine()
-    expected = PROBE_SHA256.get(system)
-    if expected is None:
-        raise RouteError(f"No inspected Antigravity CLI build for {system[0]} {system[1]}. No executable was started")
+    system = platform.system()
+    if system not in {"Darwin", "Linux"}:
+        raise RouteError("Antigravity requires a native macOS or Linux executable.")
     if cancel_event is not None and cancel_event.is_set():
         raise RouteError(PROBE_CANCELLED)
-
-    # Run the verified copy so an update cannot replace the probed executable.
     try:
         digest = hashlib.sha256()
         size_limit = 512 * 1024 * 1024
         fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream, target.open("xb") as copy:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > size_limit:
-                raise ValueError("The executable must be a regular file within the size limit")
-            copied = 0
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= size_limit:
+                raise ValueError("The executable must be a bounded regular file")
+            header = stream.read(4)
+            if header not in _NATIVE_HEADERS:
+                raise ValueError("The executable must be native")
+            digest.update(header)
+            copy.write(header)
+            copied = len(header)
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 if cancel_event is not None and cancel_event.is_set():
                     raise RouteError(PROBE_CANCELLED)
@@ -83,26 +83,34 @@ def _copy_verified_probe(source: Path, target: Path, *, cancel_event=None) -> st
                     raise ValueError("The executable exceeds the size limit")
                 digest.update(chunk)
                 copy.write(chunk)
-            if digest.hexdigest() != expected:
-                raise RouteError(f"Unrecognized Antigravity CLI build for {system[0]} {system[1]} {VERSION}. No executable was started")
+            after = os.fstat(stream.fileno())
+            if (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError("The executable changed during the copy")
             os.fchmod(copy.fileno(), 0o500)
     except (OSError, ValueError):
-        raise RouteError("Cannot verify the selected Antigravity executable; no executable was started") from None
-    return expected
+        raise RouteError("Cannot copy the selected native Antigravity executable; no executable was started") from None
+    if system == "Darwin":
+        requirement = f'=anchor apple generic and certificate leaf[subject.OU] = "{GOOGLE_TEAM_ID}"'
+        result = run_process(["/usr/bin/codesign", "--verify", "--strict", "--test-requirement", requirement, str(target)],
+                             cwd=target.parent, env=clean_environment(target.parent / "signature-state", [str(target)]),
+                             timeout=20, max_output_bytes=16384, cancel_event=cancel_event)
+        if result.status != "ok":
+            raise RouteError("Antigravity requires a valid Google signature on macOS; no executable was started")
+    return digest.hexdigest()
 
 
 def _inspect_verified(binary: Path, digest: str, *, cancel_event=None) -> dict:
     """Check the executable that the caller will use, in a blank profile."""
     options = {"cancel_event": cancel_event} if cancel_event is not None else {}
     workspace = binary.parent / "workspace"
-    workspace.mkdir(mode=0o700)
+    workspace.mkdir(mode=0o700, exist_ok=True)
     command = [str(binary)]
     env = clean_environment(binary.parent / "private", command)
     try:
-        verify_version(command, VERSION, workspace, env, **options)
+        version = compatibility._version(command, binary.parent, cancel_event)
     except CollectionCancelled:
         raise RouteError(PROBE_CANCELLED) from None
-    result = run_process([*command, "--help"], cwd=workspace, env=env,
+    result = run_process(compatibility.offline_command([*command, "--help"]), cwd=workspace, env=env,
                          timeout=15, max_output_bytes=32768, **options)
     if result.status == "interrupted":
         raise RouteError(PROBE_CANCELLED)
@@ -111,7 +119,7 @@ def _inspect_verified(binary: Path, digest: str, *, cancel_event=None) -> dict:
     flags = set(re.findall(r"^\s+(--[a-z-]+)(?=\s|$)", result.stdout + "\n" + result.stderr, re.MULTILINE))
     if not REQUIRED_FLAGS <= flags:
         raise RouteError("Antigravity headless flag contract mismatch; no prompt or credential was sent")
-    return {"version": VERSION, "binary_sha256": digest,
+    return {"version": version, "binary_sha256": digest,
             "headless_flags": sorted(REQUIRED_FLAGS), "policy_contract": CONTRACT_STATUS,
             "provider_calls": 0, "credentials_supplied": False}
 
@@ -180,7 +188,13 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     binary = execution_dir / "agy"
     try:
         digest = _copy_verified_probe(Path(participant["command"][0]), binary, cancel_event=cancel_event)
-        _inspect_verified(binary, digest, cancel_event=cancel_event)
+        from .antigravity_probe import run as probe
+        checked = compatibility.ensure(
+            [str(binary)], state, source_env, adapter="antigravity",
+            profile={"model": participant["model"], "source_mode": source_mode, "web_search": web_search},
+            probe=lambda: probe([str(binary)], model=participant["model"], source_mode=source_mode,
+                                web_mode=web_search, cancel_event=cancel_event), cancel_event=cancel_event,
+        )
     except RouteError:
         check_cancelled(cancel_event)
         raise
@@ -198,18 +212,25 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
         tool_policy = "selected source reads only"
     if web_search:
         tool_policy += "; web search enabled"
+
+    @contextmanager
+    def execution_guard():
+        with compatibility.execution_guard(checked):
+            with profile_run_guard(managed_home, require_file_mode=source_mode or web_search) as fd:
+                yield fd
+
     return PreparedCommand(
         argv=[str(binary), "--input-format", "stream-json", "--output-format", "stream-json",
               "--disable-slash-commands", "--agent", AGENT_BY_STAGE[1 if source_mode else stage],
               "--model", participant["model"],
               "--settings", json.dumps(_settings(stage, source_mode=source_mode, web_search=web_search), separators=(",", ":"))],
         env=env, cwd=workspace,
-        metadata={"adapter": "antigravity", "version": VERSION, "binary_sha256": digest,
+        metadata={**checked, "adapter": "antigravity", "binary_sha256": digest,
                   "model": participant["model"], "model_evidence": "CLI init model",
                   "auth_mode": "google_subscription", "useG1Credits": False,
                   "tool_policy": tool_policy, "web_search": web_search},
         stdin_format="antigravity_ndjson", keep_raw_output=False,
-        parse_response=parse_managed, execution_guard=lambda: profile_run_guard(managed_home, require_file_mode=source_mode or web_search),
+        parse_response=parse_managed, execution_guard=execution_guard,
     )
 
 

@@ -72,8 +72,9 @@ Use an explicitly supplied configuration path, then `COUNCIL_CONFIG` if set,
 otherwise `~/.config/council/config.json`. Do not execute or inherit `.council.yaml`,
 repository agent settings, plugins or persona routing. Configuration is strict
 JSON: participant type, executable argv, model and auth source are explicit.
-OpenCode and Codex use local compatibility checks. Their optional `version` field
-records a previous baseline. Gemini and Antigravity retain exact version checks. `openai-compatible` participants instead specify an HTTPS base URL
+All CLI routes use local compatibility checks. Do not configure a CLI version.
+Legacy `version` fields are accepted and ignored without a warning.
+`openai-compatible` participants instead specify an HTTPS base URL
 and an environment-variable credential. Keys must never appear in config or argv.
 Use `identity_aliases` for additional names a participant can use to identify
 itself. Model IDs come from participant configuration. Preserve the selected
@@ -82,13 +83,13 @@ If the user requests a subset of configured participants, use a private config
 for that run. Keep the selected routes, existing limits, and at least two seats.
 
 Have the launcher run `preflight` first. It checks the selected executable, version, local
-authentication source and tool policy without calling a provider. OpenCode and
-Codex can use test servers on loopback with test credentials. On a cache miss,
+authentication source and tool policy without calling a provider. CLI checks
+use test servers on loopback with test credentials. On a cache miss,
 these checks require a host context that permits network isolation. If that
 context is unavailable, report the environment error and use the host's approved
 execution mechanism for the local check. Do not skip the check or relax policy.
-A verified version mismatch is a warning, not an unavailable seat. Do not ask
-for a downgrade only because that number changed. A ready seat can still fail
+Report the observed CLI version, when available, and the failed check for an unavailable route.
+Do not ask for a downgrade only because a version number changed. A ready seat can still fail
 during a live request. Report unavailable seats. Do not install CLIs,
 log in, upgrade versions, add a paid API route or rewrite configuration implicitly.
 If the user has not selected routes yet, point to the examples and ask only for

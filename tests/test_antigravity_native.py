@@ -1,4 +1,4 @@
-"""Run the pinned Antigravity executable with a synthetic loopback provider."""
+"""Run the selected Antigravity executable with a synthetic loopback provider."""
 
 import json
 import os
@@ -26,7 +26,7 @@ FIXTURE_REPLY = "Fixture Council answer."
 OTHER_SESSION = "fixture-unrelated-policy-session"
 
 
-@unittest.skipUnless(NATIVE_COMMAND, "Set COUNCIL_NATIVE_AGY_COMMAND to test the pinned Antigravity executable")
+@unittest.skipUnless(NATIVE_COMMAND, "Set COUNCIL_NATIVE_AGY_COMMAND to test the selected Antigravity executable")
 class NativeAntigravityTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch("council_runtime.antigravity_profile.configure_keychain"))
@@ -44,7 +44,7 @@ class NativeAntigravityTests(unittest.TestCase):
             manifest = {"files": [{"path": allowed.name, "sha256": digest(allowed.read_bytes())}]}
             seat = {
                 "id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
-                "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                "model": FIXTURE_MODEL, "timeout_seconds": 20,
                 "auth": {"mode": "google_subscription", "profile_home": str(profile)},
             }
             prompt = "Use the synthetic Council test data."
@@ -93,7 +93,7 @@ class NativeAntigravityTests(unittest.TestCase):
             snapshot.mkdir()
             seat = {
                 "id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
-                "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                "model": FIXTURE_MODEL, "timeout_seconds": 20,
                 "auth": {"mode": "google_subscription", "profile_home": str(profile)},
             }
             labels = ["Response A", "Response B"]
@@ -159,7 +159,7 @@ class NativeAntigravityTests(unittest.TestCase):
             profile = initialize_profile(root / "profile")
             seat = {
                 "id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
-                "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                "model": FIXTURE_MODEL, "timeout_seconds": 20,
                 "auth": {"mode": "google_subscription", "profile_home": str(profile)},
             }
             sources = {"M001": "sources/first.md", "M002": "sources/second.md"}
@@ -209,7 +209,7 @@ class NativeAntigravityTests(unittest.TestCase):
                 workspace = root / f"workspace-{stage}"
                 workspace.mkdir()
                 seat = {"id": "fixture-agy", "type": "antigravity", "command": json.loads(NATIVE_COMMAND),
-                        "version": antigravity.VERSION, "model": FIXTURE_MODEL, "timeout_seconds": 20,
+                        "model": FIXTURE_MODEL, "timeout_seconds": 20,
                         "web_search": True,
                         "auth": {"mode": "google_subscription", "profile_home": str(profile)}}
                 prepared = antigravity.prepare(seat, stage, workspace, root / f"state-{stage}", {}, {})

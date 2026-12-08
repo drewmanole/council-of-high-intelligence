@@ -29,6 +29,14 @@ _OFFLINE_POLICY = ('(version 1) (allow default) (deny network*) '
                    '(allow network-bind (local ip "localhost:*"))')
 
 
+class CompatibilityError(RouteError):
+    """A local check failed after the executable version was observed."""
+
+    def __init__(self, message: str, metadata: dict):
+        super().__init__(message)
+        self.metadata = metadata
+
+
 def offline_command(argv: list[str]) -> list[str]:
     """Limit native contract probes to loopback connections."""
     if platform.system() == "Darwin" and Path("/usr/bin/sandbox-exec").is_file():
@@ -202,7 +210,7 @@ def _linux_probe(command: list[str], adapter: str, profile: dict, state: Path, c
 
 
 def ensure(command: list[str], state: Path, source_env: dict, *, adapter: str, probe,
-           baseline: str | None = None, profile: dict | None = None, cancel_event=None) -> dict:
+           profile: dict | None = None, cancel_event=None) -> dict:
     """Bind successful behavioral checks to the current executable and adapter code."""
     check_cancelled(cancel_event)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -224,6 +232,16 @@ def ensure(command: list[str], state: Path, source_env: dict, *, adapter: str, p
         if fingerprint(command, cancel_event) != identity or _contract_digest() != contract:
             raise RouteError("The CLI or adapter changed during its compatibility check. Check it again.")
 
+    def check_behavior(observed: str):
+        try:
+            verify()
+        except RouteError as error:
+            metadata = {"version": observed, "binary_sha256": identity["binary_sha256"],
+                        "command_sha256": identity["command_sha256"],
+                        "compatibility": {"status": "failed", "cached": False,
+                                          "contract_sha256": contract, "profile": profile}}
+            raise CompatibilityError(f"CLI {observed}: {error}", metadata) from None
+
     version = _cached(directory / (key + ".json"), key) if directory is not None else None
     cache_hit = version is not None
     if not cache_hit and directory is not None:
@@ -234,24 +252,20 @@ def ensure(command: list[str], state: Path, source_env: dict, *, adapter: str, p
                 directory = None
             if locked and not cache_hit:
                 version = _version(command, state, cancel_event)
-                verify()
+                check_behavior(version)
                 try:
                     write_private(directory / (key + ".json"), json.dumps({"schema_version": _SCHEMA, "key": key, "status": "verified", "version": version}))
                 except OSError:
                     directory = None
     if version is None:
         version = _version(command, state, cancel_event)
-        verify()
+        check_behavior(version)
     if fingerprint(command, cancel_event) != identity:
         raise RouteError("The CLI changed after its compatibility check. Check it again.")
     metadata = {"version": version, "binary_sha256": identity["binary_sha256"],
                 "command_sha256": identity["command_sha256"], "checked_command": list(command),
                 "compatibility": {"status": "verified", "cached": cache_hit, "contract_sha256": contract, "profile": profile}}
-    if baseline is not None:
-        metadata["configured_version"] = baseline
     warnings = []
-    if baseline is not None and version != baseline:
-        warnings.append(f"Installed CLI {version} differs from configured baseline {baseline}; local compatibility checks passed.")
     if directory is None:
         warnings.append("CLI compatibility results were not cached; the next preparation will check them again.")
     if warnings:

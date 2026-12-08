@@ -205,3 +205,45 @@ The Linux bubblewrap path was reviewed but not executed on this host. Bundle
 resource and symbolic-link identity were tested with local fixtures. A real
 signed CLI application bundle was not run. Skill and metadata validators passed
 on a separate staged candidate. The active skill installation was not changed.
+
+
+## Version-free CLI configuration
+
+Candidate `2026.12.18-beta` was checked on macOS arm64 on 2026-12-08.
+All four CLI adapters now use local behavior checks. Legacy CLI `version`
+strings are removed from normalized configuration without a warning.
+Executable versions and hashes remain diagnostic data.
+
+The following focused checks passed across the final runs and affected reruns:
+
+| Check group | Passed tests |
+| --- | ---: |
+| Configuration, compatibility, and preflight | 40 |
+| OpenCode and Codex adapters, including native checks | 46 |
+| Gemini adapter and native checks | 18 |
+| Antigravity adapter and version/help check | 24 |
+| Managed Antigravity profile | 23 |
+| Native Antigravity regressions | 4 |
+| Affected collection, worker, and package scenarios | 8 |
+| Total | 163 |
+
+Native checks used OpenCode 2.4.5, Codex CLI 0.174.0, Gemini CLI 0.72.0,
+and Antigravity CLI 1.5.23 with loopback providers and generated credentials.
+The Antigravity probe checked both rounds in all four file/web profiles.
+Additional native checks confirmed the supported Gemini effort-suffix mapping;
+a regression rejects an unrelated model in the first transport request.
+Unknown-tool attack events are checked only inside the fixture probe. The
+production stream parser still rejects unknown tools and events.
+
+A candidate preflight returned `ready` for the three existing routes and a
+Gemini test route: four ready participants, with `provider_calls: 0`.
+The Gemini test route used a temporary CLI package and a generated API key.
+The existing installed skill, user configuration, and managed profile did not
+change. The temporary package passed the skill and metadata validators.
+An independent code and scenario review found no unresolved material defect
+after the diagnostics and model-mapping corrections.
+
+These checks do not establish provider account access, subscription transport,
+OAuth overage billing, or live web search. Linux namespace dispatch was checked
+with unit tests; native bubblewrap execution was not run on this macOS host.
+Codex remains limited to macOS arm64 with a valid OpenAI signature.

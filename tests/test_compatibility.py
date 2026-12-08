@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from council_runtime import compatibility
+from council_runtime import compatibility, compatibility_worker
 from council_runtime.common import RouteError
 
 
@@ -30,19 +30,33 @@ class CompatibilityTests(unittest.TestCase):
         self.addCleanup(version.stop)
 
     def check(self, **changes):
-        arguments = {"adapter": "opencode", "probe": self.probe, "baseline": "2.4.4"}
+        arguments = {"adapter": "opencode", "probe": self.probe}
         arguments.update(changes)
         return compatibility.ensure([str(self.command)], self.state, self.source_env, **arguments)
 
-    def test_updated_version_passes_with_observed_build_and_warning(self):
+    def test_updated_version_passes_with_observed_build_without_version_warning(self):
         result = self.check()
         self.assertEqual(result["version"], "2.4.5")
-        self.assertEqual(result["configured_version"], "2.4.4")
+        self.assertNotIn("configured_version", result)
         self.assertEqual(result["compatibility"]["status"], "verified")
         self.assertFalse(result["compatibility"]["cached"])
-        self.assertIn("local compatibility checks passed", result["warnings"][0])
+        self.assertNotIn("warnings", result)
         self.assertEqual(len(result["binary_sha256"]), 64)
         self.probe.assert_called_once()
+
+    def test_linux_dispatches_supported_contracts_without_external_cli_discovery(self):
+        request = {"command": ["/fixture/cli"], "profile": {
+            "model": "fixture-model", "source_mode": False, "web_search": False}}
+        for adapter in ("opencode", "gemini", "antigravity"):
+            module = Mock()
+            with self.subTest(adapter=adapter), patch.object(compatibility_worker.importlib, "import_module", return_value=module) as load:
+                compatibility_worker.run_probe(dict(request, adapter=adapter))
+                load.assert_called_once_with("council_runtime." + adapter + "_probe")
+                module.run.assert_called_once_with(["/fixture/cli"], model="fixture-model", source_mode=False, web_mode=False)
+        with self.assertRaisesRegex(RouteError, "not supported"):
+            compatibility_worker.run_probe(dict(request, adapter="untrusted_module"))
+        with self.assertRaisesRegex(RouteError, "tool modes"):
+            compatibility_worker.run_probe(dict(request, adapter="gemini", profile={**request["profile"], "web_search": 1}))
 
     def test_binary_or_adapter_changes_require_new_checks(self):
         self.check()
@@ -142,14 +156,33 @@ class CompatibilityTests(unittest.TestCase):
 
     def test_failed_or_stale_probe_does_not_create_a_success_record(self):
         self.probe.side_effect = RouteError("The shell restriction did not apply.")
-        with self.assertRaisesRegex(RouteError, "shell restriction"):
+        with self.assertRaisesRegex(compatibility.CompatibilityError, "shell restriction") as failure:
             self.check()
+        self.assertEqual(failure.exception.metadata["version"], "2.4.5")
+        self.assertEqual(failure.exception.metadata["compatibility"]["status"], "failed")
         self.probe.side_effect = None
         self.assertFalse(self.check()["compatibility"]["cached"])
         self.command.write_bytes(b"\x7fELFanother-build")
         self.probe.side_effect = lambda: self.command.write_bytes(b"\x7fELFchanged-during-check")
         with self.assertRaisesRegex(RouteError, "changed during"):
             self.check()
+
+    def test_collection_preparation_keeps_failed_compatibility_metadata(self):
+        from council_runtime.runner import _prepare
+        snapshot = self.root / "snapshot"
+        snapshot.mkdir()
+        (snapshot / "source.txt").write_text("Synthetic source.")
+        metadata = {"version": "3.0.0", "binary_sha256": "checked-digest",
+                    "compatibility": {"status": "failed"}}
+        failure = compatibility.CompatibilityError("CLI 3.0.0: The shell restriction did not apply.", metadata)
+        participant = {"id": "fixture", "type": "opencode", "command": [sys.executable],
+                       "model": "fixture-model", "auth": {"mode": "env", "env": "FIXTURE_KEY"}}
+        with patch("council_runtime.opencode.prepare", side_effect=failure):
+            record, prepared = _prepare(participant, 1, self.root / "run", snapshot, {}, "fixture-hash", prompt_bytes=100)
+        self.assertIsNone(prepared)
+        self.assertEqual(record["status"], "unavailable")
+        self.assertEqual(record["attempts"], 0)
+        self.assertEqual(record["route"]["contract"], metadata)
 
     def test_guard_rejects_changes_before_credentials_or_dispatch(self):
         result = self.check()

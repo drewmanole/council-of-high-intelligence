@@ -93,9 +93,11 @@ def validate_config(config: dict) -> dict:
     if not isinstance(participants, list) or not 2 <= len(participants) <= 12:
         raise RouteError("Configure between 2 and 12 explicit participants")
     identifiers, routes = set(), set()
+    normalized_participants = []
     for participant in participants:
         if not isinstance(participant, dict):
             raise RouteError("Each participant must be an object")
+        participant = dict(participant)
         kind = participant.get("type")
         if not isinstance(kind, str) or kind not in ADAPTERS:
             raise RouteError("Unsupported participant type. Select opencode, gemini, antigravity, codex_exec or openai-compatible.")
@@ -139,18 +141,15 @@ def validate_config(config: dict) -> dict:
                 raise RouteError("CLI command must be a nonempty argv array")
             if any(argument.startswith("-") for argument in command[1:]):
                 raise RouteError("Command prefixes cannot contain CLI flags; the adapter owns routing and policy flags")
-            if kind in {"opencode", "codex_exec"}:
-                baseline = participant.get("version")
-                if "version" in participant and (not isinstance(baseline, str) or not re.fullmatch(
-                        r"\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?", baseline)):
-                    raise RouteError("The optional CLI version baseline must be a version string")
-            elif not isinstance(participant.get("version"), str) or not re.fullmatch(
-                    r"\d+\.\d+\.\d+", participant["version"]):
-                raise RouteError("CLI version must be pinned to an exact stable version")
+            if "version" in participant:
+                legacy_version = participant.pop("version")
+                if not _plain_string(legacy_version) or not legacy_version.strip():
+                    raise RouteError("The legacy CLI version field must be a nonempty string")
         try:
             adapter_for(participant).validate(participant)
         except (TypeError, ValueError, AttributeError):
             raise RouteError(f"Malformed {kind} route configuration") from None
+        normalized_participants.append(participant)
     limits = config.get("limits", {})
     defaults = {"max_context_bytes": 1_000_000, "max_file_bytes": 2_000_000,
                 "max_snapshot_bytes": 50_000_000, "max_output_bytes": 4 * 1024 * 1024}
@@ -161,4 +160,4 @@ def validate_config(config: dict) -> dict:
         value = normalized_limits.setdefault(name, default)
         if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 100_000_000:
             raise RouteError(f"Invalid {name}; must be an integer between 1024 and 100000000")
-    return dict(config, limits=normalized_limits, review_repair=dict(repair))
+    return dict(config, participants=normalized_participants, limits=normalized_limits, review_repair=dict(repair))

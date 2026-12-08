@@ -13,7 +13,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime import antigravity, gemini, opencode
 from council_runtime.common import PreparedCommand, RouteError
+from council_runtime.compatibility import CompatibilityError
 from council_runtime.preflight import preflight
+
+GEMINI_VERSION = "0.72.0"
+OPENCODE_VERSION = "2.4.4"
+ANTIGRAVITY_VERSION = "1.5.23"
 
 
 def launcher(path: Path, body: str) -> str:
@@ -23,7 +28,7 @@ def launcher(path: Path, body: str) -> str:
 
 
 def gemini_seat(command: str) -> dict:
-    return {"id": "google", "type": "gemini", "command": [command], "version": gemini.VERSION,
+    return {"id": "google", "type": "gemini", "command": [command], "version": GEMINI_VERSION,
             "model": "fixture-google-model", "auth": {"mode": "api_key", "env": "SELECTED_GOOGLE_KEY"}}
 
 
@@ -40,12 +45,12 @@ class PreflightTests(unittest.TestCase):
                                   'test "$#" = 1 && test "$1" = --version || exit 8\n'
                                   'test -z "$VENICE_API_KEY$HTTP_PROXY$OPENAI_API_KEY" || exit 9\n'
                                   'test -f "$OPENCODE_CONFIG_DIR/opencode.json" || exit 10\n'
-                                  f'printf "{opencode.VERSION}\\n"\n')
+                                  f'printf "{OPENCODE_VERSION}\\n"\n')
             venice = {"id": "venice", "type": "opencode", "command": [executable],
-                      "version": opencode.VERSION, "model": "venice/test-model",
+                      "version": OPENCODE_VERSION, "model": "venice/test-model",
                       "auth": {"mode": "env", "env": "SELECTED_VENICE_KEY"}}
             missing = gemini_seat(str(root / "missing"))
-            compatibility = {"version": opencode.VERSION, "binary_sha256": "fixture-digest",
+            compatibility = {"version": OPENCODE_VERSION, "binary_sha256": "fixture-digest",
                              "compatibility": {"status": "verified", "cached": False}}
             with (patch.object(opencode, "_reject_managed_config"),
                   patch("council_runtime.compatibility.ensure", return_value=compatibility),
@@ -59,7 +64,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(google["status"], "unavailable")
         self.assertEqual(google["failed_check"], "executable")
         self.assertEqual(venice["status"], "ready")
-        self.assertEqual(venice["checks"]["cli_version"], opencode.VERSION)
+        self.assertEqual(venice["checks"]["cli_version"], OPENCODE_VERSION)
         self.assertEqual(venice["checks"]["first_opinion_tools"], ["glob", "grep", "read"])
         self.assertEqual(venice["checks"]["peer_review_tools"], [])
         self.assertEqual(api["status"], "ready")
@@ -68,7 +73,7 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn("fixture-venice", json.dumps(result))
         self.assertNotIn("fixture-api", json.dumps(result))
 
-    def test_gemini_resolves_node_shebang_and_only_runs_version_checks(self):
+    def test_gemini_resolves_node_shebang_and_reports_the_checked_build(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             cli_bin, node_bin = root / "cli-bin", root / "node-bin"
@@ -85,34 +90,37 @@ class PreflightTests(unittest.TestCase):
                          'test -f "$GEMINI_CLI_HOME/.gemini/settings.json" || exit 10\n'
                          f'printf "{cli_version}\\n"\n')
                 with patch.dict(os.environ, {"PATH": str(node_bin), "NODE_OPTIONS": "unselected"}):
-                    return preflight({"participants": [gemini_seat(executable), api_seat()]},
-                                     {"SELECTED_GOOGLE_KEY": "fixture-gemini", "SELECTED_API_KEY": "fixture-api"})
+                    with patch("council_runtime.compatibility.ensure", return_value={
+                            "version": cli_version, "compatibility": {"status": "verified", "cached": False}}):
+                        return preflight({"participants": [gemini_seat(executable), api_seat()]},
+                                         {"SELECTED_GOOGLE_KEY": "fixture-gemini", "SELECTED_API_KEY": "fixture-api"})
 
-            ready = check("v20.1.2", gemini.VERSION)
-            old_node = check("v19.9.9", gemini.VERSION)
+            ready = check("v20.1.2", GEMINI_VERSION)
+            old_node = check("v19.9.9", GEMINI_VERSION)
             wrong_cli = check("v20.1.2", "0.71.0")
 
         self.assertEqual(ready["status"], "ready")
         google = ready["participants"][0]
         self.assertEqual(google["checks"]["node_version"], "v20.1.2")
-        self.assertEqual(google["checks"]["cli_version"], gemini.VERSION)
+        self.assertEqual(google["checks"]["cli_version"], GEMINI_VERSION)
         self.assertEqual(google["checks"]["first_opinion_tools"], sorted(gemini.READ_TOOLS))
         self.assertEqual(google["checks"]["peer_review_tools"], [])
         self.assertNotIn("fixture-gemini", json.dumps(ready))
         self.assertEqual(old_node["participants"][0]["failed_check"], "node_version")
-        self.assertIn("version contract mismatch", wrong_cli["participants"][0]["error"])
+        self.assertEqual(wrong_cli["participants"][0]["status"], "ready")
+        self.assertEqual(wrong_cli["participants"][0]["checks"]["cli_version"], "0.71.0")
 
-    def test_preflight_reports_the_checked_binary_instead_of_the_configured_baseline(self):
+    def test_preflight_reports_actual_versions_for_every_cli(self):
         with tempfile.TemporaryDirectory() as directory:
             executable = launcher(Path(directory) / "cli", "#!/bin/sh\nexit 8\n")
-            for kind, baseline, actual in (("opencode", "2.4.4", "2.4.5"), ("codex_exec", "0.173.0", "0.174.0")):
+            for kind, baseline, actual in (("opencode", "2.4.4", "2.4.5"), ("codex_exec", "0.173.0", "0.174.0"),
+                                            ("gemini", "0.72.0", "0.73.0"), ("antigravity", "1.5.23", "1.5.24")):
                 participant = {"id": "checked-cli", "type": kind, "command": [executable],
                                "version": baseline, "model": "fixture-model", "auth": {"mode": "fixture"}}
-                metadata = {"version": actual, "configured_version": baseline, "binary_sha256": "checked-digest",
-                            "compatibility": {"status": "verified", "cached": True},
-                            "warnings": ["The installed version differs from the baseline."]}
+                metadata = {"version": actual, "binary_sha256": "checked-digest",
+                            "compatibility": {"status": "verified", "cached": True}}
                 prepared = PreparedCommand([executable], {}, Path(directory), metadata=metadata)
-                module = "codex_exec" if kind == "codex_exec" else "opencode"
+                module = kind
                 with patch(f"council_runtime.{module}.prepare", return_value=prepared):
                     result = preflight({"participants": [participant]}, {})
                 with self.subTest(kind=kind):
@@ -120,9 +128,26 @@ class PreflightTests(unittest.TestCase):
                     self.assertEqual(result["status"], "ready")
                     self.assertEqual(result["provider_calls"], 0)
                     self.assertEqual(checks["cli_version"], actual)
-                    self.assertEqual(checks["configured_version"], baseline)
+                    self.assertNotIn("configured_version", checks)
+                    self.assertNotIn("warnings", checks)
                     self.assertEqual(checks["binary_sha256"], "checked-digest")
                     self.assertEqual(checks["compatibility"]["status"], "verified")
+
+    def test_incompatible_cli_keeps_the_observed_version_and_failure_without_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = launcher(Path(directory) / "cli", "#!/bin/sh\nexit 8\n")
+            participant = {"id": "checked-cli", "type": "opencode", "command": [executable],
+                           "model": "fixture-model", "auth": {"mode": "fixture"}}
+            failure = CompatibilityError("CLI 3.0.0: The shell restriction did not apply.", {
+                "version": "3.0.0", "binary_sha256": "checked-digest", "compatibility": {"status": "failed"}})
+            with patch.object(opencode, "prepare", side_effect=failure):
+                result = preflight({"participants": [participant]}, {})
+            seat, = result["participants"]
+            self.assertEqual(result["provider_calls"], 0)
+            self.assertEqual(seat["status"], "unavailable")
+            self.assertEqual(seat["checks"]["cli_version"], "3.0.0")
+            self.assertEqual(seat["checks"]["compatibility"]["status"], "failed")
+            self.assertIn("shell restriction", seat["error"])
 
     def test_api_only_checks_the_selected_local_auth_source(self):
         config = {"participants": [api_seat(), {**api_seat(), "id": "second", "model": "another-model"}]}
@@ -140,7 +165,7 @@ class PreflightTests(unittest.TestCase):
             root = Path(directory)
             executable = launcher(root / "agy", "#!/bin/sh\nexit 8\n")
             participant = {"id": "agy", "type": "antigravity", "command": [executable],
-                           "version": antigravity.VERSION, "model": "fixture-model",
+                           "version": ANTIGRAVITY_VERSION, "model": "fixture-model",
                            "auth": {"mode": "google_subscription"}}
             prepared = PreparedCommand([executable], {}, root, keep_raw_output=False)
             with (patch.object(antigravity, "prepare", return_value=prepared) as prepare,
@@ -158,7 +183,7 @@ class PreflightTests(unittest.TestCase):
 
     def test_unavailable_keychain_only_blocks_antigravity(self):
         participant = {"id": "agy", "type": "antigravity", "command": [sys.executable],
-                       "version": antigravity.VERSION, "model": "fixture-model",
+                       "version": ANTIGRAVITY_VERSION, "model": "fixture-model",
                        "auth": {"mode": "google_subscription"}}
         api_participant = api_seat()
         with patch.object(antigravity, "prepare", side_effect=RouteError("Cannot find the default macOS Keychain.")):

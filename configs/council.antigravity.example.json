@@ -6,7 +6,6 @@
       "id": "seat-google-antigravity",
       "type": "antigravity",
       "command": ["/absolute/path/to/agy"],
-      "version": "1.5.23",
       "model": "replace-with-a-model-slug-from-agy-models",
       "auth": {"mode": "google_subscription", "profile_home": "/absolute/path/to/agy-profile"},
       "timeout_seconds": 240

@@ -1,6 +1,6 @@
 """Audited Gemini CLI route, deliberately narrower than the upstream CLI.
 
-The v0.72.0 source is the contract. A plain --model flag does NOT disable
+A plain --model flag does not disable
 Gemini's preview/auto/utility fallbacks. This adapter uses the explicit model
 from the participant configuration, replaces availability chains with singleton
 chains, and pins every internal alias to that model. It never uses plan/auto/yolo mode.
@@ -14,10 +14,10 @@ import re
 import sys
 from pathlib import Path
 
-from .common import ParsedResponse, PreparedCommand, RouteError, verify_version, write_private
+from . import compatibility
+from .common import ParsedResponse, PreparedCommand, RouteError, resolve_command, write_private
 
 
-VERSION = "0.72.0"
 READ_TOOLS = ("read_file", "list_directory", "glob", "grep_search")
 OAUTH_SECRET_FIELDS = ("access_token", "refresh_token", "id_token", "client_secret")
 
@@ -43,8 +43,6 @@ ALIASES = (
 
 
 def validate(participant: dict) -> None:
-    if participant.get("version") != VERSION:
-        raise RouteError(f"Gemini requires the audited exact CLI version {VERSION}")
     model = participant.get("model")
     if (not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}", model)
             or model in {"auto", "auto-preview", "auto-default", "preview", "default",
@@ -128,6 +126,27 @@ def _settings(stage: int, auth_type: str, model: str) -> dict:
 def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
     validate(participant)
+    if stage not in (1, 2, 3):
+        raise RouteError("Unknown council stage")
+    command = resolve_command(participant["command"], node_launcher=True)
+    from .gemini_probe import run as probe
+    profile = {"model": participant["model"], "source_mode": False, "web_search": False}
+    checked = compatibility.ensure(
+        command, state, source_env, adapter="gemini", profile=profile,
+        probe=lambda: probe(command, model=participant["model"], cancel_event=cancel_event),
+        cancel_event=cancel_event,
+    )
+    selected = {**participant, "command": command}
+    prepared = _prepare_local(selected, stage, workspace, state, base_env, source_env,
+                              cancel_event=cancel_event)
+    prepared.metadata.update(checked)
+    prepared.execution_guard = lambda: compatibility.execution_guard(checked)
+    return prepared
+
+
+def _prepare_local(participant: dict, stage: int, workspace: Path, state: Path,
+                   base_env: dict, source_env: dict, *, cancel_event=None) -> PreparedCommand:
+    validate(participant)
     model = participant["model"]
     if stage not in (1, 2, 3):
         raise RouteError("Unknown council stage")
@@ -161,8 +180,6 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     # empty, adapter-owned sentinel stops that search in the disposable workspace.
     write_private(workspace / ".gemini" / ".env", "")
 
-    # Verify the executable before putting credentials into its environment/state.
-    verify_version(participant["command"], VERSION, workspace, env, cancel_event=cancel_event)
     if auth["mode"] == "api_key":
         value = source_env.get(auth["env"])
         if not value or not isinstance(value, str):
@@ -203,7 +220,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
             "--extensions", "none", "--policy", str(policy_file)]
     return PreparedCommand(
         argv=argv, env=env, cwd=workspace, secrets=secrets,
-        metadata={"provider": "google", "cli_version": VERSION, "auth_mode": auth["mode"],
+        metadata={"provider": "google", "auth_mode": auth["mode"],
                   "model_policy": "singleton_availability_chains_and_pinned_internal_aliases",
                   "model_evidence": "CLI request telemetry; not independent provider attestation",
                   "permission_policy": "isolated_deny_all_with_read_allowlist" if stage == 1 else "isolated_deny_all",

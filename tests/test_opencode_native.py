@@ -43,7 +43,7 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
             with self.subTest(stage=stage):
                 self.exercise(stage, web_mode=True)
 
-    def test_prepare_accepts_an_old_baseline_and_reuses_the_binary_check(self):
+    def test_prepare_ignores_a_legacy_version_and_reuses_the_binary_check(self):
         with tempfile.TemporaryDirectory(prefix="council-native-cache-") as temporary:
             root = Path(temporary).resolve()
             source_env = {"HOME": str(root), "FIXTURE_KEY": opencode_probe.FIXTURE_KEY}
@@ -58,13 +58,12 @@ class NativeOpenCodePolicyTests(unittest.TestCase):
                                         clean_environment(state, [NATIVE_BIN]), source_env)
                 with plan.execution_guard():
                     self.assertEqual(plan.metadata["compatibility"]["status"], "verified")
-                self.assertEqual(plan.metadata["configured_version"], "2.4.4")
+                self.assertNotIn("configured_version", plan.metadata)
+                self.assertNotIn("warnings", plan.metadata)
                 prepared.append(plan.metadata)
             self.assertFalse(prepared[0]["compatibility"]["cached"])
             self.assertTrue(prepared[1]["compatibility"]["cached"])
             self.assertEqual(prepared[0]["binary_sha256"], prepared[1]["binary_sha256"])
-            if prepared[0]["version"] != "2.4.4":
-                self.assertIn("local compatibility checks passed", prepared[0]["warnings"][0])
 
     def test_probe_checks_the_selected_model_without_an_unrelated_catalog_dependency(self):
         result = opencode_probe.exercise([NATIVE_BIN], 1, model="venice/deepseek-v4-1-flash-1017-uncensored")

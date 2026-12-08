@@ -13,10 +13,12 @@ the result later. See [the synthesis contract](synthesis-contract.md).
 
 Requirements: Python 3.11+, Git, and the explicitly selected provider CLIs.
 Background `start` also requires POSIX process sessions and advisory file locks.
-OpenCode and Codex CLI use local contract checks instead of exact version gates.
-Google Gemini CLI **0.72.0** and Google Antigravity CLI **1.5.23** retain exact
-version checks. OpenCode checks support macOS network isolation and Linux
-bubblewrap (`bwrap`). Codex checks require macOS arm64 and a valid OpenAI signature.
+All CLI routes use local contract checks instead of exact version gates.
+OpenCode, Gemini and Antigravity checks support macOS network isolation and
+Linux bubblewrap (`bwrap`). Codex checks require macOS arm64 and a valid
+OpenAI signature. On macOS, Antigravity requires a valid Google signature.
+On Linux, the user must trust the selected executable. A behavior check does
+not establish who published a program.
 Council does not install or upgrade these tools.
 Set each model ID in the participant configuration. The runtime checks the
 selected ID against the CLI catalog or response metadata where available.
@@ -50,9 +52,10 @@ with `shell=False`. Keep the strict audit at `HIGH`. Install only after
 
 Copy one of the examples from `configs/` to `~/.config/council/config.json`.
 Edit the copy before a run. For each participant, select the model and one
-authentication source. Set the executable for each CLI participant. For OpenCode
-and Codex, `version` is an optional previous baseline. Other CLI routes require
-an exact version.
+authentication source. Set the executable for each CLI participant.
+For CLI routes, omit `version`. An existing nonempty string is
+accepted for compatibility and removed from the normalized configuration.
+It does not select a build, change a route, or produce a warning.
 Prefer absolute executable paths if the desktop app has a different PATH from
 your shell. `command -v opencode` and `command -v gemini` show shell locations.
 If a participant uses another name to identify itself, add that name to its
@@ -111,7 +114,7 @@ browser/login or API-key fallback in the runner.
 ### Antigravity CLI
 
 Use `configs/council.antigravity.example.json` for an Antigravity and OpenCode
-panel. For Antigravity, select the official `agy` 1.5.23 executable and an
+panel. For Antigravity, select the official `agy` executable and an
 absolute path for a separate Council profile. Run this command from the skill
 directory and select your personal Google account in the CLI.
 
@@ -199,14 +202,15 @@ Preflight checks local readiness. The model request checks account access.
 
 ### CLI compatibility checks
 
-OpenCode and Codex check the selected model and required file/web mode in both
-rounds. Native tests use private files, test credentials and a loopback server.
+All CLI routes check the selected model and supported tool modes in both
+rounds. Gemini does not gain selected-file or web modes from these checks.
+Native checks use private files, test credentials and a loopback server.
 They do not send materials or credentials to a provider. Web checks verify the
 permitted tool contract; they do not establish public search availability.
 
 On macOS, probes use `sandbox-exec` with external network access denied. The host
 must permit this isolation. An outer sandbox can prevent it; run the local
-preflight in a host-approved execution context. On Linux, OpenCode starts the
+preflight in a host-approved execution context. On Linux, OpenCode, Gemini and Antigravity start the
 server and CLI together in a private bubblewrap network namespace. Missing
 isolation is an environment error, not proof of CLI incompatibility. Council
 does not fall back to an unrestricted probe.
@@ -220,9 +224,9 @@ covered by the native binary hash. An unavailable private cache also causes a
 new check instead of skipping verification.
 
 Preflight and run metadata include the actual version, SHA-256, compatibility
-profile and cache status. A previous `version` baseline is retained as
-`configured_version`. A mismatch produces a warning after successful checks.
-Before dispatch, an execution guard confirms the same command and adapter code.
+profile and cache status. Version numbers are diagnostic data, not a condition
+for route selection. Before dispatch, an execution guard confirms the same
+command and adapter code.
 The configured model, authentication source and billing route do not change.
 
 ### Direct API participant
@@ -434,7 +438,7 @@ Give the user enough source identifiers to check the selection.
 Leave space for the Stage 2 instructions and complete anonymous answers.
 Council checks the final UTF-8 byte count in each round. The general
 `max_context_bytes` limit applies to the complete prompt in both rounds.
-Antigravity CLI 1.5.23 also has a Council limit of 180,000 bytes per prompt.
+The Antigravity adapter also has a Council limit of 180,000 bytes per prompt.
 When only this route exceeds its limit, Council skips it for that round and
 continues with the other routes. A usable Stage 1 answer remains in the ballot
 if only the review exceeds the limit. Council keeps the complete answers.
@@ -588,7 +592,7 @@ Per-seat timeouts trigger subprocess cleanup and retain bounded output.
 The runner reports separately if the operating system prevents it from
 confirming cleanup.
 No failed request is replaced by a simulation, another model or a paid API.
-CLIs may retry the same model internally according to their pinned implementation;
+CLIs may retry the same model internally according to their implementation;
 the runner adds no transport retry. An enabled author repair is a separate, recorded request.
 Google overage billing is disabled explicitly.
 

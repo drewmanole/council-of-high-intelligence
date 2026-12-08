@@ -42,7 +42,7 @@ class CodexExecTests(unittest.TestCase):
             "type": "codex_exec",
             "model": EXAMPLE_MODEL,
             "reasoning_effort": codex_exec.EFFORT,
-            "version": codex_exec.VERSION,
+            "version": '0.173.0',
             "command": ["/fixture/codex"],
             "auth": {"mode": "chatgpt_file", "path": str(self.auth)},
             "timeout_seconds": 60,
@@ -290,7 +290,7 @@ class CodexExecTests(unittest.TestCase):
             state.mkdir()
             path = state / "events.jsonl"
             with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
-                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}")),
+                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout="codex-cli 0.173.0")),
                   patch.object(codex_exec, "_write_tool_policy")):
                 prepared = codex_exec.prepare(self.participant, stage, workspace, state, {}, {},
                                               event_log_path=path, event_limit=65536)
@@ -311,7 +311,7 @@ class CodexExecTests(unittest.TestCase):
             state = self.root / f"stage-{stage}"
             state.mkdir()
             with (patch.object(codex_exec, "_copy_binary", return_value=Path("/fixture/codex")),
-                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout=f"codex-cli {codex_exec.VERSION}")),
+                  patch.object(codex_exec, "run_process", return_value=SimpleNamespace(status="ok", stdout="codex-cli 0.173.0")),
                   patch.object(codex_exec, "_write_tool_policy")):
                 prepared = codex_exec.prepare(self.participant, stage, workspace, state, {}, {}, source_files=files)
             manifest = Path(prepared.argv[-1])
@@ -352,7 +352,7 @@ class NativeCodexCompatibilityTests(unittest.TestCase):
                     result = codex_probe.exercise(binary, model, stage, source_mode=files, web_search=web)
                     self.assertEqual(result["status"], "verified")
 
-    def test_native_signed_copy_accepts_old_baseline_and_caches_checked_build(self):
+    def test_native_signed_copy_ignores_legacy_version_and_caches_checked_build(self):
         with tempfile.TemporaryDirectory(prefix="council-codex-prepare-") as temporary:
             root = Path(temporary).resolve()
             auth = root / "fixture-auth.json"
@@ -370,7 +370,8 @@ class NativeCodexCompatibilityTests(unittest.TestCase):
                 workspace.mkdir()
                 env = clean_environment(state, participant["command"])
                 plan = codex_exec.prepare(participant, stage, workspace, state, env, {"HOME": str(root)})
-                self.assertEqual(plan.metadata["configured_version"], "0.173.0")
+                self.assertNotIn("configured_version", plan.metadata)
+                self.assertNotIn("warnings", plan.metadata)
                 self.assertEqual(plan.metadata["model"], participant["model"])
                 self.assertEqual(plan.metadata["compatibility"]["status"], "verified")
                 with plan.execution_guard():

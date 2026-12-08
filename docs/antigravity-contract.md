@@ -1,7 +1,8 @@
 # Antigravity CLI contract
 
-Council runs both stages with the official Antigravity CLI **1.5.23**. Use a
-separate CLI profile and sign in with a personal Google account. The route
+Council checks the selected native Antigravity CLI before both stages. It does
+not require an exact CLI version. Use a separate CLI profile and sign in with a
+personal Google account. The route
 uses the selected model and sets `useG1Credits` to `false` for the session.
 
 ## Set up the route
@@ -78,8 +79,42 @@ Both archives are from the
   Archive SHA512 `cb909cb8f3d72d2681b7f024fb7d95b58ef7fdffbca8f762bb839685b3f17ad537c15b4633aa3fb33fbd41f3414f59e14d7d637582a9186e817d901cf0e1ff90`.
   Executable SHA256 `11b89f933b5657a42eb487f3ba20ede6520441989d89776a4a30a41ceb4b7744`.
 
-The adapter verifies the executable hash before use. A changed executable or
-an unknown build fails before Council sends a prompt.
+These hashes record the historical test builds. They are not an allowlist.
+On macOS, Council requires a valid Google signature with TeamIdentifier
+`EQHXZ8M8AV`. On Linux, use an explicitly selected executable from a trusted
+source. A behavior check does not establish the publisher of a Linux binary.
+Council copies the native executable to private state, checks that it did not
+change during the copy, and records its SHA-256. A compatibility guard checks
+the same private copy before dispatch.
+
+## Local compatibility checks
+
+Council uses a temporary managed profile, test credentials, and a loopback
+provider to check both rounds. It checks stream parsing, the selected CLI model,
+policy receipts, permitted source reads, and denied commands, writes, and
+unapproved tools. The provider request must use the selected model or its
+verified Gemini effort normalization. The embedded CLI catalog and native tests
+established the `-low`, `-medium`, `-high`, and `-xhigh` suffix convention across
+Gemini 3.8 and Gemini 4 families. This rule has no list of permitted model names.
+Compound suffixes such as `-extra-low` and `-low-thinking`, other effort names,
+and non-Gemini model aliases have no assumed normalization. An unknown mapping
+fails the local check. Council also binds the selected slug through the init
+event and requires one transport model during each fixture turn.
+Web-enabled checks exercise the native search path with synthetic grounding.
+The operating system blocks external network access; the local proxy also
+rejects CONNECT requests. No account credentials or user materials enter the
+check. An unavailable isolation mechanism leaves the route unavailable.
+
+The shared cache identifies the binary, adapter code, platform, selected model,
+and required tool mode. A new build repeats the behavior check. An unsupported
+flag, response event, or tool policy fails with a compatibility error. A changed
+version number alone does not fail.
+
+The fixture uses a test API transport to exercise the CLI and managed hooks.
+It does not verify Google subscription authentication, account entitlements,
+quota, or production billing. Real runs retain `google_subscription`, reject
+API-key and ADC routing, and keep `useG1Credits` disabled. The preflight reports
+provider authorization as not checked.
 
 ## Validation limits
 

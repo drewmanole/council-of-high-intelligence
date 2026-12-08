@@ -11,10 +11,10 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from council_runtime.common import RouteError  # noqa: E402
 from council_runtime.config import load_config  # noqa: E402
-from council_runtime.gemini import VERSION as GEMINI_VERSION  # noqa: E402
+GEMINI_VERSION = "0.72.0"
 
 GEMINI_MODEL = "fixture-gemini-model"
-from council_runtime.opencode import VERSION as OPENCODE_VERSION  # noqa: E402
+OPENCODE_VERSION = "2.4.4"
 
 
 def valid_config():
@@ -191,7 +191,7 @@ class ConfigTests(unittest.TestCase):
                 with self.subTest(kind=kind, value=value), self.assertRaises(RouteError):
                     self.load(config)
 
-    def test_cli_prefix_flags_and_invalid_versions_are_rejected(self):
+    def test_cli_prefix_flags_and_malformed_legacy_versions_are_rejected(self):
         for kind in ["gemini", "opencode"]:
             for command in ["gemini --model other", [], [None], ["tool", "bad\x00arg"],
                             ["tool", "--model", "other"], ["node", "--require", "untrusted.js"]]:
@@ -200,9 +200,7 @@ class ConfigTests(unittest.TestCase):
                 config["participants"][0]["command"] = command
                 with self.subTest(kind=kind, command=command), self.assertRaises(RouteError):
                     self.load(config)
-            invalid = [None, [], 1, "latest", "^1.2.3"]
-            if kind == "gemini":
-                invalid.extend(["1.2.3-preview", "0.0.1"])
+            invalid = [None, [], 1, True, "", " ", "bad\x00value"]
             for version in invalid:
                 config = valid_config()
                 config["participants"][0] = cli_seat(kind)
@@ -210,21 +208,25 @@ class ConfigTests(unittest.TestCase):
                 with self.subTest(kind=kind, version=version), self.assertRaises(RouteError):
                     self.load(config)
 
-    def test_compatible_cli_versions_are_optional_baselines(self):
+    def test_cli_versions_are_ignored_without_changing_the_input_or_route(self):
         codex = {"id": "codex-seat", "type": "codex_exec", "model": "fixture-model",
                  "command": ["/missing/uninvoked/codex"], "reasoning_effort": "high",
                  "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"}}
-        for seat in (cli_seat("opencode"), codex):
-            for version in (None, "2.4.5", "0.174.0", "0.173.0-alpha.4.1"):
+        agy = {"id": "agy-seat", "type": "antigravity", "model": "fixture-model",
+               "command": ["/missing/uninvoked/agy"], "auth": {"mode": "google_subscription"}}
+        for seat in (cli_seat("opencode"), cli_seat("gemini"), codex, agy):
+            for version in (None, "2.4.5", "0.174.0", "0.173.0-alpha.4.1", "latest", "old release"):
                 selected = dict(seat)
                 selected.pop("version", None)
                 if version is not None:
                     selected["version"] = version
                 config = valid_config()
                 config["participants"][0] = selected
+                original = copy.deepcopy(config)
                 with self.subTest(kind=seat["type"], version=version):
                     loaded = self.load(config)["participants"][0]
-                    self.assertEqual(loaded.get("version"), version)
+                    self.assertEqual(loaded, {key: value for key, value in selected.items() if key != "version"})
+                    self.assertEqual(config, original)
 
     def test_api_url_auth_or_query_and_insecure_hosts_are_rejected(self):
         values = [None, [], {}, 1, "", "https://api.example.invalid/path with space", "https://[invalid",

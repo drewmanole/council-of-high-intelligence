@@ -84,7 +84,7 @@ class OpenCodeTests(unittest.TestCase):
             with self.subTest(update=update), self.assertRaises(RouteError):
                 opencode.validate({**participant(), **update})
 
-    def test_versions_are_baselines_and_do_not_select_a_route(self):
+    def test_legacy_versions_do_not_select_a_route(self):
         for version in ("2.4.4", "2.4.5", "3.0.0"):
             with self.subTest(version=version):
                 opencode.validate({**participant(), "version": version})

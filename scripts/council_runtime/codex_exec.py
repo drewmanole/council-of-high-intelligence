@@ -19,7 +19,6 @@ from .context import exclusion_reason
 from .codex_worker import _valid_model, _web_event, safe_details
 
 
-VERSION = "0.173.0"
 EFFORT = "high"
 CONTRACT_STATUS = "codex_app_server_without_environment"
 _TOKEN_FIELDS = ("access_token", "id_token", "account_id", "login_owner_id", "oauth_provenance")
@@ -198,7 +197,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                             web_search=participant.get("web_search", False), cancel_event=cancel_event),
         profile={"model": participant["model"], "source_mode": source_files is not None,
                  "web_search": participant.get("web_search", False)},
-        baseline=participant.get("version"), cancel_event=cancel_event,
+        cancel_event=cancel_event,
     )
     model = participant["model"]
     _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event)

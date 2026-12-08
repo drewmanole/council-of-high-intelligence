@@ -388,7 +388,7 @@ class RunnerTests(unittest.TestCase):
     def _antigravity_and_opencode(self, mismatched_stage=None, *, behavior="ok", third_seat=False, name=None):
         config = self.config("https://example.invalid/v1")
         agy = {"id": "agy", "type": "antigravity", "command": [sys.executable],
-               "model": "fixture-claude-thinking", "version": antigravity.VERSION,
+               "model": "fixture-claude-thinking", "version": '1.5.23',
                "auth": {"mode": "google_subscription"}}
         config["participants"] = [agy, *config["participants"][:2 if third_seat else 1]]
         verified = []

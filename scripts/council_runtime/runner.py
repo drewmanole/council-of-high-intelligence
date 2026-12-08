@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import REFERENCE_COMMIT, UPSTREAM_COMMIT, VERSION
 from .antigravity import PROMPT_LIMIT_BYTES
+from .compatibility import CompatibilityError
 from .common import (
     CollectionCancelled, PreparedCommand, RouteError, check_cancelled, clean_environment, redact,
     resolve_command, run_process, state_lock, write_private,
@@ -38,7 +39,7 @@ def utc_now() -> str:
 
 
 def _public_route(participant: dict) -> dict:
-    fields = ("type", "command", "version", "model", "reasoning_effort", "base_url", "timeout_seconds", "web_search")
+    fields = ("type", "command", "model", "reasoning_effort", "base_url", "timeout_seconds", "web_search")
     route = {name: participant[name] for name in fields if name in participant}
     route["auth"] = dict(participant["auth"])
     route["fallback"] = "disabled"
@@ -110,6 +111,8 @@ def _prepare(participant: dict, stage: int, temporary: Path, snapshot: Path,
                       preparation_seconds=round(time.monotonic() - started, 6), finished_at=utc_now())
         return record, None
     except (RouteError, OSError, ValueError, TypeError) as exc:
+        if isinstance(exc, CompatibilityError):
+            record["route"]["contract"] = exc.metadata
         record.update(status="unavailable", error=_error_text(exc),
                       preparation_seconds=round(time.monotonic() - started, 6))
         return record, None
