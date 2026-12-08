@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .common import RouteError, clean_environment, resolve_command, run_process
 from .config import adapter_for
-from .timeouts import auto_settings, resolved_participants, resolve_timeout, stage_plan
+from .timeouts import auto_settings, resolved_participants, resolve_timeout, reset_stage_base, stage_plan
 from .compatibility import CompatibilityError
 
 
@@ -108,11 +108,11 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
 
 
 def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout_override=None,
-              auto_override=None, mode="architecture") -> dict:
+              auto_override=None, max_extensions_override=None, mode="architecture") -> dict:
     """Return local readiness for each participant in a validated configuration."""
     environment = dict(os.environ) if source_env is None else source_env
     participants = resolved_participants(config, timeout_override)
-    settings = auto_settings(config, timeout_override, auto_override)
+    settings = auto_settings(config, timeout_override, auto_override, max_extensions_override)
     warnings = []
     try:
         plans = {str(stage): stage_plan(config, participants, stage, mode, settings) for stage in (1, 2)}
@@ -130,8 +130,8 @@ def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout
     for plan in plans.values():
         if (plan["base_seconds"] > plan["configured_seconds"]
                 and any(time.time() + plan["base_seconds"] + 60 >= expiry for expiry in expiries)):
-            plan.update(base_seconds=plan["configured_seconds"], budget_seconds=plan["configured_seconds"],
-                        reason="credential_lifetime")
+            reset_stage_base(plan, plan["configured_seconds"], settings)
+            plan["reason"] = "credential_lifetime"
     for report, participant in zip(reports, config["participants"]):
         value, source = resolve_timeout(config, participant, timeout_override)
         report.update(timeout_seconds=value, timeout_source=source)

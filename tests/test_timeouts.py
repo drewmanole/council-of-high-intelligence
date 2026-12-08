@@ -48,7 +48,7 @@ class TimeoutTests(unittest.TestCase):
 
     def test_defaults_priority_and_validation_preserve_source_config(self):
         c = config()
-        self.assertEqual(resolve_timeout(c, c["participants"][0]), (300, "default"))
+        self.assertEqual(resolve_timeout(c, c["participants"][0]), (600, "default"))
         c["timeout_seconds"] = 600
         c["participants"][0]["timeout_seconds"] = 900
         baseline = copy.deepcopy(c)

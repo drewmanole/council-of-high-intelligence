@@ -23,7 +23,7 @@ except ImportError:
     fcntl = None
 
 
-DEFAULT_TIMEOUT_SECONDS = 300
+DEFAULT_TIMEOUT_SECONDS = 600
 
 
 class RouteError(Exception):

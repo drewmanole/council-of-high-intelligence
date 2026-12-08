@@ -1,10 +1,8 @@
 {
   "schema_version": 1,
-  "timeout_seconds": 300,
   "auto_timeout": {
     "enabled": true,
-    "grace_seconds": 300,
-    "max_seconds": 1200,
+    "max_extensions": 2,
     "learn_from_history": true
   },
   "chairman": {"type": "codex-chat"},

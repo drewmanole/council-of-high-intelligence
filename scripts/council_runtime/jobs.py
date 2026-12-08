@@ -151,7 +151,7 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
               materials: list[Path], diff_ref: str | None, include: list[str],
               output: Path, source_env: dict[str, str] | None = None,
               startup_timeout: float = 5.0, source_paths: list[Path] | None = None, timeout_override=None,
-              auto_override=None) -> dict:
+              auto_override=None, max_extensions_override=None) -> dict:
     """Return after a bounded worker acknowledgement. Never wait for providers."""
     if fcntl is None or os.name != "posix":
         raise RouteError("Detached Council jobs require POSIX process sessions and advisory file locks")
@@ -162,7 +162,7 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
         raise RouteError("The startup timeout must be between 0 and 30 seconds")
     config = validate_config(config)
     resolved_participants(config, timeout_override)
-    auto_settings(config, timeout_override, auto_override)
+    auto_settings(config, timeout_override, auto_override, max_extensions_override)
     environment = _worker_environment(config, dict(os.environ if source_env is None else source_env))
     repo_path, material_paths, revision = _request_inputs(question, mode, repo, materials, diff_ref)
     run_id = uuid.uuid4().hex
@@ -170,7 +170,7 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
     request = {"schema_version": 1, "run_id": run_id, "config_sha256": digest(config_text),
                "question": question, "mode": mode, "repo": repo_path, "materials": material_paths,
                "diff_ref": revision, "include": include, "timeout_override": timeout_override,
-               "auto_override": auto_override}
+               "auto_override": auto_override, "max_extensions_override": max_extensions_override}
     if source_paths:
         request["source_paths"] = [str(absolute_source(path)) for path in source_paths]
     request_text = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
@@ -303,6 +303,7 @@ def run_worker(output: Path, lock_fd: int, launch_sha256: str) -> int:
             include=request["include"], output=output, reserved_output=True, cancel_event=cancelled,
             timeout_override=request.get("timeout_override"), run_id=run_id,
             auto_override=request.get("auto_override"),
+            max_extensions_override=request.get("max_extensions_override"),
         )
         _finish_from_result(job, result)
         _record_terminal_job(output, job)

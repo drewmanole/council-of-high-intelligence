@@ -518,11 +518,18 @@ def _report(result: dict) -> str:
         for pid, policy in timeout_state["participants"].items():
             lines.append(f"- {pid}: {policy['timeout_seconds']} seconds ({policy['source']}).")
         if automatic := timeout_state.get("automatic"):
-            lines.append(f"- Automatic budgets: {automatic['reason']}. Ceiling: {automatic['max_seconds']} seconds.")
+            if timeout_state["schema_version"] == 1:
+                lines.append(f"- Automatic budgets: {automatic['reason']}. Ceiling: {automatic['max_seconds']} seconds.")
+            else:
+                lines.append(f"- Automatic budgets: {automatic['reason']}. "
+                             f"Allowed extensions per stage: {automatic['max_extensions']}.")
         for stage, plan in timeout_state.get("stages", {}).items():
             lines.append(f"- Stage {stage}: configured {plan['configured_seconds']} seconds; "
                          f"base {plan['base_seconds']} seconds; effective {plan['budget_seconds']} seconds "
                          f"({plan['reason']}).")
+            if timeout_state["schema_version"] == 2:
+                lines.append(f"  - Step: {plan['step_seconds']} seconds; derived maximum: {plan['max_seconds']} seconds; "
+                             f"extensions: {plan['extensions_used']}/{automatic['max_extensions']}.")
             for pid, estimate in plan["estimates"].items():
                 lines.append(f"  - {pid}: p95 {estimate['estimate_seconds']}; "
                              f"samples {estimate['samples']} ({estimate['reason']}).")
@@ -726,10 +733,10 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
                 materials: list[Path], diff_ref: str | None, include: list[str],
                 output: Path, source_env: dict | None = None, cancel_event=None,
                 reserved_output: bool = False, source_paths: list[Path] | None = None,
-                timeout_override=None, run_id=None, auto_override=None) -> dict:
+                timeout_override=None, run_id=None, auto_override=None, max_extensions_override=None) -> dict:
     config = validate_config(config)
     resolved_participants(config, timeout_override)
-    auto_settings(config, timeout_override, auto_override)
+    auto_settings(config, timeout_override, auto_override, max_extensions_override)
     if not question.strip():
         raise RouteError("The question must not be empty")
     if mode == "review" and repo is None:
@@ -742,6 +749,7 @@ def run_council(config: dict, *, question: str, mode: str, repo: Path | None,
     result = None
     try:
         with TimeoutController(output, config, timeout_override, run_id, auto_override=auto_override,
+                               max_extensions_override=max_extensions_override,
                                mode=mode, cancel_event=cancel_event) as controller:
             selected = dict(config, participants=resolved_participants(config, timeout_override))
             result = _collect_council(

@@ -16,24 +16,31 @@ from .common import DEFAULT_TIMEOUT_SECONDS, RouteError, state_lock, write_priva
 from .latency import LatencyHistory
 
 MAX_TIMEOUT_SECONDS = 3600
-AUTO_DEFAULTS = {"enabled": True, "grace_seconds": 300, "max_seconds": 1200,
+AUTO_DEFAULTS = {"enabled": True, "max_extensions": 2,
                  "learn_from_history": True}
 
 
-def auto_settings(config: dict, override=None, auto_override=None) -> dict:
+def auto_settings(config: dict, override=None, auto_override=None, max_extensions_override=None) -> dict:
     supplied = config.get("auto_timeout", {})
+    if isinstance(supplied, dict) and {"grace_seconds", "max_seconds"} & supplied.keys():
+        raise RouteError("Remove auto_timeout.grace_seconds and auto_timeout.max_seconds. "
+                         "Use auto_timeout.max_extensions instead. Each extension adds half the round base.")
     if not isinstance(supplied, dict) or set(supplied) - AUTO_DEFAULTS.keys():
         raise RouteError("Unknown auto_timeout fields")
     settings = dict(AUTO_DEFAULTS, **supplied)
     for field in ("enabled", "learn_from_history"):
         if type(settings[field]) is not bool:
             raise RouteError(f"auto_timeout.{field} must be a boolean")
-    for field in ("grace_seconds", "max_seconds"):
-        validate_timeout(settings[field])
+    if max_extensions_override is not None:
+        settings["max_extensions"] = max_extensions_override
+    if type(settings["max_extensions"]) is not int or settings["max_extensions"] < 0:
+        raise RouteError("auto_timeout.max_extensions must be a nonnegative integer")
     if auto_override is not None and type(auto_override) is not bool:
         raise RouteError("The automatic timeout override must be a boolean")
     if override is not None and auto_override is True:
         raise RouteError("Select --auto-timeout or --timeout-seconds, not both.")
+    if override is not None and max_extensions_override is not None:
+        raise RouteError("Select --max-extensions or --timeout-seconds, not both.")
     if auto_override is not None:
         settings["enabled"] = auto_override
     settings["reason"] = "enabled" if settings["enabled"] else "disabled"
@@ -42,9 +49,16 @@ def auto_settings(config: dict, override=None, auto_override=None) -> dict:
         settings.update(enabled=False, reason="launch_fixed")
     elif len(values) != 1:
         settings.update(enabled=False, reason="different_participant_limits")
-    elif max(values) > settings["max_seconds"]:
-        settings.update(enabled=False, reason="base_above_ceiling")
     return settings
+
+
+def reset_stage_base(plan: dict, base: float, settings: dict) -> None:
+    """Set the frozen base and its derived extension limits before dispatch."""
+    step = base / 2
+    # Bound the multiplier before arithmetic, including very large user counts.
+    count = min(settings["max_extensions"], math.ceil((MAX_TIMEOUT_SECONDS - base) / step))
+    plan.update(base_seconds=base, budget_seconds=base, step_seconds=step,
+                max_seconds=min(MAX_TIMEOUT_SECONDS, base + count * step), extensions_used=0)
 
 
 def stage_plan(config: dict, participants: list[dict], stage: int, mode: str,
@@ -56,25 +70,20 @@ def stage_plan(config: dict, participants: list[dict], stage: int, mode: str,
         for participant in participants:
             estimates[participant["id"]] = history.estimate(participant, mode=mode, stage=stage)
     learned = [row["estimate_seconds"] for row in estimates.values() if row["estimate_seconds"] is not None]
-    base = (min(settings["max_seconds"], max([configured, *learned]))
+    base = (min(MAX_TIMEOUT_SECONDS, max([configured, *learned]))
             if settings["enabled"] else configured)
-    return {"configured_seconds": configured, "base_seconds": base, "budget_seconds": base,
+    plan = {"configured_seconds": configured,
             "threshold": max(2, math.ceil(2 * len(participants) / 3)),
             "participant_ids": [p["id"] for p in participants], "successful_participants": [],
-            "estimates": estimates, "grace_applied": False, "started_monotonic": None,
+            "estimates": estimates, "started_monotonic": None,
             "reason": settings["reason"]}
+    reset_stage_base(plan, base, settings)
+    return plan
 
 
 def _cancelled(output: Path, data: dict) -> bool:
     path = output / "cancel.json"
     return path.exists() and json.loads(path.read_text(encoding="utf-8")).get("run_id") == data["run_id"]
-
-
-def _expire(data: dict, now: float) -> None:
-    for row in data["requests"].values():
-        elapsed = now - row["started_monotonic"]
-        if row["status"] == "running" and elapsed >= row["timeout_seconds"]:
-            row.update(status="timeout", elapsed_seconds=elapsed)
 
 
 def validate_timeout(value):
@@ -104,7 +113,7 @@ def _read(output: Path) -> dict:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise ValueError
             data = json.load(stream)
-        if (type(data["schema_version"]) is not int or data["schema_version"] != 1
+        if (type(data["schema_version"]) is not int or data["schema_version"] not in (1, 2)
                 or not isinstance(data["run_id"], str) or not data["run_id"]
                 or type(data["active"]) is not bool or type(data["revision"]) is not int
                 or data["revision"] < 0 or not isinstance(data["participants"], dict)
@@ -115,6 +124,21 @@ def _read(output: Path) -> dict:
             validate_timeout(policy["timeout_seconds"])
             if policy["source"] not in {"default", "config", "participant", "launch", "runtime"}:
                 raise ValueError
+        if data["schema_version"] == 2:
+            settings = data["automatic"]
+            if (not isinstance(settings, dict) or not isinstance(data["stages"], dict)
+                    or type(settings["enabled"]) is not bool
+                    or type(settings["max_extensions"]) is not int or settings["max_extensions"] < 0
+                    or type(settings["learn_from_history"]) is not bool):
+                raise ValueError
+            for plan in data["stages"].values():
+                for field in ("configured_seconds", "base_seconds", "budget_seconds", "max_seconds"):
+                    validate_timeout(plan[field])
+                step = plan["step_seconds"]
+                if (type(step) not in (int, float) or not math.isfinite(step) or step <= 0
+                        or type(plan["extensions_used"]) is not int
+                        or not 0 <= plan["extensions_used"] <= settings["max_extensions"]):
+                    raise ValueError
         for row in data["requests"].values():
             validate_timeout(row["timeout_seconds"])
             if (row["participant_id"] not in data["participants"]
@@ -249,12 +273,12 @@ def extend_timeout(output: Path, *, timeout_seconds=None, add_seconds=None) -> d
 
 class TimeoutController:
     def __init__(self, output: Path, config: dict, override=None, run_id=None, *,
-                 auto_override=None, mode="architecture", history=None, cancel_event=None):
+                 auto_override=None, max_extensions_override=None, mode="architecture", history=None, cancel_event=None):
         self.output = output
         self.run_id = run_id or uuid.uuid4().hex
         self.config = config
         self.override = override
-        self.settings = auto_settings(config, override, auto_override)
+        self.settings = auto_settings(config, override, auto_override, max_extensions_override)
         self.mode = mode
         self.history = history if history is not None else LatencyHistory()
         self.history_available = True
@@ -271,7 +295,7 @@ class TimeoutController:
                 for p in self.config["participants"]:
                     value, source = resolve_timeout(self.config, p, self.override)
                     policies[p["id"]] = {"timeout_seconds": value, "source": source}
-                _write(self.output, {"schema_version": 1, "run_id": self.run_id, "active": True,
+                _write(self.output, {"schema_version": 2, "run_id": self.run_id, "active": True,
                                      "revision": 0, "participants": policies, "requests": {}, "history": [],
                                      "automatic": self.settings, "stages": {}, "warnings": []})
         except BaseException:
@@ -333,8 +357,8 @@ class TimeoutController:
                                                 if command is not None]
             if (data["automatic"]["enabled"] and plan["base_seconds"] > plan["configured_seconds"]
                     and any(time.time() + plan["base_seconds"] + 60 >= expiry for expiry in expiries.values())):
-                plan.update(base_seconds=plan["configured_seconds"], budget_seconds=plan["configured_seconds"],
-                            reason="credential_lifetime")
+                reset_stage_base(plan, plan["configured_seconds"], data["automatic"])
+                plan["reason"] = "credential_lifetime"
             _write(self.output, data)
 
     def selected(self, participant: dict, stage=None, kind="initial") -> dict:
@@ -363,9 +387,6 @@ class TimeoutController:
             if (not cancelled and status == "ok" and row["status"] == "finished" and plan
                     and participant["id"] not in plan["successful_participants"]):
                 plan["successful_participants"].append(participant["id"])
-                if (data["automatic"]["enabled"] and not plan["grace_applied"]
-                        and len(plan["successful_participants"]) >= plan["threshold"]):
-                    self._grant_grace(data, plan, stage)
             _write(self.output, data)
             observation = dict(row)
         if (not cancelled and self.history_available
@@ -377,42 +398,6 @@ class TimeoutController:
                                     duration_seconds=observation["duration_seconds"], outcome=observation["outcome"])
             except (OSError, sqlite3.Error, ValueError):
                 self._history_failed()
-
-    @staticmethod
-    def _grant_grace(data: dict, plan: dict, stage: int) -> None:
-        now = time.monotonic()
-        _expire(data, now)
-        plan.update(grace_applied=True, quorum_after_seconds=now - plan["started_monotonic"])
-        settings = data["automatic"]
-        value = min(settings["max_seconds"], max(plan["base_seconds"],
-                    plan["quorum_after_seconds"] + settings["grace_seconds"]))
-        running = [row for row in data["requests"].values()
-                   if row["stage"] == stage and row["kind"] == "initial" and row["status"] == "running"]
-        initial = {row["participant_id"]: row for row in data["requests"].values()
-                   if row["stage"] == stage and row["kind"] == "initial"}
-        pending = set(plan.get("dispatchable_participants", plan["participant_ids"])) - initial.keys()
-        if value <= plan["budget_seconds"] or not (running or pending):
-            plan["reason"] = "base_covers_grace" if value <= plan["budget_seconds"] else "no_active_initial_requests"
-            return
-        starts = {row["participant_id"]: row["started_at"] for row in data["requests"].values()
-                  if row["stage"] == stage and row["kind"] == "initial"}
-        expiries = dict(plan.get("credential_expiries", {}))
-        expiries.update({row["participant_id"]: row["credential_expires_at"] for row in running
-                         if row.get("credential_expires_at") is not None})
-        expiries = {pid: expiry for pid, expiry in expiries.items()
-                    if pid not in initial or initial[pid]["status"] == "running"}
-        if any(starts.get(pid, time.time()) + value + 60 >= expiry for pid, expiry in expiries.items()):
-            plan["reason"] = "credential_lifetime"
-            return
-        previous = plan["budget_seconds"]
-        plan.update(budget_seconds=value, reason="quorum_grace")
-        for row in running:
-            row["timeout_seconds"] = value
-        data["revision"] += 1
-        data["history"].append({"id": uuid.uuid4().hex, "revision": data["revision"],
-            "changed_at": time.time(), "operation": "auto_grace", "stage": stage, "value": value,
-            "previous": {pid: previous for pid in plan["participant_ids"]},
-            "current": {pid: value for pid in plan["participant_ids"]}})
 
     @contextmanager
     def request(self, participant_id: str, stage: int, credential_expires_at=None, *, kind="initial"):
@@ -431,7 +416,7 @@ class TimeoutController:
             if plan and kind == "initial" and plan["started_monotonic"] is None:
                 plan["started_monotonic"] = data["requests"][key]["started_monotonic"]
             _write(self.output, data)
-        budget = RequestBudget(self.output, key)
+        budget = RequestBudget(self.output, key, cancel_event=self.cancel_event)
         try:
             yield budget
         finally:
@@ -445,8 +430,57 @@ class TimeoutController:
 
 
 class RequestBudget:
-    def __init__(self, output: Path, key: str):
+    def __init__(self, output: Path, key: str, *, cancel_event=None):
         self.output, self.key = output, key
+        self.cancel_event = cancel_event
+
+    def _extend(self, data: dict, row: dict, now: float) -> None:
+        """Grant at most one shared increase before this request claims expiry."""
+        if (data["schema_version"] != 2 or row["kind"] != "initial" or not data["active"]
+                or not data["automatic"]["enabled"]
+                or (self.cancel_event is not None and self.cancel_event.is_set())
+                or _cancelled(self.output, data)):
+            return
+        plan = data["stages"].get(str(row["stage"]))
+        if not plan:
+            return
+        if len(plan["successful_participants"]) < plan["threshold"]:
+            plan["reason"] = "insufficient_successes"
+            return
+        if plan["extensions_used"] >= data["automatic"]["max_extensions"]:
+            plan["reason"] = "extensions_exhausted"
+            return
+        previous = plan["budget_seconds"]
+        value = min(plan["max_seconds"], previous + plan["step_seconds"])
+        if value <= previous:
+            plan["reason"] = "system_limit"
+            return
+        if now - row["started_monotonic"] >= value:
+            plan["reason"] = "extension_window_elapsed"
+            return
+        initial = {item["participant_id"]: item for item in data["requests"].values()
+                   if item["stage"] == row["stage"] and item["kind"] == "initial"}
+        running = [item for item in initial.values() if item["status"] == "running"]
+        pending = set(plan.get("dispatchable_participants", plan["participant_ids"])) - initial.keys()
+        expiries = dict(plan.get("credential_expiries", {}))
+        expiries.update({item["participant_id"]: item["credential_expires_at"] for item in running
+                         if item.get("credential_expires_at") is not None})
+        active = pending | {item["participant_id"] for item in running}
+        wall_now = time.time()
+        if any((initial[pid]["started_at"] if pid in initial else wall_now) + value + 60 >= expiry
+               for pid, expiry in expiries.items() if pid in active):
+            plan["reason"] = "credential_lifetime"
+            return
+        plan.update(budget_seconds=value, extensions_used=plan["extensions_used"] + 1,
+                    reason="quorum_extension")
+        for item in running:
+            item["timeout_seconds"] = value
+        data["revision"] += 1
+        data["history"].append({"id": uuid.uuid4().hex, "revision": data["revision"],
+            "changed_at": wall_now, "operation": "auto_extension", "stage": row["stage"], "value": value,
+            "extensions_used": plan["extensions_used"],
+            "previous": {pid: previous for pid in plan["participant_ids"]},
+            "current": {pid: value for pid in plan["participant_ids"]}})
 
     def record_process(self, process) -> None:
         with state_lock(self.output):
@@ -462,9 +496,13 @@ class RequestBudget:
             row = data["requests"][self.key]
             if row["status"] != "running":
                 return 0
-            remaining = row["timeout_seconds"] - (time.monotonic() - row["started_monotonic"])
+            now = time.monotonic()
+            remaining = row["timeout_seconds"] - (now - row["started_monotonic"])
             if remaining <= 0:
+                self._extend(data, row, now)
+                remaining = row["timeout_seconds"] - (now - row["started_monotonic"])
                 # Claim expiry under the same lock used by extend_timeout.
-                row.update(status="timeout", elapsed_seconds=time.monotonic() - row["started_monotonic"])
+                if remaining <= 0:
+                    row.update(status="timeout", elapsed_seconds=now - row["started_monotonic"])
                 _write(self.output, data)
             return remaining

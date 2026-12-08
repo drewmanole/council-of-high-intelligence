@@ -38,6 +38,56 @@ def api_seat() -> dict:
 
 
 class PreflightTests(unittest.TestCase):
+    def test_extension_override_uses_the_learned_round_base(self):
+        config = {"timeout_seconds": 600, "participants": [api_seat()]}
+        estimate = {"estimate_seconds": 900, "samples": 40, "reason": "ready"}
+        with patch("council_runtime.timeouts.LatencyHistory.estimate", return_value=estimate):
+            result = preflight(config, {"SELECTED_API_KEY": "fixture"}, max_extensions_override=3)
+        self.assertEqual(result["automatic"]["max_extensions"], 3)
+        for plan in result["stages"].values():
+            self.assertEqual(plan["base_seconds"], 900)
+            self.assertEqual(plan["step_seconds"], 450)
+            self.assertEqual(plan["max_seconds"], 2250)
+            self.assertEqual(plan["extensions_used"], 0)
+        self.assertEqual(result["provider_calls"], 0)
+
+    def test_zero_extensions_preserves_history_learning(self):
+        config = {"timeout_seconds": 600, "participants": [api_seat()]}
+        estimate = {"estimate_seconds": 900, "samples": 40, "reason": "ready"}
+        with patch("council_runtime.timeouts.LatencyHistory.estimate", return_value=estimate) as history:
+            result = preflight(config, {"SELECTED_API_KEY": "fixture"}, max_extensions_override=0)
+        self.assertEqual(history.call_count, 2)
+        self.assertTrue(result["automatic"]["enabled"])
+        for plan in result["stages"].values():
+            self.assertEqual(plan["base_seconds"], 900)
+            self.assertEqual(plan["max_seconds"], 900)
+
+    def test_credential_fallback_recalculates_step_and_maximum(self):
+        config = {"timeout_seconds": 600, "participants": [api_seat()]}
+        estimate = {"estimate_seconds": 900, "samples": 40, "reason": "ready"}
+        check = {"participant_id": "api", "status": "ready", "credential_expires_at": 1800}
+        with (patch("council_runtime.timeouts.LatencyHistory.estimate", return_value=estimate),
+              patch("council_runtime.preflight._check", return_value=check),
+              patch("council_runtime.preflight.time.time", return_value=1000)):
+            result = preflight(config, {}, max_extensions_override=3)
+        for plan in result["stages"].values():
+            self.assertEqual(plan["base_seconds"], 600)
+            self.assertEqual(plan["step_seconds"], 300)
+            self.assertEqual(plan["max_seconds"], 1500)
+            self.assertEqual(plan["reason"], "credential_lifetime")
+        self.assertNotIn("credential_expires_at", result["participants"][0])
+
+    def test_extension_override_does_not_enable_automation(self):
+        config = {"auto_timeout": {"enabled": False}, "participants": [api_seat()]}
+        result = preflight(config, {"SELECTED_API_KEY": "fixture"}, max_extensions_override=3)
+        self.assertFalse(result["automatic"]["enabled"])
+        self.assertEqual(result["automatic"]["max_extensions"], 3)
+
+    def test_fixed_timeout_and_extension_override_fail_before_route_checks(self):
+        with patch("council_runtime.preflight._check", side_effect=AssertionError("No route check expected")):
+            with self.assertRaises(RouteError):
+                preflight({"participants": [api_seat()]}, {}, timeout_override=600, max_extensions_override=2)
+
     def test_missing_gemini_does_not_block_other_routes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

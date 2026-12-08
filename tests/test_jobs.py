@@ -478,13 +478,16 @@ class JobTests(unittest.TestCase):
         ]}
         expected = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.repo, text=True).strip()
         receipt = start_job(config, question="Review.", mode="review", repo=self.repo, materials=[],
-                            diff_ref="HEAD", include=[], output=self.output, source_env={})
+                            diff_ref="HEAD", include=[], output=self.output, source_env={},
+                            max_extensions_override=3)
         self.assertTrue(receipt["launch_acknowledged"])
         self.assertEqual(receipt["start_exit_code"], 0)
         self.assertNotIn("limits", config)
         self.assertIn("limits", json.loads((self.output / "config.json").read_text()))
         self.assertEqual(json.loads((self.output / "launch.json").read_text())["diff_ref"], expected)
+        self.assertEqual(json.loads((self.output / "launch.json").read_text())["max_extensions_override"], 3)
         self.wait_until(lambda: read_status(self.output)["job_status"] == "finished")
+        self.assertEqual(json.loads((self.output / "timeouts.json").read_text())["automatic"]["max_extensions"], 3)
         self.assertTrue(read_status(self.output)["context_ready_at"])
         self.assertTrue(all(record["attempts"] == 0 for record in read_results(self.output)["stage1"]))
 

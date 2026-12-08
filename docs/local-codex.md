@@ -573,7 +573,7 @@ provider failures, timeouts, and output limits do not trigger repair. If the ful
 repair prompt exceeds an input limit, Council skips it without truncation.
 
 A repair uses the current round's base budget or its fixed manual limit. It
-does not receive the automatic answer window. It can add one full budget to
+does not receive automatic extensions. It can add one full budget to
 collection. It can also use more provider quota. Council must confirm the same
 selected credential before dispatch. If it cannot, it skips repair with an explicit
 reason. The current Antigravity Keychain route does not expose this identity and
@@ -672,7 +672,7 @@ extra compaction fields, repeated notifications, and process termination.
 ## Request time limits
 
 Council assigns a budget to each model request. Independent answers, peer
-reviews, and format repair are separate requests. The built-in base is 300
+reviews, and format repair are separate requests. The built-in base is 600
 seconds. Local preparation is outside the budget. This is not a deadline for
 the whole Council run.
 
@@ -680,7 +680,8 @@ Set a shared base with top-level `timeout_seconds`. A participant's
 `timeout_seconds` takes priority over this value. A launch option
 `--timeout-seconds N` takes priority over both and selects fixed manual limits
 for every model. A budget must be a finite number from 0.05 through 3600
-seconds. Strings and booleans are not accepted.
+seconds. Strings and booleans are not accepted. Omit the top-level and
+participant `timeout_seconds` fields to use the built-in base.
 
 ### Automatic policy
 
@@ -689,36 +690,45 @@ have no `auto_timeout` field. The defaults are:
 
 ```json
 {
-  "timeout_seconds": 300,
+  "timeout_seconds": 600,
   "auto_timeout": {
     "enabled": true,
-    "grace_seconds": 300,
-    "max_seconds": 1200,
+    "max_extensions": 2,
     "learn_from_history": true
   }
 }
 ```
 
-This is a configuration fragment; the usual participant configuration is still
-required. A shared base of 600 seconds keeps the same automatic window and
-ceiling. Use `enabled: false` for fixed configured budgets. Use
-`learn_from_history: false` to keep the answer window but disable learned bases.
+This fragment shows the default values. None of these fields is required;
+the usual participant configuration is still required. `max_extensions` must
+be a nonnegative integer. Booleans are not
+accepted. Zero disables extensions but still permits a learned base. Use
+`enabled: false` for fixed configured budgets. Use `learn_from_history: false`
+to keep extensions but disable learned bases. The step is half of the selected
+round base. It is not configurable. The system limit is 3600 seconds.
 
 Use `--auto-timeout` or `--no-auto-timeout` on `preflight`, `start`, or `run` to
-select the automatic policy for one run. Pass the same options to preparation
-and launch. `--timeout-seconds N` always selects fixed limits and disables
-automatic increases. Combining it with `--auto-timeout` is an error. These
-options do not change the user's configuration. The detached launch keeps the
-original configuration hash and stores overrides in the hashed launch request.
+select the automatic policy for one run. Use `--max-extensions N` to override
+the count. That option does not enable a disabled policy. Pass the same options
+to preparation and launch. `--timeout-seconds N` always selects fixed limits and
+disables automatic increases. Combining it with `--auto-timeout` or
+`--max-extensions` is an error. These options do not change the user's
+configuration. The detached launch keeps the original configuration hash and
+stores overrides in the hashed launch request.
+
+The previous `auto_timeout.grace_seconds` and `auto_timeout.max_seconds` fields
+are no longer accepted. Remove both fields and set `max_extensions` to the
+required count before launching a new run. Council rejects these fields rather
+than silently discarding a previously selected limit. There is no configurable
+automatic ceiling. The derived maximum depends on the round base and count.
 
 Preflight accepts `--mode review` or `--mode architecture` to select the matching
 history groups. Its default is `architecture`. For a review run, pass
 `--mode review` to preflight as well as to launch.
 
 Different resolved participant bases disable the automatic policy for the run.
-The configured budgets remain in force. A base above the automatic ceiling
-also disables automatic increases; Council does not reduce that base. Saved
-status explains why the policy is disabled.
+The configured budgets remain in force. Saved status explains why the policy
+is disabled.
 
 Each round uses its own policy. Council first selects a shared base from the
 configuration and any usable history estimates. It then tries to collect all
@@ -728,32 +738,45 @@ is two. Only distinct participants with final status `ok` count. Errors and
 invalid ballots do not count. A successful format repair can make its original
 participant count once.
 
-At the first threshold event, calculate the request budget as follows:
+For each round, calculate these values before requests start:
 
 ```text
 B = shared base for this round
-Q = elapsed time from the first actual request start to the threshold event
-G = grace_seconds
-C = max_seconds
-budget = min(C, max(B, Q + G))
+K = max_extensions
+step = B / 2
+maximum = min(3600, B + K * step)
+initial budget = B
 ```
 
-The window opens once. It cannot reduce an existing budget. With a 600-second
-base, a 300-second window, and a 1200-second ceiling:
+Saving a valid answer does not immediately change the budget. When an initial
+request reaches its current limit, Council checks the answer threshold and the
+remaining extension count under the state lock. If both conditions permit an
+extension, it adds one step to the shared budget, bounded by the derived
+maximum. Each granted increase uses one extension. A final step can be smaller
+at the system limit. A request at the system limit cannot use another extension.
 
-- A second valid answer at 180 seconds leaves the budget at 600 seconds.
-- A second valid answer at 540 seconds raises the budget to 840 seconds.
-- If fewer than two valid answers arrive before expiry, there is no window.
+For example, three requests start together with a 600-second base and two
+permitted extensions. Two valid answers arrive at 180 and 540 seconds. The
+budget remains 600 seconds until the third request reaches that limit. Council
+then raises it to 900 seconds. If that request is still running at 900 seconds,
+Council checks the threshold again and raises the budget to 1200 seconds. At
+1200 seconds, no extension remains and the request times out. If fewer than two
+valid answers are saved at a boundary, no extension is granted there.
 
 Each model measures the common budget from its own actual request start. A
-later start can therefore produce a later stop time. Tool events, log messages,
-and status checks do not renew the window. Council does not start the next
-round at the threshold. It waits for all requests to finish or reach their
-budgets, then follows the normal partial-result rules.
+later start can therefore produce a later stop time. Each extension changes
+running initial requests and the budget for initial requests that have not
+started. Concurrent boundary checks grant one shared increase. A delayed check
+cannot grant several missed extensions. If one more step would already have
+expired for the requesting model, that request times out without using an
+extension. Tool events, log messages, and status checks do not grant extensions.
+Council does not start the next round at the threshold. It waits for all
+requests to finish or reach their budgets, then follows the normal
+partial-result rules.
 
 The next round calculates a new base; it does not inherit the previous round's
-window. Format repair receives that round's base or its fixed manual limit.
-It does not receive an additional automatic window. The automatic policy never
+extension count. Format repair receives that round's base or its fixed manual
+limit. It does not receive automatic extensions. The automatic policy never
 restarts an expired request, retries a provider call, changes a participant,
 or sends a duplicate request.
 
@@ -769,8 +792,9 @@ For each group, use at most the latest 200 observations from the last 90 days.
 At least 30 eligible observations are required before the estimate can affect
 a base. The estimate is the 95th percentile (`p95`). The round's shared base is
 the maximum of the configured base and the available model estimates, bounded
-by the automatic ceiling. The selected base is fixed before dispatch. History
-can raise a configured base but cannot lower it.
+by the 3600-second system limit. The selected base is fixed before dispatch.
+The extension step and derived maximum use this selected base. History can
+raise a configured base but cannot lower it.
 
 A completed provider response is a measured duration. This includes a review
 with an invalid ballot format; response quality is separate from elapsed time.
@@ -815,7 +839,8 @@ A successful command selects fixed manual limits for the rest of the run,
 even if the requested limit equals the current limit. Further automatic
 increases stop. Manual limits apply to active requests and later rounds,
 including format repair. A rejected command changes neither the limits nor
-the automatic policy. Manual limits can exceed the automatic ceiling.
+the automatic policy. A manual limit can exceed the derived automatic maximum,
+up to the 3600-second system limit.
 
 Finished and expired requests keep their results. An increase does not restart
 a request or send another HTTP request. The request loop checks the current
@@ -829,20 +854,28 @@ frozen configuration. Expiry, automatic changes, manual changes, and answer
 registration share the state lock and atomic writes. Once expiry is recorded,
 a change cannot revive the request. Cancellation takes priority. A finished
 or stopped collection cannot be extended. Runs made by older runtimes without
-timeout control also cannot be extended. Existing saved runs remain readable.
+timeout control also cannot be extended. New runs use timeout-state schema
+version 2. Existing version 1 runs remain readable, and manual increases retain
+their version 1 format. The repeated-extension policy applies only to new runs.
 Unknown owner state is an error.
 
 `preflight`, `status`, and the report show the configured base, learned estimate,
-effective limits, automatic ceiling, policy state, and reasons for changes or
-disabled behavior. The command receipt confirms a manual change with the run
-ID, revision, and effective participant limits. Saved results include the change
-history. Time measurements use a monotonic clock; wall timestamps are diagnostic
-only. If confirmation fails, inspect `status` before another additive operation.
+selected base, extension step, derived maximum, effective limits, used and
+permitted extension counts, policy state, and reasons for changes or disabled
+behavior. Each granted extension has its own saved history event. The command
+receipt confirms a manual change with the run ID, revision, and effective
+participant limits. Time measurements use a monotonic clock; wall timestamps
+are diagnostic only. If confirmation fails, inspect `status` before another
+additive operation.
 
 Codex requests retain the selected login and its original expiry. A manual
 increase that would exceed an active request's checked login lifetime,
 including the 60-second reserve, is rejected for all participants. If a common
 automatic increase cannot fit the checked login lifetime, Council retains the
 current budget and records the reason. No credentials are refreshed or replaced.
-Future requests check the current budget during preparation and again before
-dispatch. Other provider failures remain possible after an increase.
+Automatic extension checks cover running and prepared initial requests that
+have not started. Finished requests do not restrict a later extension. If the
+checked credentials cannot cover a learned base, Council uses the configured
+base and recalculates the step and derived maximum. Future requests check the
+current budget during preparation and again before dispatch. Other provider
+failures remain possible after an increase.
