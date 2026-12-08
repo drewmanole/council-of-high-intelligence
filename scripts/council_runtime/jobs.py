@@ -21,6 +21,7 @@ except ImportError:
 
 from .common import RouteError, state_lock, write_private
 from .config import load_config, validate_config
+from .timeouts import resolved_participants, timeout_status
 from .context import absolute_source, digest, repository_root, resolve_diff_ref
 from .runner import interrupt_result, run_council, utc_now
 from .event_journal import merge_event_journals
@@ -149,7 +150,7 @@ def _discard_unlaunched(output: Path) -> None:
 def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
               materials: list[Path], diff_ref: str | None, include: list[str],
               output: Path, source_env: dict[str, str] | None = None,
-              startup_timeout: float = 5.0, source_paths: list[Path] | None = None) -> dict:
+              startup_timeout: float = 5.0, source_paths: list[Path] | None = None, timeout_override=None) -> dict:
     """Return after a bounded worker acknowledgement. Never wait for providers."""
     if fcntl is None or os.name != "posix":
         raise RouteError("Detached Council jobs require POSIX process sessions and advisory file locks")
@@ -159,13 +160,14 @@ def start_job(config: dict, *, question: str, mode: str, repo: Path | None,
     if not 0 < startup_timeout <= 30:
         raise RouteError("The startup timeout must be between 0 and 30 seconds")
     config = validate_config(config)
+    resolved_participants(config, timeout_override)
     environment = _worker_environment(config, dict(os.environ if source_env is None else source_env))
     repo_path, material_paths, revision = _request_inputs(question, mode, repo, materials, diff_ref)
     run_id = uuid.uuid4().hex
     config_text = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     request = {"schema_version": 1, "run_id": run_id, "config_sha256": digest(config_text),
                "question": question, "mode": mode, "repo": repo_path, "materials": material_paths,
-               "diff_ref": revision, "include": include}
+               "diff_ref": revision, "include": include, "timeout_override": timeout_override}
     if source_paths:
         request["source_paths"] = [str(absolute_source(path)) for path in source_paths]
     request_text = json.dumps(request, ensure_ascii=False, indent=2) + "\n"
@@ -296,6 +298,7 @@ def run_worker(output: Path, lock_fd: int, launch_sha256: str) -> int:
             materials=[Path(path) for path in request["materials"]], diff_ref=request["diff_ref"],
             source_paths=[Path(path) for path in request.get("source_paths", [])],
             include=request["include"], output=output, reserved_output=True, cancel_event=cancelled,
+            timeout_override=request.get("timeout_override"), run_id=run_id,
         )
         _finish_from_result(job, result)
         _record_terminal_job(output, job)
@@ -426,6 +429,7 @@ def read_status(output: Path) -> dict:
             "chairman": chairman,
             "fidelity_status": ((result or {}).get("chairman", {}).get("fidelity") or {}).get("status", "not_recorded"),
             "counts": (result or {}).get("counts"), "phase": (result or {}).get("phase"),
+            "timeouts": timeout_status(output),
             "input_issues": input_issues,
             "participant_progress": [
                 _participant_progress(row)

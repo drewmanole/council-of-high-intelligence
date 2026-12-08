@@ -14,6 +14,7 @@ from council_runtime.preflight import preflight
 from council_runtime.jobs import collection_exit_code, read_results, read_status, request_stop, run_worker, start_job
 from council_runtime.runner import finalize, run_council
 from council_runtime.synthesis import saved_sources
+from council_runtime.timeouts import extend_timeout
 
 
 def main() -> int:
@@ -25,6 +26,7 @@ def main() -> int:
     for name, help_text in (("run", "collect answers and reviews in this process"),
                             ("start", "start a detached collection worker and return its receipt")):
         run = commands.add_parser(name, help=help_text)
+        run.add_argument("--timeout-seconds", type=float, help="per-request limit for every model in this run")
         run.add_argument("--config", type=Path, required=True)
         run.add_argument("--mode", choices=("review", "architecture"), required=True)
         run.add_argument("--question-file", type=Path, required=True)
@@ -40,6 +42,11 @@ def main() -> int:
                             ("stop", "request cancellation of a detached collection")):
         saved = commands.add_parser(name, help=help_text)
         saved.add_argument("--run-dir", type=Path, required=True)
+    extend = commands.add_parser("extend", help="increase request limits for an active collection")
+    extend.add_argument("--run-dir", type=Path, required=True)
+    change = extend.add_mutually_exclusive_group(required=True)
+    change.add_argument("--timeout-seconds", type=float, help="new full limit from each request start")
+    change.add_argument("--add-seconds", type=float, help="seconds to add to each current limit")
     worker = commands.add_parser("_worker", help="internal detached worker; use start")
     worker.add_argument("--run-dir", type=Path, required=True)
     worker.add_argument("--lock-fd", type=int, required=True)
@@ -47,6 +54,7 @@ def main() -> int:
     validate = commands.add_parser("validate-config", help="check schema and audited contract, without invoking providers")
     validate.add_argument("--config", type=Path, required=True)
     check = commands.add_parser("preflight", help="check local participant readiness without provider calls")
+    check.add_argument("--timeout-seconds", type=float, help="per-request limit for every model in this run")
     check.add_argument("--config", type=Path, required=True)
     login = commands.add_parser("agy-login", help="sign in to a dedicated Antigravity profile")
     login.add_argument("--profile", type=Path, required=True)
@@ -77,6 +85,10 @@ def main() -> int:
             home = refresh_profile(args.profile)
             print(json.dumps({"status": "ready", "profile": str(home), "version": PROFILE_VERSION}))
             return 0
+        if args.command == "extend":
+            result = extend_timeout(args.run_dir, timeout_seconds=args.timeout_seconds, add_seconds=args.add_seconds)
+            print(json.dumps(result))
+            return 0
         if args.command == "_worker":
             return run_worker(args.run_dir.resolve(), args.lock_fd, args.launch_sha256)
         if args.command in ("status", "results", "stop"):
@@ -88,7 +100,7 @@ def main() -> int:
             print(json.dumps({"status": "valid", "participants": len(config["participants"]), "provider_calls": 0}))
             return 0
         if args.command == "preflight":
-            result = preflight(load_config(args.config))
+            result = preflight(load_config(args.config), timeout_override=args.timeout_seconds)
             print(json.dumps(result))
             return 0 if result["status"] == "ready" else 2
         if args.command == "synthesis-sources":
@@ -117,7 +129,7 @@ def main() -> int:
                 config, question=args.question_file.read_text(encoding="utf-8"), mode=args.mode,
                 repo=args.repo.resolve() if args.repo else None, materials=[p.resolve() for p in args.material],
                 source_paths=[absolute_source(path) for path in args.source_file],
-                diff_ref=args.diff, include=args.include, output=args.output.resolve(),
+                diff_ref=args.diff, include=args.include, output=args.output.resolve(), timeout_override=args.timeout_seconds,
             )
         if args.command == "start":
             print(json.dumps(result))

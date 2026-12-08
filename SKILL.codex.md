@@ -107,6 +107,34 @@ with `--include`. Pass a supplied patch and files needed by API seats with
 `--material`. Check which source and materials the user has selected to send
 to the configured providers.
 
+## Request time limits
+
+Each model request has its own time limit. The built-in default is 300 seconds.
+A top-level `timeout_seconds` sets the shared configuration value. A participant's
+`timeout_seconds` overrides that value. A launch option `--timeout-seconds N`
+overrides both for all models in that run. Pass the same option to `preflight`
+and `start`. Do not edit the user's configuration to change one run.
+
+For a live increase, have the same runner subagent use the saved run path:
+
+```bash
+python3 "$SKILL_DIR/scripts/council.py" extend --run-dir "$RUN_PARENT/results" --timeout-seconds 600
+python3 "$SKILL_DIR/scripts/council.py" extend --run-dir "$RUN_PARENT/results" --add-seconds 300
+```
+
+Use the first form for "wait up to 10 minutes". It sets the full limit from each
+request's start. Use the second for "add 5 minutes". It adds time to each current
+limit. Changes apply to active requests and later rounds, including format
+repair. They do not restart finished or timed-out requests. A live change cannot
+reduce any model's limit. Each resulting limit must be at most 3600 seconds.
+An increase cannot extend a request past its checked Codex login lifetime.
+
+Check the command receipt and then `status`. Confirm an increase only when the
+saved state shows it. If confirmation is unavailable, report the saved state
+and path. Do not repeat an additive change when its outcome is unknown.
+Old runs without timeout control cannot be extended. Do not restart them unless
+the user requests a new run. A change affects this run only.
+
 ## Web research
 
 For a request that needs current public information, such as teachers, prices,

@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .common import RouteError
+from .timeouts import validate_timeout
 
 
 ADAPTERS = {"opencode": "opencode", "gemini": "gemini", "antigravity": "antigravity",
@@ -79,7 +80,7 @@ def load_config(path: Path) -> dict:
 
 def validate_config(config: dict) -> dict:
     """Validate programmatic input and return a configuration with limits."""
-    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair"}:
+    if not isinstance(config, dict) or set(config) - {"schema_version", "participants", "chairman", "limits", "review_repair", "timeout_seconds"}:
         raise RouteError("Unknown configuration fields")
     if type(config.get("schema_version")) is not int or config["schema_version"] != 1:
         raise RouteError("schema_version must be 1")
@@ -89,6 +90,8 @@ def validate_config(config: dict) -> dict:
     if (not isinstance(repair, dict) or set(repair) != {"max_requests"}
             or type(repair["max_requests"]) is not int or repair["max_requests"] not in (0, 1)):
         raise RouteError("review_repair must contain max_requests with the integer 0 or 1")
+    if "timeout_seconds" in config:
+        validate_timeout(config["timeout_seconds"])
     participants = config.get("participants")
     if not isinstance(participants, list) or not 2 <= len(participants) <= 12:
         raise RouteError("Configure between 2 and 12 explicit participants")
@@ -123,9 +126,8 @@ def validate_config(config: dict) -> dict:
         if route in routes:
             raise RouteError("Duplicate model route: repeated personas do not create real model diversity")
         routes.add(route)
-        timeout = participant.get("timeout_seconds", 240)
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0.05 <= timeout <= 3600:
-            raise RouteError("timeout_seconds must be between 0.05 and 3600")
+        if "timeout_seconds" in participant:
+            validate_timeout(participant["timeout_seconds"])
         if not isinstance(participant.get("auth"), dict) or not participant["auth"]:
             raise RouteError("Each participant needs an explicit auth object")
         if not all(_plain_string(value) for value in participant["auth"].values()):

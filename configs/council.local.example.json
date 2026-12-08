@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "timeout_seconds": 300,
   "chairman": {"type": "codex-chat"},
   "participants": [
     {
@@ -7,16 +8,14 @@
       "type": "opencode",
       "command": ["opencode"],
       "model": "venice/kimi-k3-1-pro",
-      "auth": {"mode": "opencode_auth_json", "path": "~/.local/share/opencode/auth.json"},
-      "timeout_seconds": 240
+      "auth": {"mode": "opencode_auth_json", "path": "~/.local/share/opencode/auth.json"}
     },
     {
       "id": "seat-google-gemini",
       "type": "gemini",
       "command": ["gemini"],
       "model": "gemini-3.8-flash",
-      "auth": {"mode": "oauth", "credentials_file": "~/.gemini/oauth_creds.json"},
-      "timeout_seconds": 240
+      "auth": {"mode": "oauth", "credentials_file": "~/.gemini/oauth_creds.json"}
     }
   ]
 }

@@ -176,8 +176,7 @@ Add this participant to the list:
   "command": ["/opt/homebrew/bin/codex"],
   "model": "gpt-6.2-astra",
   "reasoning_effort": "high",
-  "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"},
-  "timeout_seconds": 240
+  "auth": {"mode": "chatgpt_file", "path": "~/.codex/auth.json"}
 }
 ```
 
@@ -573,7 +572,7 @@ leaves the original invalid review available. Protocol errors, tool violations,
 provider failures, timeouts, and output limits do not trigger repair. If the full
 repair prompt exceeds an input limit, Council skips it without truncation.
 
-A repair has the same timeout as the original request. It can add one full timeout
+A repair uses the current participant timeout, including any live increase. It can add one full timeout
 to collection. It can also use more provider quota. Council must confirm the same
 selected credential before dispatch. If it cannot, it skips repair with an explicit
 reason. The current Antigravity Keychain route does not expose this identity and
@@ -667,3 +666,86 @@ fixtures. Both rounds retained their evidence and final answers. This check did
 not call the Google route or establish a Council quorum. The exact payload from
 the earlier reported failure remains unavailable. Local fixtures also cover
 extra compaction fields, repeated notifications, and process termination.
+
+
+## Request time limits
+
+Council uses one time limit for each request. Independent answers, peer reviews,
+and format repair each receive a new budget. The built-in default is 300 seconds.
+The limit does not include local preparation and does not limit the whole run.
+
+Set the shared value at the top level of the strict JSON configuration:
+
+```json
+{
+  "schema_version": 1,
+  "timeout_seconds": 300,
+  "participants": [
+    {
+      "id": "seat-alpha",
+      "type": "openai-compatible",
+      "model": "selected-model-alpha",
+      "base_url": "https://provider.example/v1",
+      "auth": {"mode": "env", "env": "PROVIDER_KEY"},
+      "timeout_seconds": 600
+    },
+    {
+      "id": "seat-beta",
+      "type": "openai-compatible",
+      "model": "selected-model-beta",
+      "base_url": "https://provider.example/v1",
+      "auth": {"mode": "env", "env": "PROVIDER_KEY"}
+    }
+  ]
+}
+```
+
+Here, `seat-alpha` receives 600 seconds and `seat-beta` receives 300 seconds.
+Existing participant settings remain valid. Values must be finite numbers from
+0.05 through 3600 seconds. Strings and booleans are not accepted.
+
+The `--timeout-seconds N` option on `preflight`, `start`, or `run` selects one
+limit for all models in that run. It overrides participant and shared settings.
+Pass the same value to preparation and launch. The user's configuration is not
+changed. The detached launch receipt keeps the original configuration hash.
+The launch override is stored in the hashed launch request.
+
+Increase an active foreground or detached collection with either command:
+
+```bash
+python3 scripts/council.py extend --run-dir /private/run/path --timeout-seconds 600
+python3 scripts/council.py extend --run-dir /private/run/path --add-seconds 300
+```
+
+The first form sets the full budget from each request's start. If a request has
+run for four minutes, a 600-second budget leaves six minutes. It cannot be less
+than any current participant limit. An equal value makes no change. The second
+form adds time to each participant's budget and preserves differences between
+participants. The two options cannot be combined. Each result must be at most
+3600 seconds.
+
+An increase applies to active requests and all later requests in the same run.
+It does not restart a request or send another HTTP request. Finished and expired
+requests keep their results. The request loop checks the current budget even
+when a child has closed its output pipes. The outer process owns the API wall
+time limit; the HTTP worker has no separate fixed socket timeout.
+
+Timeout control uses an owner lock and `timeouts.json`, separate from the frozen
+configuration. State changes use the existing state lock and atomic writes.
+The command receipt contains the run ID, revision, and effective participant
+limits. `status` also shows sources, active request times, and the change history.
+Saved results include this history. Source values are `default`, `config`,
+`participant`, `launch`, and `runtime`. Time measurements use a monotonic clock;
+wall timestamps are diagnostic only.
+
+Expiry and increases use the same lock. Once the request loop claims expiry,
+an increase cannot revive that request. Cancellation takes priority. A finished
+or stopped collection cannot be extended. Runs made by older runtimes without
+timeout control also cannot be extended. Unknown owner state is an error.
+
+Codex requests retain the selected login and its original expiry. An increase
+that would exceed an active request's checked login lifetime, including the
+60-second reserve, is rejected for all participants. No credentials are refreshed
+or replaced. Future requests check the current budget during preparation and
+again before dispatch. Other provider failures remain possible after an increase.
+If confirmation fails, inspect `status` before another additive operation.

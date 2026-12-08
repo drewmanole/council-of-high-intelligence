@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from .common import CollectionCancelled, ParsedResponse, PreparedCommand, RouteError, check_cancelled, run_process, write_private
 from . import compatibility
+from .timeouts import DEFAULT_TIMEOUT_SECONDS
 from .context import exclusion_reason
 from .codex_worker import _valid_model, _web_event, safe_details
 
@@ -48,6 +49,12 @@ def _auth_path(path: str, source_env: dict) -> Path:
     return Path(path)
 
 
+def _login_expiry(login: dict) -> int:
+    encoded = login["tokens"]["access_token"].split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
+    return claims["exp"]
+
+
 def _read_login(path: Path, minimum_seconds: float) -> tuple[dict, list[str]]:
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -63,9 +70,7 @@ def _read_login(path: Path, minimum_seconds: float) -> tuple[dict, list[str]]:
         if (source["auth_mode"] != "chatgpt" or source.get("OPENAI_API_KEY") or not isinstance(last_refresh, str)
                 or any(not isinstance(tokens[key], str) or not tokens[key] for key in _TOKEN_FIELDS[:3])):
             raise ValueError
-        encoded = tokens["access_token"].split(".")[1]
-        claims = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))
-        expires_at = claims["exp"]
+        expires_at = _login_expiry(source)
         if type(expires_at) is not int or expires_at <= time.time() + minimum_seconds:
             raise RouteError("The selected Codex login is near expiry. Refresh it in Codex and try again.")
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, UnicodeError):
@@ -202,7 +207,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     model = participant["model"]
     _write_tool_policy(executable, codex_home, workspace, env, model, cancel_event)
     path = _auth_path(participant["auth"]["path"], source_env)
-    login, secrets = _read_login(path, participant.get("timeout_seconds", 240) + 60)
+    login, secrets = _read_login(path, participant.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS) + 60)
     auth_file = codex_home / "auth.json"
 
     @contextmanager
@@ -236,6 +241,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
                          "environment_access": "disabled", "web_search": "live" if web_search else "disabled",
                          **journal_metadata},
         secrets, keep_raw_output=False, execution_guard=use_login, parse_response=parse_response,
+        credential_expires_at=_login_expiry(login),
     )
 
 

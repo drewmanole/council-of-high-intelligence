@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .common import RouteError, clean_environment, resolve_command, run_process
 from .config import adapter_for
+from .timeouts import resolved_participants, resolve_timeout
 from .compatibility import CompatibilityError
 
 
@@ -102,16 +103,19 @@ def _check(participant: dict, root: Path, source_env: dict[str, str]) -> dict:
     return record
 
 
-def preflight(config: dict, source_env: dict[str, str] | None = None) -> dict:
+def preflight(config: dict, source_env: dict[str, str] | None = None, *, timeout_override=None) -> dict:
     """Return local readiness for each participant in a validated configuration."""
     environment = dict(os.environ) if source_env is None else source_env
-    participants = config["participants"]
+    participants = resolved_participants(config, timeout_override)
     with tempfile.TemporaryDirectory(prefix="council-preflight-") as temporary:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(participants)) as executor:
             root = Path(temporary)
             checks = [executor.submit(_check, participant, root / participant["id"], environment)
                       for participant in participants]
             reports = [check.result() for check in checks]
+    for report, participant in zip(reports, config["participants"]):
+        value, source = resolve_timeout(config, participant, timeout_override)
+        report.update(timeout_seconds=value, timeout_source=source)
     ready = sum(report["status"] == "ready" for report in reports)
     status = "ready" if ready == len(reports) else "partial" if ready else "unavailable"
     return {"status": status, "participants": reports, "provider_calls": 0}

@@ -1,5 +1,6 @@
 {
   "schema_version": 1,
+  "timeout_seconds": 300,
   "chairman": {"type": "codex-chat"},
   "participants": [
     {
@@ -7,16 +8,14 @@
       "type": "opencode",
       "command": ["opencode"],
       "model": "venice/kimi-k3-1-pro",
-      "auth": {"mode": "env", "env": "VENICE_API_KEY"},
-      "timeout_seconds": 240
+      "auth": {"mode": "env", "env": "VENICE_API_KEY"}
     },
     {
       "id": "seat-google-gemini",
       "type": "gemini",
       "command": ["gemini"],
       "model": "gemini-3.8-flash",
-      "auth": {"mode": "api_key", "env": "GEMINI_API_KEY"},
-      "timeout_seconds": 240
+      "auth": {"mode": "api_key", "env": "GEMINI_API_KEY"}
     },
     {
       "id": "seat-api-context",
@@ -24,8 +23,7 @@
       "base_url": "https://api.example.invalid/v1",
       "model": "replace-with-an-explicit-provider-model-id",
       "auth": {"mode": "env", "env": "COUNCIL_CONTEXT_API_KEY"},
-      "max_tokens": 4096,
-      "timeout_seconds": 240
+      "max_tokens": 4096
     }
   ]
 }

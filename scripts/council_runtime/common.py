@@ -23,6 +23,9 @@ except ImportError:
     fcntl = None
 
 
+DEFAULT_TIMEOUT_SECONDS = 300
+
+
 class RouteError(Exception):
     """An explicit route cannot be used safely; never select a replacement."""
 
@@ -68,6 +71,7 @@ class PreparedCommand:
     keep_raw_output: bool = True
     parse_response: Callable[[str, str, int], ParsedResponse] | None = None
     execution_guard: Callable[[], AbstractContextManager[int | None]] | None = None
+    credential_expires_at: float | None = None
 
 
 @dataclass
@@ -193,8 +197,8 @@ def _cleanup_process(proc: subprocess.Popen) -> str | None:
 
 def run_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], prompt: str = "",
-    timeout: float = 240, max_output_bytes: int = 4 * 1024 * 1024,
-    cancel_event=None, stdin_format: str = "text", pass_fds: tuple[int, ...] = (),
+    timeout: float = DEFAULT_TIMEOUT_SECONDS, max_output_bytes: int = 4 * 1024 * 1024,
+    cancel_event=None, stdin_format: str = "text", pass_fds: tuple[int, ...] = (), time_budget=None,
 ) -> ProcessResult:
     if stdin_format == "antigravity_ndjson":
         prompt = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"
@@ -202,7 +206,7 @@ def run_process(
         raise RouteError("Unsupported subprocess input format")
     capture = capture_process(
         argv, cwd=cwd, env=env, input_bytes=prompt.encode("utf-8"),
-        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event, pass_fds=pass_fds,
+        timeout=timeout, max_output_bytes=max_output_bytes, cancel_event=cancel_event, pass_fds=pass_fds, time_budget=time_budget,
     )
     return ProcessResult(
         capture.stdout.decode("utf-8", "replace"), capture.stderr.decode("utf-8", "replace"),
@@ -212,7 +216,7 @@ def run_process(
 
 def capture_process(
     argv: list[str], *, cwd: Path, env: dict[str, str], input_bytes: bytes | None = None,
-    timeout: float, max_output_bytes: int, cancel_event=None, pass_fds: tuple[int, ...] = (),
+    timeout: float, max_output_bytes: int, cancel_event=None, pass_fds: tuple[int, ...] = (), time_budget=None,
 ) -> CapturedProcess:
     """Collect binary output from both pipes. Limit time and total output."""
     started = time.monotonic()
@@ -242,7 +246,7 @@ def capture_process(
                 if cancel_event is not None and cancel_event.is_set():
                     status = "interrupted"
                     break
-                remaining = deadline - time.monotonic()
+                remaining = time_budget.remaining() if time_budget is not None else deadline - time.monotonic()
                 if remaining <= 0:
                     status = "timeout"
                     break
@@ -274,7 +278,7 @@ def capture_process(
                     if cancel_event is not None and cancel_event.is_set():
                         status = "interrupted"
                         break
-                    remaining = deadline - time.monotonic()
+                    remaining = time_budget.remaining() if time_budget is not None else deadline - time.monotonic()
                     if remaining <= 0:
                         status = "timeout"
                         break

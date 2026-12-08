@@ -41,7 +41,7 @@ def prepare(participant: dict, stage: int, workspace: Path, state: Path,
     env["COUNCIL_API_KEY"] = key
     request = {"url": participant["base_url"].rstrip("/") + "/chat/completions",
                "model": participant["model"], "max_tokens": participant.get("max_tokens", 4096),
-               "timeout": participant.get("timeout_seconds", 240)}
+               "timeout": None}
     request_path = state / "api-request.json"
     write_private(request_path, json.dumps(request))
     return PreparedCommand(
